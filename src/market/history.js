@@ -168,6 +168,12 @@ export class MarketHistory {
     this.pending = new Map();
   }
 
+  /** 热切换行情通道时原子更新候选源与来源域。 */
+  configure({ sources, sourceDomain } = {}) {
+    if (sources) this.sources = sources;
+    if (sourceDomain) this.sourceDomain = sourceDomain;
+  }
+
   /** 日线更新和归档重建按标的共享写入队列，后一个任务读取前一个已发布的版本。 */
   async withSymbolWrite(symbol, operation) {
     const key = symbol.tencentCode;

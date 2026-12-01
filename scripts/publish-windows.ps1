@@ -135,12 +135,25 @@ try {
     }
     Install-GatewayRuntime (Join-Path $runtimeDirectory 'python') $gatewayTarget
 
-    # 所有文件复制成功后才切换产物。切换失败时恢复旧包。
-    if (Test-Path -LiteralPath $publishDirectory) { [IO.Directory]::Move($publishDirectory, $backup) }
+# 刚完成自检的临时目录可能被安全软件短暂占用，目录切换做有限次退避重试。
+function Move-BuildDirectory([string]$source, [string]$destination) {
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            [IO.Directory]::Move($source, $destination)
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -eq 12) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+# 所有文件复制成功后才切换产物。切换失败时恢复旧包。
+    if (Test-Path -LiteralPath $publishDirectory) { Move-BuildDirectory $publishDirectory $backup }
     try {
-        [IO.Directory]::Move($staging, $publishDirectory)
+        Move-BuildDirectory $staging $publishDirectory
     } catch {
-        if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $publishDirectory) }
+        if (Test-Path -LiteralPath $backup) { Move-BuildDirectory $backup $publishDirectory }
         throw
     }
     try { Remove-BuildDirectory $backup }

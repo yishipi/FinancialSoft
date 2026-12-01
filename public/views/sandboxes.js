@@ -7,6 +7,12 @@ const MODE_LABELS = {
   gateway: '纯行情网关 · 免浏览器 (gateway)'
 };
 
+const MODE_OPTIONS = [
+  ['sandbox', '仅沙盒'],
+  ['hybrid', '混合灰度'],
+  ['gateway', '纯网关（免浏览器）']
+];
+
 const CAPABILITY_LABELS = {
   quotes: '实时报价',
   'daily:raw': '不复权日 K',
@@ -19,20 +25,26 @@ const CAPABILITY_LABELS = {
 
 // 跨 8 秒轮询重绘保留进行中的操作锁，避免双击与并发重入。
 const pendingActions = new Set();
+let switchingTargetMode = '';
 
 function renderGatewaySection(gw, offline) {
   const mode = gw?.mode || 'sandbox';
   const modeLabel = MODE_LABELS[mode] || mode;
+  const configuredMode = gw?.configuredMode || mode;
+  const configuredLabel = MODE_LABELS[configuredMode] || configuredMode;
   const active = mode !== 'sandbox';
+  const switchingMode = pendingActions.has('gateway:mode');
   const statusBadge = offline
     ? '<span class="badge warn">服务离线</span>'
-    : !active
-      ? '<span class="badge">未启用</span>'
-      : gw.circuitOpen
-        ? '<span class="badge error">熔断降级中</span>'
-        : gw.ready
-          ? '<span class="badge ok">运行就绪</span>'
-          : '<span class="badge warn">未就绪</span>';
+    : switchingMode
+      ? '<span class="badge busy">切换通道中</span>'
+      : !active
+        ? '<span class="badge">未启用</span>'
+        : gw.circuitOpen
+          ? '<span class="badge error">熔断降级中</span>'
+          : gw.ready
+            ? '<span class="badge ok">运行就绪</span>'
+            : '<span class="badge warn">未就绪</span>';
 
   const providers = gw?.providers && typeof gw.providers === 'object' ? Object.entries(gw.providers) : [];
   const providerRows = providers.length
@@ -55,31 +67,42 @@ function renderGatewaySection(gw, offline) {
     : '';
 
   const addressDesc = !active
-    ? '启用 hybrid / gateway 后自动拉起并定期探活'
+    ? '切至混合灰度或纯网关后自动拉起并定期探活'
     : gw.managed
       ? `进程状态：${gw.running ? '运行中' : '未运行'} · 重启次数：${gw.restartAttempts || 0}${gw.circuitOpen ? ' · 熔断器开启' : ''}`
       : `外置服务：${gw.ready ? '在线可达' : '暂不可达'}${gw.circuitOpen ? ' · 熔断器开启' : ''}`;
 
   const probingGateway = pendingActions.has('gateway:probe');
+  const modeButtons = MODE_OPTIONS.map(([id, label]) => {
+    const selected = mode === id;
+    const busyThis = switchingMode && switchingTargetMode === id;
+    const disabled = offline || switchingMode || probingGateway;
+    const savingOnly = selected && configuredMode !== mode;
+    const buttonLabel = savingOnly ? label + '（保存）' : label;
+    return `<button class="small ${selected ? 'primary' : ''}" data-market-mode="${id}" aria-pressed="${selected ? 'true' : 'false'}" ${disabled ? 'disabled' : ''}>${busyThis ? '处理中…' : buttonLabel}</button>`;
+  }).join('');
 
   return `
     <section class="section">
       <div class="section-header">
         <div>
           <h2>Python 行情网关</h2>
-          <p>通过环境变量 FINSOFT_MARKET_MODE=sandbox|hybrid|gateway 切换采集通道；gateway 模式下全程不启动 Chrome 沙盒</p>
+          <p>切换后自动保存。纯网关日常采集无需 Chrome；切回沙盒会关闭本软件托管的网关</p>
         </div>
         <div class="actions">
           ${statusBadge}
-          ${active ? `<button class="small primary" data-probe-gateway ${offline || probingGateway ? 'disabled' : ''}>${probingGateway ? '探测中…' : '探测网关健康'}</button>` : ''}
+          <div class="filters" role="group" aria-label="行情采集通道切换">${modeButtons}</div>
+          ${active ? `<button class="small" data-probe-gateway ${offline || probingGateway || switchingMode ? 'disabled' : ''}>${probingGateway ? '探测中…' : '探测网关健康'}</button>` : ''}
         </div>
       </div>
       <div class="section-body">
+        ${gw?.envOverride ? '<div class="hint mb-8">启动时 <code>FINSOFT_MARKET_MODE</code> 优先于已保存模式。移除环境变量后，重启将使用已保存模式。</div>' : ''}
         <div class="algo-grid">
           <div class="algo-card">
             <header><h3>当前运行模式</h3></header>
             <div class="algo-metric">${esc(modeLabel)}</div>
-            <div class="algo-desc">${active ? (gw.managed ? `Node 托管子进程${gw.pid ? ` · PID ${gw.pid}` : ''}` : '外置独立网关服务') : '默认走浏览器沙盒采集；设置 hybrid 可平滑灰度'}</div>
+            <div class="algo-desc">已保存模式 <strong>${esc(configuredLabel)}</strong></div>
+            <div class="algo-desc">${active ? (gw.managed ? `Node 托管子进程${gw.pid ? ` · PID ${gw.pid}` : ''}` : '外置独立网关服务') : '当前走浏览器沙盒采集；点击上方按钮可实时热切至网关'}</div>
           </div>
           <div class="algo-card">
             <header><h3>网关地址与自愈</h3></header>
@@ -89,7 +112,7 @@ function renderGatewaySection(gw, offline) {
           <div class="algo-card">
             <header><h3>运行诊断</h3></header>
             <div class="algo-metric">${offline ? '本机服务离线' : gw?.lastError ? '存在异常' : (active ? (gw.ready ? '健康正常' : '等待探活') : '沙盒模式')}</div>
-            <div class="algo-desc">${esc(offline ? OFFLINE_QUOTE_REASON : (gw?.lastError || (active ? '暂无告警；回滚到 sandbox 时自动隔离网关日线缓存' : '无网关报错')))}</div>
+            <div class="algo-desc">${esc(offline ? OFFLINE_QUOTE_REASON : (gw?.lastError || (active ? '暂无告警；切回 sandbox 时自动隔离网关日线缓存，持仓账本零丢失' : '无网关报错')))}</div>
           </div>
         </div>
         ${providerRows ? `
@@ -177,6 +200,31 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
       </div>
     </section>
   `;
+
+  workspace.querySelectorAll('[data-market-mode]').forEach(btn => {
+    btn.onclick = () => {
+      const targetMode = btn.dataset.marketMode;
+      const currentMode = marketGateway?.mode || 'sandbox';
+      const savingOnly = targetMode === currentMode;
+      if (!targetMode || pendingActions.has('gateway:mode') ||
+          (savingOnly && targetMode === (marketGateway?.configuredMode || currentMode))) return;
+      switchingTargetMode = targetMode;
+      return withPendingLock('gateway:mode', async () => {
+        try {
+          const label = MODE_LABELS[targetMode] || targetMode;
+          notify(savingOnly ? `正在保存 ${label}…` : `正在切换至 ${label}…`);
+          const res = await api('/api/gateway/mode', { mode: targetMode });
+          notify(`${savingOnly ? '已保存' : '已切换并保存'} ${MODE_LABELS[res.mode] || res.mode}`);
+          await refresh(true);
+        } catch (err) {
+          if (err.status === 401) return;
+          notify(err.message, true);
+        } finally {
+          switchingTargetMode = '';
+        }
+      });
+    };
+  });
 
   const gwProbeBtn = workspace.querySelector('[data-probe-gateway]');
   if (gwProbeBtn) {

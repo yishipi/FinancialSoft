@@ -44,23 +44,38 @@ export class SandboxMarketCollector {
     if (isTencentMarketUrl(verificationUrl)) this.#verificationUrl = verificationUrl;
     this.now = now;
     this.minutePricesEnabled = minutePricesEnabled;
-    this.marketMode = ['sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
-    this.sourceDomain = this.marketMode === 'sandbox' ? 'sandbox' : 'gateway';
+    this.klineCache = new Map(); // `${tencentCode}:${period}:${limit}` -> { fetchedAt, bars }
+    this.annCache = new Map();   // code -> { fetchedAt, items }
+    this.emCooldownUntil = 0;
+    this.history = new MarketHistory(store, now, dailySources, {
+      evictIntradayCache: symbol => this.#evictIntradayCache(symbol),
+      sourceDomain: 'sandbox'
+    });
+    this.setMarketMode({ marketMode, gatewayClient, gatewayAvailable });
+  }
+
+  /** 运行期实时切换行情采集模式、网关客户端与历史来源域。 */
+  setMarketMode({ marketMode = 'sandbox', gatewayClient = null, gatewayAvailable = () => true } = {}) {
+    const normalized = ['sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
+    const nextDomain = normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    const domainChanged = this.sourceDomain !== undefined && this.sourceDomain !== nextDomain;
+    if (this.marketMode !== normalized) this.#verificationFallbackEnabled = false;
+    this.marketMode = normalized;
+    this.sourceDomain = nextDomain;
     this.gatewayClient = gatewayClient;
     this.gatewayAvailable = gatewayAvailable;
-    this.klineCache = new Map(); // `${tencentCode}:${period}:${limit}` -> { fetchedAt, bars }
     const historySources = this.marketMode === 'sandbox' || !this.gatewayClient
       ? dailySources
       : [...createGatewayDailySources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...dailySources];
-    this.minuteSources = this.marketMode !== 'sandbox' && this.minutePricesEnabled
+    this.minuteSources = this.marketMode !== 'sandbox' && this.gatewayClient && this.minutePricesEnabled
       ? [...createGatewayMinuteSources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...minuteSources]
       : minuteSources;
-    this.history = new MarketHistory(store, now, historySources, {
-      evictIntradayCache: symbol => this.#evictIntradayCache(symbol),
-      sourceDomain: this.sourceDomain
-    });
-    this.annCache = new Map();   // code -> { fetchedAt, items }
+    this.history.configure({ sources: historySources, sourceDomain: this.sourceDomain });
     this.emCooldownUntil = 0;
+    if (domainChanged) {
+      this.klineCache.clear();
+      this.annCache.clear();
+    }
   }
 
   /** 混合模式只在直连请求真正需要浏览器时打开沙盒。 */
@@ -245,13 +260,20 @@ export class SandboxMarketCollector {
       const holidays = parseHolidays(this.store.settings().holidays);
       const compatible = kind === 'stock' ? quote => hasObservedName(quote, code) : undefined;
       const initialQuote = await this.fetchQuoteWithFallback(context, secid, tencentCode, compatible ? '' : watchItem.name, prefetchedQuote, compatible);
-      const [fflow, history, trends, announcements, benchmark] = await Promise.all([
-        this.fetchMainFlow(context, secid).catch(() => null),
+      // 即使日 K 失败，也等辅助采集结束再释放扫盘锁，避免旧请求在切换后写入缓存。
+      const [flowResult, historyResult, trendsResult, announcementsResult, benchmarkResult] = await Promise.allSettled([
+        this.fetchMainFlow(context, secid),
         this.#collectTargetHistory(context, watchItem, initialQuote, prefetchedQuote, holidays, { compatible }),
-        this.minutePricesEnabled ? this.fetchTrends(context, tencentCode, kind).catch(() => null) : null,
-        kind === 'stock' ? this.fetchAnnouncementsCached(context, code, 1800_000, tencentCode).catch(() => []) : [],
-        this.history.read(context, BENCHMARK, 260).then(value => value.raw).catch(() => [])
+        this.minutePricesEnabled ? this.fetchTrends(context, tencentCode, kind) : null,
+        kind === 'stock' ? this.fetchAnnouncementsCached(context, code, 1800_000, tencentCode) : [],
+        this.history.read(context, BENCHMARK, 260)
       ]);
+      if (historyResult.status === 'rejected') throw historyResult.reason;
+      const fflow = flowResult.value ?? null;
+      const history = historyResult.value;
+      const trends = trendsResult.value ?? null;
+      const announcements = announcementsResult.value ?? [];
+      const benchmark = benchmarkResult.value?.raw ?? [];
       const { snapshot, daily, dailyKlineError, minuteBars, verificationRequired } = history;
       const quote = { ...history.quote };
       const finalizedBar = snapshot.raw.at(-1);

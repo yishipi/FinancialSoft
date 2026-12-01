@@ -244,6 +244,7 @@ const schema = `
 `;
 
 export const DEFAULT_SETTINGS = {
+  marketMode: 'sandbox', // 'sandbox' | 'hybrid' | 'gateway'
   strategyMode: 'balanced', // 'balanced' | 'short_term' | 'asymmetric_reentry' | 'swing'
   scanIntervalSeconds: 30,
   scanOutsideTradingHours: false,
@@ -691,15 +692,33 @@ export class FinancialStore {
     return this.watchItem(item.id);
   }
 
-  /** 切换行情运行模式时失效异域日线缓存，保留 priceRevision 递增及全部用户账本。 */
-  syncMarketMode(mode = 'sandbox') {
+  /** 日线失效与模式记录一起提交，持久化失败时恢复原配置后再返回。 */
+  syncMarketMode(mode = 'sandbox', { persist = false } = {}) {
     const normalized = ['sandbox', 'hybrid', 'gateway'].includes(mode) ? mode : 'sandbox';
     const domain = normalized === 'sandbox' ? 'sandbox' : 'gateway';
-    const prev = this.db.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get()?.value || '';
+    const config = persist ? this.settings() : null;
+    let previousMode;
+    let configWritten = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      previousMode = this.db.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get()?.value ?? null;
+      this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE sourceDomain != ? AND valid=1').run(domain);
+      this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(normalized);
+      if (config && config.marketMode !== normalized) {
+        this.writeConfigFile({ ...config, marketMode: normalized });
+        configWritten = true;
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      } finally {
+        if (configWritten) this.writeConfigFile(config);
+      }
+      throw error;
+    }
     this.activeSourceDomain = domain;
-    this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE sourceDomain != ? AND valid=1').run(domain);
-    this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(normalized);
-    return { previousMode: prev || null, mode: normalized, sourceDomain: domain };
+    return { previousMode, mode: normalized, sourceDomain: domain };
   }
 
   readMarketHistory(symbol, { sourceDomain = this.activeSourceDomain } = {}) {
@@ -1649,9 +1668,13 @@ function positionShareLock(previous, { holding, samePosition, holdingShares, pos
 function mergeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const srcPush = src.push && typeof src.push === 'object' ? src.push : {};
+  const marketMode = ['sandbox', 'hybrid', 'gateway'].includes(src.marketMode)
+    ? src.marketMode
+    : DEFAULT_SETTINGS.marketMode;
   return {
     ...DEFAULT_SETTINGS,
     ...src,
+    marketMode,
     smtp: { ...DEFAULT_SETTINGS.smtp, ...(src.smtp || {}) },
     push: {
       bark: { ...DEFAULT_SETTINGS.push.bark, ...(srcPush.bark || {}) },

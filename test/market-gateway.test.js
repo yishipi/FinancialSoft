@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -45,6 +45,23 @@ function startMockGateway(handler) {
       });
     });
   });
+}
+
+async function connectConsole(app) {
+  const token = new URLSearchParams(new URL(app.launchUrl).hash.slice(1)).get('session');
+  const headers = { Origin: app.origin, 'Content-Type': 'application/json' };
+  const login = await fetch(app.origin + '/api/session', {
+    method: 'POST', headers, body: JSON.stringify({ token }), signal: AbortSignal.timeout(5_000)
+  });
+  assert.equal(login.status, 200);
+  headers.Authorization = 'Bearer ' + (await login.json()).session;
+  return async (path, body) => {
+    const response = await fetch(app.origin + path, {
+      method: body === undefined ? 'GET' : 'POST', headers, signal: AbortSignal.timeout(8_000),
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    return { status: response.status, data: await response.json() };
+  };
 }
 
 test('MarketGatewayClient 鉴权、短熔断冷却、验证错误透传与停机接口', async () => {
@@ -803,5 +820,625 @@ test('旧库首次进入网关失效异域窗口，迁移保留原有参考价',
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('网页实时热切换行情通道：sandbox ↔ gateway ↔ hybrid 持久化重启恢复与 sourceDomain 缓存隔离', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'finsoft-hot-switch-'));
+  const gateway = await startMockGateway(({ url }) => {
+    if (url.pathname === '/v1/health') {
+      return { json: { ok: true, serverTime: Date.now(), data: { status: 'ok', uptimeSec: 5, providers: { tencent: { upstreamVendor: 'tencent', capabilities: {} } } } } };
+    }
+    return { status: 404, json: { ok: false, error: { code: 'not_found', message: 'not found' } } };
+  });
+  let app = null;
+  let restarted = null;
+  const savedEnv = process.env.FINSOFT_MARKET_MODE;
+  delete process.env.FINSOFT_MARKET_MODE;
+  try {
+    app = await startApp({
+      root: dir,
+      port: 0,
+      autoSchedule: false,
+      gatewayOptions: { managed: false, baseUrl: gateway.baseUrl, token: 'test-token', probeIntervalMs: 0 }
+    });
+    const call = await connectConsole(app);
+    const initial = await call('/api/state?health=1');
+    assert.equal(initial.status, 200);
+    assert.equal(initial.data.marketGateway.mode, 'sandbox');
+    assert.equal(initial.data.marketGateway.configuredMode, 'sandbox');
+    assert.equal(initial.data.marketGateway.envOverride, false);
+    assert.equal(initial.data.marketGateway.ready, false);
+    assert.equal(app.gatewayManager, null);
+
+    // 写入 sandbox 日线与持仓，验证热切换至 gateway 后异域缓存失效且持仓不丢失
+    const symbol = normalizeSymbol('sh600519');
+    const bars = [{ date: '2026-11-30', open: 1500, high: 1520, low: 1495, close: 1510, volume: 1000 }];
+    app.store.publishMarketHistory(symbol, {
+      raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
+    }, [], { sourceDomain: 'sandbox' });
+    const watch = app.store.listWatchlist().find(item => item.tencentCode === 'sh600519');
+    app.store.openInitialStockPosition(watch.id, { expectedRevision: watch.decisionRevision, costPrice: 1505, holdingShares: 100 });
+
+    const toGateway = await call('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(toGateway.status, 200);
+    assert.equal(toGateway.data.mode, 'gateway');
+    assert.equal(toGateway.data.ready, true);
+    assert.ok(app.gatewayManager);
+    assert.equal(app.store.settings().marketMode, 'gateway');
+    assert.equal(app.store.readMarketHistory('sh600519').valid, false);
+    const afterSwitchWatch = app.store.watchItem(watch.id);
+    assert.equal(afterSwitchWatch.positionStatus, 'holding');
+    assert.equal(afterSwitchWatch.costPrice, 1505);
+    assert.equal(afterSwitchWatch.holdingShares, 100);
+
+    // gateway -> hybrid 复用同一个 gatewayManager 实例，不失效同域缓存
+    app.store.publishMarketHistory(symbol, {
+      raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 2, revisionDates: [], calendarRevisionDates: [],
+      finalizedDate: '2026-11-30', finalizedVendors: ['tencent', 'sina']
+    }, [], { sourceDomain: 'gateway' });
+    const gwManagerBeforeHybrid = app.gatewayManager;
+    const toHybrid = await call('/api/gateway/mode', { mode: 'hybrid' });
+    assert.equal(toHybrid.status, 200);
+    assert.equal(toHybrid.data.mode, 'hybrid');
+    assert.equal(toHybrid.data.ready, true);
+    assert.equal(app.gatewayManager, gwManagerBeforeHybrid);
+    assert.equal(app.store.readMarketHistory('sh600519').valid, true);
+
+    // 重启后不传 marketMode 与环境变量，自动按 config.json 恢复为 hybrid
+    await app.close();
+    app = null;
+    restarted = await startApp({
+      root: dir,
+      port: 0,
+      autoSchedule: false,
+      gatewayOptions: { managed: false, baseUrl: gateway.baseUrl, token: 'test-token', probeIntervalMs: 0 }
+    });
+    const callRestarted = await connectConsole(restarted);
+    const restartedState = await callRestarted('/api/state?health=1');
+    assert.equal(restartedState.data.marketGateway.mode, 'hybrid');
+    assert.equal(restartedState.data.marketGateway.ready, true);
+    assert.ok(restarted.gatewayManager);
+
+    // 网页切回 sandbox：回收网关管理器，失效 gateway 域缓存，配置写回 sandbox
+    const toSandbox = await callRestarted('/api/gateway/mode', { mode: 'sandbox' });
+    assert.equal(toSandbox.status, 200);
+    assert.equal(toSandbox.data.mode, 'sandbox');
+    assert.equal(toSandbox.data.ready, false);
+    assert.equal(restarted.gatewayManager, null);
+    assert.equal(restarted.store.settings().marketMode, 'sandbox');
+    assert.equal(restarted.store.readMarketHistory('sh600519').valid, false);
+  } finally {
+    if (savedEnv === undefined) delete process.env.FINSOFT_MARKET_MODE;
+    else process.env.FINSOFT_MARKET_MODE = savedEnv;
+    await app?.close();
+    await restarted?.close();
+    await gateway.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('网页实时热切换并发与失败保护：网关启动失败保持原模式，在途探活拒绝切换', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'finsoft-hot-switch-guard-'));
+  let healthy = false;
+  const probeStarted = Promise.withResolvers();
+  const releaseSlowProbe = Promise.withResolvers();
+  let slowProbeActive = false;
+  const gateway = await startMockGateway(async ({ url }) => {
+    if (url.pathname === '/v1/health') {
+      if (slowProbeActive) {
+        probeStarted.resolve();
+        await releaseSlowProbe.promise;
+      }
+      if (!healthy) {
+        return { status: 503, json: { ok: false, error: { code: 'provider_unavailable', message: '网关初始化失败' } } };
+      }
+      return { json: { ok: true, serverTime: Date.now(), data: { status: 'ok', uptimeSec: 3, providers: {} } } };
+    }
+    return { status: 404, json: { ok: false, error: { code: 'not_found', message: 'not found' } } };
+  });
+
+  let app = null;
+  try {
+    app = await startApp({
+      root: dir,
+      port: 0,
+      autoSchedule: false,
+      marketMode: 'sandbox',
+      gatewayOptions: { managed: false, baseUrl: gateway.baseUrl, token: 'test-token', probeIntervalMs: 0 }
+    });
+    const post = await connectConsole(app);
+
+    // 非法模式返回 400
+    const bad = await post('/api/gateway/mode', { mode: 'unknown' });
+    assert.equal(bad.status, 400);
+
+    // 网关不可达时切至 gateway 失败并保持 sandbox 不变
+    const failed = await post('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(failed.status, 502);
+    assert.equal(failed.data.code, 'gateway_start_failed');
+    assert.equal(app.gatewayManager, null);
+    assert.equal(app.store.settings().marketMode, 'sandbox');
+
+    // 恢复健康并切至 gateway
+    healthy = true;
+    const switched = await post('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(switched.status, 200);
+    assert.equal(switched.data.mode, 'gateway');
+
+    // 发起慢探活期间并发切回 sandbox 应返回 409 busy 并维持原模式
+    slowProbeActive = true;
+    const probePromise = post('/api/gateway/probe', {});
+    await Promise.race([probeStarted.promise, probePromise.then(() => assert.fail('探活未进入受控等待'))]);
+    const conflict = await post('/api/gateway/mode', { mode: 'sandbox' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.data.code, 'busy');
+    assert.equal(app.store.settings().marketMode, 'gateway');
+
+    slowProbeActive = false;
+    releaseSlowProbe.resolve();
+    const probeDone = await probePromise;
+    assert.equal(probeDone.status, 200);
+    assert.equal(probeDone.data.ready, true);
+  } finally {
+    releaseSlowProbe.resolve();
+    await app?.close();
+    await gateway.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('退出时取消在途热切换并回收尚未探活完成的托管子进程', { timeout: 10_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-exit-'));
+  const probing = Promise.withResolvers();
+  const health = Promise.withResolvers();
+  let app, child, switching, closing;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'sandbox', gatewayOptions: {
+      managed: true, probeIntervalMs: 0,
+      spawnImpl() {
+        child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+        return child;
+      },
+      clientFactory: () => ({
+        health() {
+          probing.resolve();
+          return health.promise;
+        },
+        status: () => ({})
+      })
+    } });
+    const post = await connectConsole(app);
+    switching = post('/api/gateway/mode', { mode: 'gateway' });
+    await Promise.race([probing.promise, switching.then(() => assert.fail('预期网关探活仍在进行'))]);
+    const exited = once(child, 'exit', { signal: AbortSignal.timeout(2_500) });
+    closing = app.close();
+    await exited;
+    health.resolve({ status: 'ok' });
+    const response = await switching;
+    assert.equal(response.status, 409);
+    assert.equal(response.data.code, 'busy');
+    await closing;
+    assert.equal(app.gatewayManager, null);
+    assert.equal(JSON.parse(await readFile(join(root, 'config.json'), 'utf8')).marketMode, 'sandbox');
+  } finally {
+    health.resolve({ status: 'ok' });
+    if (child && child.exitCode == null && child.signalCode == null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+    await Promise.allSettled([switching, closing ?? app?.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('热切换写入失败保留运行模式、配置和日线，后续可重试', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-rollback-'));
+  let app, other;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'sandbox', gatewayOptions: {
+      managed: false, probeIntervalMs: 0,
+      clientFactory: () => ({ health: async () => ({ status: 'ok' }), status: () => ({}) })
+    } });
+    const call = await connectConsole(app);
+    const sym = normalizeSymbol('sh600519');
+    const bars = [{ date: '2026-11-30', open: 1500, high: 1520, low: 1495, close: 1510, volume: 1000 }];
+    app.store.publishMarketHistory(sym, {
+      kind: sym.kind, raw: bars, adjusted: bars, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
+    });
+    const configPath = join(root, 'config.json');
+    const originalConfig = await readFile(configPath, 'utf8');
+    other = new DatabaseSync(join(root, 'finsoft.sqlite'));
+    const assertRolledBack = async () => {
+      const { data: { marketGateway } } = await call('/api/state?health=1');
+      assert.equal(marketGateway.mode, 'sandbox');
+      assert.equal(marketGateway.configuredMode, 'sandbox');
+      assert.equal(app.gatewayManager, null);
+      assert.equal(app.scanner.collector.marketMode, 'sandbox');
+      assert.equal(app.store.activeSourceDomain, 'sandbox');
+      assert.equal(app.store.readMarketHistory(sym.tencentCode).valid, true);
+      assert.equal(other.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get().value, 'sandbox');
+      assert.equal(await readFile(configPath, 'utf8'), originalConfig);
+    };
+
+    // 使用另一 SQLite 连接持有写锁，缩短测试等待时间。
+    app.store.db.exec('PRAGMA busy_timeout=0');
+    other.exec('BEGIN IMMEDIATE');
+    try {
+      assert.equal((await call('/api/gateway/mode', { mode: 'gateway' })).status, 500);
+    } finally {
+      other.exec('ROLLBACK');
+    }
+    await assertRolledBack();
+
+    // 模拟配置文件替换失败，此时已经执行的日线失效也应回滚。
+    const fileWrite = t.mock.method(app.store, 'writeConfigFile', () => { throw new Error('fixture config write failed'); });
+    try {
+      assert.equal((await call('/api/gateway/mode', { mode: 'gateway' })).status, 500);
+    } finally {
+      fileWrite.mock.restore();
+    }
+    await assertRolledBack();
+
+    const exec = app.store.db.exec.bind(app.store.db);
+    const commit = t.mock.method(app.store.db, 'exec', sql => {
+      if (sql === 'COMMIT') throw new Error('fixture commit failed');
+      return exec(sql);
+    });
+    try {
+      assert.equal((await call('/api/gateway/mode', { mode: 'gateway' })).status, 500);
+    } finally {
+      commit.mock.restore();
+    }
+    await assertRolledBack();
+
+    const switched = await call('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(switched.status, 200);
+    assert.equal(switched.data.configuredMode, 'gateway');
+    assert.equal(app.store.readMarketHistory(sym.tencentCode).valid, false);
+  } finally {
+    other?.close();
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('进入纯网关释放空闲的常驻 Chrome，并重新调度旧源退避暂停的扫盘', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-idle-'));
+  const time = Date.parse('2026-12-01T10:00:00+08:00');
+  t.mock.timers.enable({ apis: ['Date'], now: time });
+  let app;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'sandbox', gatewayOptions: {
+      managed: false, probeIntervalMs: 0,
+      clientFactory: () => ({ health: async () => ({ status: 'ok' }), status: () => ({}) })
+    } });
+    const call = await connectConsole(app);
+    const collector = app.scanner.collector;
+    const collect = t.mock.method(collector, 'collectMarketOverview', async () => ({
+      marketDateSource: 'live_quote', marketDate: '2026-11-30', quoteUnverified: true
+    }));
+    for (let index = 0; index < 3; index++) {
+      await app.scanner.tick();
+      if (index < 2) t.mock.timers.tick(60_000);
+    }
+    assert.equal(collect.mock.callCount(), 3);
+    assert.equal(app.scanner.nextScanAt, Date.now() + 900_000);
+
+    let closeCount = 0;
+    app.sandbox.residents.set('eastmoney', { keepAwake: true, context: { async close() { closeCount++; } } });
+    assert.equal(await app.sandbox.sleepResident('eastmoney', { automatic: true }), false);
+    const switched = await call('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(switched.status, 200);
+    assert.equal(closeCount, 1);
+    assert.equal(app.sandbox.statusList(['eastmoney'])[0].state, 'idle');
+    assert.equal(app.scanner.status().session.isTrading, true);
+    assert.ok(app.scanner.status().marketDataError);
+    await app.scanner.tick();
+    assert.equal(collect.mock.callCount(), 4);
+    assert.equal(app.scanner.staleDateStreak, 1);
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('扫盘、单标、定时计划、回测、雷达、复盘和重建在途时都拒绝热切换', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-active-'));
+  let app;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'sandbox' });
+    const call = await connectConsole(app);
+    const collector = app.scanner.collector;
+    const watch = app.store.listWatchlist().find(item => item.tencentCode === 'sh600519');
+    const plan = app.store.savePlan({ label: '汇总', cronExpression: '10 15 * * 1-5' });
+    app.store.recordSignal({
+      targetKey: watch.secid, targetName: watch.name, targetKind: watch.kind, action: 'buy', actionLabel: '买入',
+      score: 75, confidence: 80, price: 10, capturedAt: '2025-01-06T06:00:00.000Z',
+      dimensions: [], reasons: [], risks: [], levels: {}
+    }, { forceHistory: true });
+    const unavailable = async () => { throw new Error('fixture source unavailable'); };
+    const replace = (method, fn = unavailable) => t.mock.method(collector, method, fn);
+    for (const method of ['collectDailyView', 'collectTargetBundle', 'collectBenchmarkHistory', 'collectBatchQuotes', 'collectMarketOverview']) {
+      replace(method);
+    }
+    const security = { code: '600519', kind: 'stock' };
+    const cases = [
+      ['/api/scan/now', {}, 'collectMarketOverview'],
+      ['/api/scan/target', { id: watch.id }, 'collectTargetBundle'],
+      ['/api/plans/run', { id: plan.id }, 'collectBatchQuotes'],
+      ['/api/backtest/run', security, 'collectBacktestHistory'],
+      ['/api/radar/scan', {}, 'collectBatchQuotes'],
+      ['/api/scorecard/evaluate', {}, 'collectBenchmarkHistory'],
+      ['/api/kline/rebuild', { ...security, period: 'day' }, 'rebuildTargetKlines']
+    ];
+    for (const [path, body, method] of cases) {
+      // 让定时计划走到雷达阶段，单独核对扫盘结束后的计划保护。
+      const planScan = path === '/api/plans/run'
+        ? t.mock.method(app.scanner, 'scanNow', async () => ({ targets: [], errors: [] }))
+        : null;
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const mock = replace(method, async () => {
+        started.resolve();
+        await release.promise;
+        return unavailable();
+      });
+      const work = call(path, body);
+      try {
+        await Promise.race([started.promise, work.then(result => assert.fail(path + ' 未进入采集：' + result.status))]);
+        const conflict = await call('/api/gateway/mode', { mode: 'gateway' });
+        assert.equal(conflict.status, 409, path);
+        assert.equal(conflict.data.code, 'busy', path);
+        assert.equal(app.store.settings().marketMode, 'sandbox');
+      } finally {
+        release.resolve();
+        await work;
+        mock.mock.restore();
+        planScan?.mock.restore();
+      }
+    }
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('单标日 K 写入失败后，迟到的公告完成前保留扫盘锁，切换后清空旧域缓存', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-announcements-'));
+  const announcing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const dailyFinished = Promise.withResolvers();
+  const benchmarkFinished = Promise.withResolvers();
+  const now = Date.parse('2026-12-01T10:00:00+08:00');
+  const symbol = normalizeSymbol('sh600519');
+  let app, other, scan;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'gateway',
+      collectorFactory: (sandbox, store, options) => new SandboxMarketCollector(sandbox, store, { ...options, now: () => now }),
+      gatewayOptions: { managed: false, probeIntervalMs: 0, clientFactory: () => ({
+        health: async () => ({ status: 'ok' }), status: () => ({}), isCircuitOpen: () => false,
+        async announcements() {
+          announcing.resolve();
+          await release.promise;
+          return { tencentCode: symbol.tencentCode, items: [{ title: '网关公告', date: '2026-11-30' }] };
+        }
+      }) }
+    });
+    const call = await connectConsole(app);
+    const watch = app.store.listWatchlist().find(item => item.tencentCode === symbol.tencentCode);
+    const bars = [{ date: '2026-11-27', open: 1500, high: 1500, low: 1500, close: 1500, volume: 100 }];
+    app.store.publishMarketHistory(symbol, {
+      raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
+    }, [], { sourceDomain: 'gateway' });
+    const collector = app.scanner.collector;
+    t.mock.method(collector, 'fetchQuoteWithFallback', async () => ({
+      source: 'gateway-tencent', name: watch.name, price: 1500, open: 1500, high: 1500, low: 1500, prevClose: 1500,
+      quoteDate: '2026-12-01', quoteObservedAt: now
+    }));
+    t.mock.method(collector, 'fetchMainFlow', async () => null);
+    collector.history.configure({ sources: [] });
+    const readHistory = collector.history.read.bind(collector.history);
+    t.mock.method(collector.history, 'read', async (context, requested, ...args) => {
+      try {
+        return await readHistory(context, requested, ...args);
+      } catch (error) {
+        if (requested.tencentCode === symbol.tencentCode) dailyFinished.resolve(error);
+        throw error;
+      } finally {
+        if (requested.kind === 'index') benchmarkFinished.resolve();
+      }
+    });
+
+    app.store.db.exec('PRAGMA busy_timeout=0');
+    other = new DatabaseSync(join(root, 'finsoft.sqlite'));
+    other.exec('BEGIN IMMEDIATE');
+    scan = call('/api/scan/target', { id: watch.id });
+    try {
+      const [error] = await Promise.race([
+        Promise.all([dailyFinished.promise, benchmarkFinished.promise, announcing.promise]),
+        scan.then(() => assert.fail('公告结束前扫盘提前返回'))
+      ]);
+      assert.match(error.message, /database is locked/);
+    } finally {
+      other.exec('ROLLBACK');
+    }
+    const blocked = await call('/api/gateway/mode', { mode: 'sandbox' });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.data.code, 'busy');
+    release.resolve();
+    assert.equal((await scan).status, 500);
+    assert.equal(collector.annCache.get(symbol.tencentCode)?.items[0].title, '网关公告');
+
+    assert.equal((await call('/api/gateway/mode', { mode: 'sandbox' })).status, 200);
+    assert.equal(collector.annCache.has(symbol.tencentCode), false);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([scan]);
+    other?.close();
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('浏览器验证与切换互斥，纯网关只允许当前模式显式开启浏览器回退', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-verification-'));
+  const opening = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let app, verifying;
+  try {
+    const store = new FinancialStore(join(root, 'finsoft.sqlite'));
+    store.saveMarketVerificationUrl('https://qt.gtimg.cn/');
+    store.close();
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'hybrid', gatewayOptions: {
+      managed: false, probeIntervalMs: 0,
+      clientFactory: () => ({ health: async () => ({ status: 'ok' }), status: () => ({}) })
+    } });
+    const call = await connectConsole(app);
+    const open = t.mock.method(app.sandbox, 'openManual', async () => {
+      opening.resolve();
+      await release.promise;
+      return { opened: true };
+    });
+    verifying = call('/api/sandboxes/verify', {});
+    await Promise.race([opening.promise, verifying.then(() => assert.fail('验证未进入受控等待'))]);
+    const blocked = await call('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.data.code, 'busy');
+    release.resolve();
+    assert.equal((await verifying).status, 200);
+
+    assert.equal((await call('/api/gateway/mode', { mode: 'gateway' })).status, 200);
+    const collector = app.scanner.collector;
+    const quote = t.mock.method(collector, 'fetchQuoteWithFallback', async () => ({}));
+    await collector.lookupSymbol('1.600519', 'sh600519');
+    assert.equal(quote.mock.calls[0].arguments[0], null);
+    assert.equal((await call('/api/sandboxes/verify', {})).status, 200);
+    await collector.lookupSymbol('1.600519', 'sh600519');
+    assert.equal(typeof quote.mock.calls[1].arguments[0].withRequestContext, 'function');
+    assert.equal(open.mock.callCount(), 2);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([verifying]);
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('网关未就绪时保持混合模式及 Chrome，恢复后复用原管理器切换', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-readiness-'));
+  let app, healthy = true, circuitOpen = false, closed = 0;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'hybrid', gatewayOptions: {
+      managed: false, probeIntervalMs: 0, clientFactory: () => ({
+        health: async () => ({ status: healthy ? 'ok' : 'fail' }), status: () => ({ circuitOpen })
+      })
+    } });
+    const call = await connectConsole(app);
+    const manager = app.gatewayManager;
+    assert.equal((await call('/api/gateway/mode', { mode: 'hybrid' })).status, 200);
+    app.sandbox.residents.set('eastmoney', { keepAwake: true, context: { async close() { closed++; } } });
+
+    const assertBlocked = async () => {
+      const result = await call('/api/gateway/mode', { mode: 'gateway' });
+      assert.equal(result.status, 503);
+      assert.equal(result.data.code, 'gateway_not_ready');
+      assert.equal(app.gatewayManager, manager);
+      assert.equal(manager.mode, 'hybrid');
+      assert.equal(app.scanner.collector.marketMode, 'hybrid');
+      assert.equal(app.store.settings().marketMode, 'hybrid');
+      assert.equal(closed, 0);
+    };
+    healthy = false;
+    assert.equal((await call('/api/gateway/probe', {})).data.ready, false);
+    await assertBlocked();
+
+    healthy = true;
+    circuitOpen = true;
+    await call('/api/gateway/probe', {});
+    await assertBlocked();
+
+    circuitOpen = false;
+    const switched = await call('/api/gateway/mode', { mode: 'gateway' });
+    assert.equal(switched.status, 200);
+    assert.equal(switched.data.ready, true);
+    assert.equal(switched.data.configuredMode, 'gateway');
+    assert.equal(app.gatewayManager, manager);
+    assert.equal(closed, 1);
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Chrome 可保存环境变量选中的当前档，热切换按钮跨 8 秒轮询保持锁定', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1',
+  timeout: 20_000
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-switch-browser-'));
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const previousEnv = process.env.FINSOFT_MARKET_MODE;
+  process.env.FINSOFT_MARKET_MODE = 'hybrid';
+  let app, browser, delayHealth = false;
+  try {
+    app = await startApp({ root, port: 0, autoSchedule: false, gatewayOptions: {
+      managed: false, probeIntervalMs: 0,
+      clientFactory: () => ({
+        async health() {
+          if (delayHealth) {
+            started.resolve();
+            await release.promise;
+          }
+          return { status: 'ok' };
+        },
+        status: () => ({})
+      })
+    } });
+    const { chromium } = await import('playwright-core');
+    browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
+    const page = await browser.newPage();
+    await page.clock.install();
+    await page.goto(app.launchUrl);
+    await page.locator('nav [data-view="sandboxes"]').click();
+    const configLabel = page.locator('.algo-card .algo-desc strong');
+    const selectedHybrid = page.locator('[data-market-mode="hybrid"][aria-pressed="true"]');
+    assert.match(await selectedHybrid.innerText(), /保存/);
+    assert.match(await configLabel.innerText(), /sandbox/);
+    assert.match(await page.getByText(/优先于已保存模式/).innerText(), /FINSOFT_MARKET_MODE/);
+    const previousManager = app.gatewayManager;
+    await selectedHybrid.click();
+    await page.waitForSelector('[data-market-mode="hybrid"]:not(:disabled)');
+    assert.match(await configLabel.innerText(), /hybrid/);
+    assert.equal(app.gatewayManager, previousManager);
+    assert.equal(app.store.settings().marketMode, 'hybrid');
+
+    await page.locator('[data-market-mode="sandbox"]').click();
+    await page.waitForSelector('[data-market-mode="sandbox"][aria-pressed="true"]:not(:disabled)');
+    delayHealth = true;
+    let modeRequests = 0;
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/gateway/mode') modeRequests++;
+    });
+    const switchResponse = page.waitForResponse('**/api/gateway/mode');
+    await page.locator('[data-market-mode="gateway"]').click();
+    await Promise.race([started.promise, switchResponse.then(() => assert.fail('探活未进入受控等待'))]);
+    const poll = page.waitForResponse('**/api/state');
+    await page.clock.fastForward(8_000);
+    await poll;
+    assert.equal(await page.locator('[data-market-mode]:disabled').count(), 3);
+    assert.equal(modeRequests, 1);
+    release.resolve();
+    await page.waitForSelector('[data-market-mode="gateway"][aria-pressed="true"]:not(:disabled)');
+    assert.match(await configLabel.innerText(), /gateway/);
+    assert.equal(modeRequests, 1);
+  } finally {
+    if (previousEnv === undefined) delete process.env.FINSOFT_MARKET_MODE;
+    else process.env.FINSOFT_MARKET_MODE = previousEnv;
+    release.resolve();
+    await browser?.close();
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

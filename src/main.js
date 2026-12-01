@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_BARS, compareAllStrategies } from './backtester.js';
 import { nextCronTime, parseCron, previewCron } from './cron.js';
-import { AppError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
+import { AppError, busyError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
 import { compareIntradayStrategies } from './intradayBacktester.js';
 import { MailService } from './mailer.js';
 import { backtestInputVersion, marketHistoryVersion } from './market/history.js';
@@ -41,6 +41,7 @@ const STRATEGY_LABELS = {
   auto: '跟随全局策略'
 };
 const ALLOWED_POSITIONS = ['flat', 'holding', 'sold_watch'];
+const ALLOWED_MARKET_MODES = ['sandbox', 'hybrid', 'gateway'];
 
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -117,33 +118,44 @@ async function startLocalServer(directory, options) {
 
 async function initializeLocalServer(directory, { port, autoSchedule, sandboxOptions, collectorFactory, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
-  const rawMode = String(marketMode ?? process.env.FINSOFT_MARKET_MODE ?? 'sandbox').trim().toLowerCase();
-  const effectiveMode = ['sandbox', 'hybrid', 'gateway'].includes(rawMode) ? rawMode : 'sandbox';
+  const envModeRaw = process.env.FINSOFT_MARKET_MODE?.trim() || '';
+  const envModeOverride = Boolean(marketMode == null && envModeRaw);
+  const persistedMode = store.settings({ strict: false }).marketMode;
+  const rawMode = String(marketMode ?? (envModeRaw || persistedMode) ?? 'sandbox').trim().toLowerCase();
+  const effectiveMode = ALLOWED_MARKET_MODES.includes(rawMode) ? rawMode : 'sandbox';
+  runtime.marketMode = effectiveMode;
   store.syncMarketMode(effectiveMode);
 
-  const managedEnv = process.env.FINSOFT_GATEWAY_MANAGED;
-  const gatewayManaged = gatewayOptions?.managed ?? (managedEnv === undefined ? effectiveMode !== 'sandbox' : managedEnv !== '0' && managedEnv !== 'false');
-  const gatewayManager = runtime.gatewayManager = effectiveMode === 'sandbox' ? null : new MarketGatewayManager({
-    mode: effectiveMode,
-    managed: gatewayManaged,
+  const resolveGatewayManaged = mode => {
+    const managedEnv = process.env.FINSOFT_GATEWAY_MANAGED;
+    return gatewayOptions?.managed ?? (managedEnv === undefined ? mode !== 'sandbox' : managedEnv !== '0' && managedEnv !== 'false');
+  };
+  const createGatewayManager = mode => new MarketGatewayManager({
+    mode,
+    managed: resolveGatewayManaged(mode),
     holidaysProvider: () => {
       try { return store.settings({ strict: false }).holidays || ''; } catch { return ''; }
     },
     ...gatewayOptions
   });
-  if (gatewayManager) {
-    await gatewayManager.start().catch(() => false);
+
+  runtime.gatewayManager = effectiveMode === 'sandbox' ? null : createGatewayManager(effectiveMode);
+  if (runtime.gatewayManager) {
+    await runtime.gatewayManager.start().catch(() => false);
   }
-  const gatewayStatus = () => gatewayManager
-    ? gatewayManager.status()
-    : { mode: 'sandbox', managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
+  const gatewayStatus = (configuredMode = store.settings({ strict: false }).marketMode) => {
+    const base = runtime.gatewayManager
+      ? runtime.gatewayManager.status()
+      : { mode: runtime.marketMode, managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
+    return { ...base, mode: runtime.marketMode, configuredMode, envOverride: envModeOverride };
+  };
 
   const sandbox = runtime.sandbox = new BrowserSandboxRuntime(join(directory, 'profiles'), {
     ...sandboxOptions,
     getSettings: () => store.settings()
   });
-  const collectorOptions = { marketMode: effectiveMode, gatewayClient: gatewayManager?.client ?? null,
-    gatewayAvailable: () => gatewayManager?.available === true };
+  const gatewayAvailable = () => runtime.gatewayManager?.available === true;
+  const collectorOptions = { marketMode: effectiveMode, gatewayClient: runtime.gatewayManager?.client ?? null, gatewayAvailable };
   const collector = collectorFactory
     ? collectorFactory(sandbox, store, collectorOptions)
     : new SandboxMarketCollector(sandbox, store, collectorOptions);
@@ -157,7 +169,106 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
     onSchedulingChanged?.(scanner.enabled);
     return scanner.enabled;
   };
-  const api = createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, gatewayManager, gatewayStatus });
+
+  let activeMarketOps = 0;
+  const assertRunning = () => {
+    if (runtime.closing) throw busyError('服务正在退出');
+  };
+  const assertMarketIdle = () => {
+    if (activeMarketOps > 0 || collector.history?.pending?.size > 0) {
+      throw busyError('当前有扫盘、回测或行情采集正在进行，请稍候完成后再切换行情通道');
+    }
+  };
+  const withMarketOp = async fn => {
+    assertRunning();
+    if (runtime.modeChange) throw busyError('正在切换行情通道，请稍后再试');
+    activeMarketOps++;
+    try {
+      return await fn();
+    } finally {
+      activeMarketOps--;
+    }
+  };
+
+  /** 候选网关在提交切换前归本次操作所有，服务退出也能中止它。 */
+  const prepareGateway = async mode => {
+    let candidate;
+    try {
+      candidate = createGatewayManager(mode);
+      let stopping;
+      runtime.cancelGatewayStart = () => stopping ??= candidate.stop();
+      if (await candidate.start() && candidate.ready) return candidate;
+    } catch (error) {
+      throw gatewayStartFailure(candidate?.lastError || error.message);
+    }
+    throw gatewayStartFailure(candidate.lastError);
+  };
+
+  /** 提交配置和数据域后，才接管候选网关并恢复调度。 */
+  const changeMarketMode = async nextMode => {
+    await scanner.beginModeSwitch();
+    let changed = false;
+    try {
+      assertRunning();
+      assertMarketIdle();
+      const currentSettings = store.settings({ strict: true });
+      if (nextMode === runtime.marketMode) {
+        if (currentSettings.marketMode !== nextMode) store.saveSettings({ marketMode: nextMode });
+        return gatewayStatus(nextMode);
+      }
+
+      const previousManager = runtime.gatewayManager;
+      let nextManager = null;
+      if (nextMode !== 'sandbox') nextManager = previousManager ?? await prepareGateway(nextMode);
+      assertRunning();
+      if (nextMode === 'gateway' && previousManager && !previousManager.status().ready) {
+        throw new AppError('行情网关尚未就绪，已保留混合模式。请探测网关健康后重试', {
+          status: 503, code: 'gateway_not_ready'
+        });
+      }
+      store.syncMarketMode(nextMode, { persist: true });
+      collector.setMarketMode?.({ marketMode: nextMode, gatewayClient: nextManager?.client ?? null, gatewayAvailable });
+      if (nextManager) nextManager.mode = nextMode;
+      runtime.gatewayManager = nextManager;
+      runtime.marketMode = nextMode;
+      runtime.cancelGatewayStart = null;
+      changed = true;
+
+      if (previousManager && !nextManager) await previousManager.stop();
+      if (nextMode === 'gateway') await sandbox.sleepAllResidents();
+      return gatewayStatus(nextMode);
+    } catch (error) {
+      await runtime.cancelGatewayStart?.().catch(() => {});
+      assertRunning();
+      throw error;
+    } finally {
+      runtime.cancelGatewayStart = null;
+      scanner.endModeSwitch(changed);
+    }
+  };
+
+  /** 同时隔离网页、调度器和退出流程发起的行情操作。 */
+  const setMarketMode = async rawNextMode => {
+    const nextMode = String(rawNextMode ?? '').trim().toLowerCase();
+    if (!ALLOWED_MARKET_MODES.includes(nextMode)) {
+      throw new AppError('行情模式仅支持 sandbox / hybrid / gateway');
+    }
+    assertRunning();
+    if (runtime.modeChange) throw busyError('正在切换行情通道，请稍后再试');
+    assertMarketIdle();
+    runtime.modeChange = changeMarketMode(nextMode);
+    try {
+      return await runtime.modeChange;
+    } finally {
+      runtime.modeChange = null;
+    }
+  };
+
+  const api = createApiRoutes({
+    store, sandbox, collector, mail, notifier, scanner, setScheduling,
+    getGatewayManager: () => runtime.gatewayManager,
+    gatewayStatus, setMarketMode, withMarketOp
+  });
 
   let launchToken = randomBytes(32).toString('base64url');
   const session = randomBytes(32).toString('base64url');
@@ -201,7 +312,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
         const latestSignals = store.latestSignalsByTarget(now, holidays);
         const { currentMarketSignal, ...status } = scanner.status(latestSignals, now);
         const watchlist = store.listWatchlist();
-        const marketGateway = gatewayStatus();
+        const marketGateway = gatewayStatus(settings.marketMode);
         if (new URL(request.url, origin).searchParams.get('health') === '1') {
           return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway });
         }
@@ -260,7 +371,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
     store,
     scanner,
     sandbox,
-    gatewayManager,
+    get gatewayManager() { return runtime.gatewayManager; },
+    setMarketMode,
     launchUrl: `${origin}/#session=${launchToken}`,
     issueLaunchUrl() {
       launchToken = randomBytes(32).toString('base64url');
@@ -275,8 +387,15 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
   };
 }
 
-/** 停止接收新请求，给正在提交的本机操作留出返回结果的时间。 */
-async function closeLocalRuntime({ server, requests, scanner, gatewayManager, sandbox, store }) {
+function gatewayStartFailure(reason) {
+  return new AppError(`无法启动 Python 行情网关：${reason || '探活超时，请确认 Python 行情网关可用'}`, {
+    status: 502, code: 'gateway_start_failed'
+  });
+}
+
+/** 停止接收请求并取消候选网关，排空任务后回收当前已接管的运行时。 */
+async function closeLocalRuntime(runtime) {
+  const { server, requests, scanner, sandbox, store } = runtime;
   let forceClose;
   const serverClosed = new Promise(done => {
     if (!server) return done();
@@ -289,8 +408,10 @@ async function closeLocalRuntime({ server, requests, scanner, gatewayManager, sa
     forceClose.unref();
   });
   try {
-    const stopped = await Promise.allSettled([serverClosed, scanner?.stop(), ...requests]);
-    const released = await Promise.allSettled([gatewayManager?.stop(), sandbox?.closeAll()]);
+    const stopped = await Promise.allSettled([
+      serverClosed, scanner?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
+    ]);
+    const released = await Promise.allSettled([runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
     const failure = [...stopped, ...released].find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
   } finally {
@@ -309,7 +430,7 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, gatewayManager, gatewayStatus }) {
+function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp }) {
   const readSymbol = input => normalizeTradableSymbol(input.code, text(input.kind, '类型', { optional: true }));
   const verifiedWatchQuote = async symbol => {
     const quote = await collector.lookupSymbol(symbol.secid, symbol.tencentCode);
@@ -327,16 +448,18 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       setScheduling(Boolean(input.enabled));
       return scanner.status();
     }],
-    ['/api/gateway/probe', async () => {
-      if (!gatewayManager) return gatewayStatus();
-      return gatewayManager.probe();
-    }],
-    ['/api/watchlist/lookup', async input => {
+    ['/api/gateway/probe', () => withMarketOp(async () => {
+      const gatewayManager = getGatewayManager();
+      if (gatewayManager) await gatewayManager.probe();
+      return gatewayStatus();
+    })],
+    ['/api/gateway/mode', input => setMarketMode(text(input.mode, '行情模式'))],
+    ['/api/watchlist/lookup', input => withMarketOp(async () => {
       const sym = readSymbol(input);
       const quote = await verifiedWatchQuote(sym);
       return { ...sym, name: quote.name, price: quote.price, pctChange: quote.pctChange };
-    }],
-    ['/api/watchlist/save', async input => {
+    })],
+    ['/api/watchlist/save', input => withMarketOp(async () => {
       const id = text(input.id, '标识', { optional: true, max: 80 }) || undefined;
       const existing = id ? store.watchItem(id) : null;
       const expectedRevision = id ? readWatchRevision(input) : undefined;
@@ -373,7 +496,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       });
       if (!saved.enabled) scanner.forgetTarget(saved.secid);
       return saved;
-    }],
+    })],
     ['/api/watchlist/open-position', input => store.openInitialStockPosition(text(input.id, '标的ID'), {
       expectedRevision: readWatchRevision(input),
       costPrice: decimal(input.costPrice, '建仓成交价', { min: 0.001, max: 100000 }),
@@ -399,7 +522,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       }
       return store.updateWatchPosition(id, { positionStatus, ...details, confirmCurrentBasis: input.confirmCurrentBasis === true, expectedRevision });
     }],
-    ['/api/watchlist/strategy', async input => {
+    ['/api/watchlist/strategy', input => withMarketOp(async () => {
       const strategy = text(input.strategy, '专属策略');
       if (!ALLOWED_TARGET_STRATEGIES.includes(strategy)) throw new AppError('专属策略无效');
       const id = text(input.id, '标的ID', { optional: true, max: 80 });
@@ -425,14 +548,14 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         return store.setWatchPreferredStrategy(current.id, strategy, existing.decisionRevision);
       }
       return store.saveWatchItem({ ...sym, name, enabled: true, preferredStrategy: strategy });
-    }],
+    })],
     ['/api/watchlist/delete', input => {
       const item = store.deleteWatchItem(text(input.id, '标的ID'), readWatchRevision(input));
       scanner.forgetTarget(item.secid);
       return item;
     }],
-    ['/api/radar/scan', () => scanSectorRotationRadar(collector, store)],
-    ['/api/scorecard/evaluate', async () => {
+    ['/api/radar/scan', () => withMarketOp(() => scanSectorRotationRadar(collector, store))],
+    ['/api/scorecard/evaluate', () => withMarketOp(async () => {
       const result = await evaluateSignalScorecard(store, collector, { nowMs: collector.now?.() ?? Date.now(), forceRecalc: true });
       if (!result.checkedTargets && result.errors.length) {
         const issue = result.errors.find(item => item.verificationRequired) ?? result.errors[0];
@@ -440,7 +563,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
           { status: issue.code === 'scorecard_history_changed' ? 409 : 502, code: issue.code });
       }
       return result;
-    }],
+    })],
     ['/api/signals/review', input => scanner.reviewSignalNow(text(input.id, '信号ID'))],
     ['/api/signals/email', async input => {
       const signal = store.getSignal(text(input.id, '信号ID'));
@@ -458,8 +581,8 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       return sandbox.openManual(sb);
     }],
     ['/api/sandboxes/close', input => sandbox.closeManual(store.sandbox(text(input.id, '沙盒ID')).id)],
-    ['/api/sandboxes/probe', input => collector.probeSandbox(text(input.id, '沙盒ID'))],
-    ['/api/sandboxes/verify', () => collector.openMarketVerification()],
+    ['/api/sandboxes/probe', input => withMarketOp(() => collector.probeSandbox(text(input.id, '沙盒ID')))],
+    ['/api/sandboxes/verify', () => withMarketOp(() => collector.openMarketVerification())],
     ['/api/sandboxes/sleep', async input => ({
       slept: await sandbox.sleepResident(store.sandbox(text(input.id, '沙盒ID')).id)
     })],
@@ -480,7 +603,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       text(input.expression, 'Cron 表达式', { max: 100 }),
       integer(input.count ?? 5, '预览次数', 1, 10)
     )],
-    ['/api/kline/rebuild', async input => {
+    ['/api/kline/rebuild', input => withMarketOp(async () => {
       const sym = readSymbol(input);
       const period = text(input.period ?? 'all', 'K线周期', { optional: true }) || 'all';
       if (!['all', 'day', 'm60', 'm30', 'm15'].includes(period)) {
@@ -489,8 +612,8 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       if (period !== 'all') readBacktestTimeframe(period);
       const periods = period === 'all' ? (MINUTE_PRICES_ENABLED ? ['m60', 'm30', 'm15'] : []) : (period === 'day' ? [] : [period]);
       return await collector.rebuildTargetKlines(sym, { periods });
-    }],
-    ['/api/backtest/run', async input => {
+    })],
+    ['/api/backtest/run', input => withMarketOp(async () => {
       const sym = readSymbol(input);
       const watched = store.findWatchBySecid(sym.secid);
       if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
@@ -572,7 +695,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         canBind,
         ...result
       };
-    }],
+    })],
     ['/api/settings/save', async input => {
       const current = store.settings({ strict: true });
       const patch = {};
@@ -676,7 +799,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       }
 
       store.saveSettings(patch);
-      if (patch.holidays !== undefined && patch.holidays !== current.holidays) await gatewayManager?.syncCalendar();
+      if (patch.holidays !== undefined && patch.holidays !== current.holidays) await getGatewayManager()?.syncCalendar();
       return store.publicSettings();
     }],
     ['/api/push/test', async input => {

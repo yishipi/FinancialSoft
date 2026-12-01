@@ -29,6 +29,7 @@ export class MarketScanner {
   #ticks = new Set();
   #scanSession = randomUUID();
   #stopping = false;
+  #modeSwitching = false;
 
   constructor(store, sandboxRuntime, collector, notifier, { llmReviewer = reviewSignalWithLLM } = {}) {
     this.store = store;
@@ -177,9 +178,41 @@ export class MarketScanner {
     await Promise.allSettled([this.currentRun, ...this.#ticks, ...this.#singleRuns, ...this.#planRuns.values(), ...this.#alertRuns.values()]);
   }
 
+  isBusy() {
+    return Boolean(this.scanning || this.#singleRuns.size || this.#planRuns.size);
+  }
+
+  /** 热切换行情通道前排空空闲定时器并拒绝新扫描任务。 */
+  async beginModeSwitch() {
+    if (this.#stopping) throw busyError('扫描服务正在退出');
+    if (this.#modeSwitching || this.isBusy()) {
+      throw busyError('当前有扫盘或定时任务正在进行，请稍候完成后再切换行情通道');
+    }
+    this.#modeSwitching = true;
+    await Promise.allSettled([...this.#ticks]);
+    if (this.isBusy()) {
+      this.#modeSwitching = false;
+      throw busyError('当前有扫盘或定时任务正在进行，请稍候完成后再切换行情通道');
+    }
+  }
+
+  /** 新通道重新按日历调度，当前行情仍须经过正常扫描后才能解除暂停。 */
+  endModeSwitch(changed = false) {
+    if (changed) {
+      this.nextScanAt = Date.now();
+      this.consecutiveFailures = 0;
+      this.detectedHolidayDate = '';
+      this.holidayProbeUntil = 0;
+      this.staleDateStreak = 0;
+      this.staleDateDay = '';
+      this.lastError = '';
+    }
+    this.#modeSwitching = false;
+  }
+
   /** 跟踪定时器已经发起的工作，退出时等待其完成。 */
   tick() {
-    if (this.#stopping) return Promise.resolve();
+    if (this.#stopping || this.#modeSwitching) return Promise.resolve();
     if (this.#ticks.size) return this.#ticks.values().next().value;
     const run = Promise.resolve().then(() => this.#executeTick()).finally(() => this.#ticks.delete(run));
     this.#ticks.add(run);
@@ -187,7 +220,7 @@ export class MarketScanner {
   }
 
   async #executeTick() {
-    if (this.#stopping || this.scanning || this.#planRuns.size) return;
+    if (this.#stopping || this.#modeSwitching || this.scanning || this.#planRuns.size) return;
     try {
       const now = Date.now();
       const settings = this.store.settings();
@@ -242,6 +275,7 @@ export class MarketScanner {
     const existing = this.#planRuns.get(plan.id);
     if (existing) return existing;
     if (this.#stopping) return Promise.reject(busyError('扫描服务正在退出'));
+    if (this.#modeSwitching) return Promise.reject(busyError('正在切换行情通道，请稍后再试'));
     const run = Promise.resolve().then(() => this.#executeCronPlan(plan, nowMs))
       .finally(() => this.#planRuns.delete(plan.id));
     this.#planRuns.set(plan.id, run);
@@ -290,6 +324,7 @@ export class MarketScanner {
   /** 执行完整扫描：大盘全景 + 所有启用的自选标的。 */
   async scanNow({ trigger = 'manual', suppressPerSignalAlert = false } = {}, admitted) {
     if (this.#stopping && admitted !== ADMITTED_CRON) throw busyError('扫描服务正在退出');
+    if (this.#modeSwitching) throw busyError('正在切换行情通道，请稍后再试');
     while (this.currentRun) {
       if (!suppressPerSignalAlert || this.currentRunSuppressesAlerts) return await this.currentRun;
       // 简报需要自己的静默扫描，普通扫描的逐条推送行为已确定。
@@ -465,6 +500,7 @@ export class MarketScanner {
   /** 单独扫描指定自选标的。 */
   async scanSingleTarget(watchId) {
     if (this.#stopping) throw busyError('扫描服务正在退出');
+    if (this.#modeSwitching) throw busyError('正在切换行情通道，请稍后再试');
     const run = this.#scanSingleTarget(watchId);
     this.#singleRuns.add(run);
     try {
