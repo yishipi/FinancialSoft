@@ -1,5 +1,5 @@
 import { buyAndHoldSeries, computePerformanceStats, decisionCoverage, downsampleCurve } from './backtestMetrics.js';
-import { prepareDailyReplay, selectReplaySegment } from './market/replay.js';
+import { pointInTimeAdjustedWindow, prepareDailyReplay, selectReplaySegment } from './market/replay.js';
 import { openingFillPrice } from './market/exchangeRules.js';
 import { calcBollinger, calcRSI, sma } from './indicators.js';
 import { AppError } from './input.js';
@@ -11,13 +11,15 @@ import {
   detectMarketRegimeHMM
 } from './shortTermMath.js';
 
-import { prepareDailyStrategyFactors } from './strategyFactors.js';
+import { calcVolumePriceFactors, prepareDailyStrategyFactors } from './strategyFactors.js';
 import { affordableBuyShares, halfSaleShares, saleFee, settleSale, stampDutyRateFor, tradeFee } from './tradingCosts.js';
 
 export const BACKTEST_WARMUP = 60;
 export const MIN_BACKTEST_BARS = 75;
 
 export const BACKTEST_STRATEGIES = [
+  { id: 'market_vp_trend', name: '大盘量价闸门 + 个股量价共振', description: '大盘量价三态总闸过滤系统性下跌风险（空头关闸、震荡降仓至60%），叠加个股相对强弱 RS、20日量价成本线 VWAP、OBV 与缩量回踩/放量突破共振' },
+  { id: 'vp_mean_reversion', name: '量价确认均值回归', description: '在大盘非放量破位前提下，仅于布林/RSI 超卖叠加地量缩量企稳、放量探底长下影或 OBV 底背离时低吸，并配 7 日时间止损防下跌中继接飞刀' },
   { id: 'asymmetric_reentry', name: '宽卖严买 + 卖后回接 V3', description: '针对 A 股高波动设计：震荡冲高果断落袋、趋势态先减半防卖飞，卖后自动盯「折价企稳低吸」与「右侧突破纠错」双路径接回' },
   { id: 'adaptive_short', name: 'HMM 自适应短线组合 V2', description: 'MA60趋势锚 + HMM状态机（趋势态RSRS+卡尔曼共振，震荡态仅顺大势低吸，下跌态严格空仓）+ 移动追踪止盈与止损冷却' },
   { id: 'rsrs', name: 'RSRS 右偏修正斜率', description: '光大金工经典择时：高低价回归斜率右偏标准分 >0.7 买入，<-0.65 或移动止盈离场' },
@@ -37,10 +39,13 @@ export function runBacktest({
   trailingActivatePct = 0.08, trailingDrawdownPct = 0.075, preparedMarket
 }) {
   const market = preparedMarket ?? prepareDailyMarket(bars, rawBars, historyEvidence, symbol.kind);
-  const { series, factors, benchmark, warmup } = market;
+  const { series, factors, benchmark, warmup, corporateActions, corporateActionCount = 0 } = market;
   const stampDutyRate = stampDutyRateFor(symbol.kind);
   const fractional = symbol.kind === 'index';
-  const sizingNote = fractional ? '指数标的按净值比例模拟（免征印花税）' : '按各笔成交价和含费现金计算可买数量，资金不足时跳过该笔委托';
+  const baseSizingNote = fractional ? '指数标的按净值比例模拟（免征印花税）' : '按各笔成交价和含费现金计算可买数量，资金不足时跳过该笔委托';
+  const sizingNote = corporateActionCount > 0
+    ? `${baseSizingNote}；已按核验除权记录复原 ${corporateActionCount} 次分红/送转现金流`
+    : baseSizingNote;
   const meta = BACKTEST_STRATEGIES.find(strategy => strategy.id === strategyId);
 
   let cash = initialCapital;
@@ -60,13 +65,44 @@ export function runBacktest({
 
   for (let i = warmup; i < series.length; i++) {
     const bar = series[i];
+    const corpEvent = corporateActions?.get(bar.date) ?? null;
+    if (corpEvent) {
+      if (shares > 0) {
+        if (corpEvent.dividend > 0) {
+          const payout = shares * corpEvent.dividend;
+          cash += payout;
+          entryCost = Math.max(1e-6, entryCost - payout);
+          peakValue = Math.max(0, peakValue - payout);
+          entryPrice = Math.max(0.001, entryPrice - corpEvent.dividend);
+        }
+        if (corpEvent.splitRatio > 1) {
+          const rawShares = shares * corpEvent.splitRatio;
+          const nextShares = fractional ? rawShares : Math.floor(rawShares);
+          const leftover = rawShares - nextShares;
+          if (leftover > 1e-8) {
+            const cashOut = leftover * corpEvent.exRightPrevClose;
+            cash += cashOut;
+            const keepRatio = nextShares / rawShares;
+            entryCost = Math.max(1e-6, entryCost * keepRatio);
+            peakValue *= keepRatio;
+          }
+          shares = nextShares;
+          entryPrice = entryPrice / corpEvent.splitRatio;
+        }
+      }
+      if (lastSellPrice > 0) {
+        lastSellPrice = Math.max(0.001, (lastSellPrice - corpEvent.dividend) / corpEvent.splitRatio);
+      }
+    }
     if (pending) {
       const buying = pending.side === 'buy';
-      const fill = openingFillPrice(bar, bar.referencePrevClose ?? series[i - 1].close, buying, slippageRate, symbol);
+      const fill = openingFillPrice(bar, bar.referencePrevClose ?? corpEvent?.exRightPrevClose ?? series[i - 1].close, buying, slippageRate, symbol);
       if (buying) {
+        const positionScale = pending.positionScale;
         pending = null;
         if (fill != null) {
-          const qty = affordableBuyShares(cash, fill, commissionRate, fractional, symbol);
+          const budget = positionScale > 0 && positionScale < 1 ? cash * positionScale : cash;
+          const qty = affordableBuyShares(budget, fill, commissionRate, fractional, symbol);
           if (qty > 0) {
             const gross = qty * fill;
             const fee = tradeFee(gross, commissionRate);
@@ -136,7 +172,11 @@ export function runBacktest({
         preparedFactors, unrealized, trimmedOnce, lastSellPrice, barsSinceSell: lastSellIdx >= 0 ? i - lastSellIdx : 999
       });
     if (holding ? ['sell', 'sell_half'].includes(signal.action) : signal.action === 'buy') {
-      pending = upgradeExitOrder(pending, { side: signal.action, reason: signal.executionReason ?? signal.reason });
+      pending = upgradeExitOrder(pending, {
+        side: signal.action,
+        reason: signal.executionReason ?? signal.reason,
+        positionScale: signal.positionScale
+      });
     }
   }
 
@@ -155,20 +195,27 @@ export function runBacktest({
   };
 }
 
-/** 模拟从空仓开始，指标只使用当时可见且同口径的已收盘日 K。 */
+/** 模拟从空仓开始，指标只使用截至信号日的时点口径日 K，并按核验除权事件复原分红送转。 */
 function prepareDailyMarket(bars, rawBars, evidence, kind) {
   const original = rawBars ?? bars;
-  const replay = prepareDailyReplay({ ...evidence, rawBars: original, adjustedBars: rawBars ? bars : original, kind });
+  const replay = prepareDailyReplay({ ...evidence, rawBars: original, adjustedBars: rawBars ? bars : original, kind, allowCorporateActions: true });
   const series = selectReplaySegment(original, replay, segment => segment.length >= MIN_BACKTEST_BARS);
   requireDailyHistory(series);
   const warmup = BACKTEST_WARMUP;
+  const marketDailyBars = Array.isArray(evidence?.marketDailyBars) ? evidence.marketDailyBars : [];
+  const corporateActions = replay.corporateActions ?? new Map();
+  const segmentDates = new Set(series.slice(warmup).map(bar => bar.date));
+  const corporateActionCount = [...corporateActions.keys()].filter(date => segmentDates.has(date)).length;
   const factors = series.map((_, i) => i < warmup || i === series.length - 1
-    ? null : prepareDailyStrategyFactors(series.slice(Math.max(0, i - 119), i + 1)));
+    ? null : prepareDailyStrategyFactors(pointInTimeAdjustedWindow(series, i, corporateActions, 120), marketDailyBars));
   const warning = [
     series.length < original.length ? '日 K 存在缺行或价格口径断点，仅模拟可核验的连续区间' : '',
     evidence?.historicalExcludedThrough ? `历史除权参考前收待核验，已排除 ${evidence.historicalExcludedThrough} 及更早日 K` : ''
   ].filter(Boolean).join('。');
-  return { series, factors, warmup, warning, availableDays: original.length, benchmark: buyAndHoldSeries(series.slice(warmup)) };
+  return {
+    series, factors, warmup, warning, availableDays: original.length, corporateActions, corporateActionCount,
+    benchmark: buyAndHoldSeries(series.slice(warmup), corporateActions)
+  };
 }
 
 function requireDailyHistory(bars) {
@@ -247,6 +294,98 @@ export function evaluateStrategySignal(strategyId, subBars, subCloses, holding, 
   const ma20Prev = factors ? factors.ma20Prev : sma(subCloses.slice(0, -5), 20);
   const ma60 = factors ? factors.ma60 : sma(subCloses, 60);
   const dayRet = prev?.close > 0 ? (last.close - prev.close) / prev.close : 0;
+
+  if (strategyId === 'market_vp_trend') {
+    const vp = factors?.vp ?? calcVolumePriceFactors(subBars);
+    const gate = factors?.marketGate ?? { available: false, state: 'neutral', positionScale: 1, rs20: null, rs5: null };
+    const kf = factors ? factors.kf : calcKalmanTrend(subCloses);
+    if (!vp?.volReady || ma20 == null || vp.vwap20 == null) return { action: 'hold' };
+
+    if (holding) {
+      if (gate.state === 'bear_weak' && (last.close < vp.vwap20 || last.close < ma20 || (rsrs && rsrs.rightSkewScore <= -0.45))) {
+        return { action: 'sell', reason: '大盘量价转空且个股失守量价成本线/MA20，防守离场' };
+      }
+      if (holdDays >= 2 && (ctx.unrealized ?? 0) >= 0.03 && vp.volRatio20 >= 1.75 && vp.clv <= 0.35) {
+        if (!ctx.trimmedOnce && gate.state === 'bull_expand') {
+          return { action: 'sell_half', reason: `高位放量滞涨(量比${vp.volRatio20}，收盘位${vp.clv})先减半锁盈`, executionReason: '高位放量滞涨减半锁盈' };
+        }
+        return { action: 'sell', reason: `高位放量滞涨/上影出货(量比${vp.volRatio20}，收盘位${vp.clv})离场` };
+      }
+      if (holdDays >= 2 && last.close < vp.vwap20 * 0.99 && last.close < ma20 && vp.volRatio20 >= 1.15) {
+        return { action: 'sell', reason: `放量跌破20日量价成本线(${vp.vwap20.toFixed(2)})与MA20` };
+      }
+      if (holdDays >= 3 && ((rsrs && rsrs.rightSkewScore <= -0.65) || (kf && kf.velocityPct <= -0.32 && last.close < ma20))) {
+        return { action: 'sell', reason: '个股趋势动能明显转弱离场' };
+      }
+      return { action: 'hold' };
+    }
+
+    if (gate.state === 'bear_weak' || dayRet >= 0.065) return { action: 'hold' };
+    const rsSupported = gate.rs20 == null || gate.rs20 > -0.04 || (gate.rs5 != null && gate.rs5 > 0.01);
+    if (!rsSupported) return { action: 'hold' };
+
+    const trendUp = last.close > ma20 && last.close >= vp.vwap20 && (ma20Prev == null || ma20 >= ma20Prev * 0.998);
+    const momentumReady = last.close >= vp.high20 * 0.992 || (rsrs && rsrs.rightSkewScore >= 0.55) || (kf && kf.velocityPct >= 0.2);
+    if (gate.state !== 'range_shrink' && trendUp && vp.volRatio20 >= 1.3 && vp.clv >= 0.62 && (vp.obvBreakout || vp.obvRising) && momentumReady) {
+      return {
+        action: 'buy',
+        positionScale: gate.positionScale,
+        reason: `大盘放量多头 + 个股放量有效突破(量比${vp.volRatio20}，CLV=${vp.clv}，站上VWAP20)`
+      };
+    }
+
+    const mediumTrendOk = (!ma60 || (last.close >= ma60 * 0.985 && ma20 >= ma60 * 0.985));
+    const nearSupport = last.close <= ma20 * 1.035 && last.close >= ma20 * 0.965;
+    if (mediumTrendOk && nearSupport && vp.volRatio20 <= 0.78 && vp.clv >= 0.55 && dayRet >= -0.015 &&
+        (!rsrs || rsrs.rightSkewScore > -0.35)) {
+      return {
+        action: 'buy',
+        positionScale: gate.positionScale,
+        reason: `大盘非空头 + 多头缩量回踩企稳(量比${vp.volRatio20}，CLV=${vp.clv}，仓位系数${Math.round(gate.positionScale * 100)}%)`
+      };
+    }
+    return { action: 'hold' };
+  }
+
+  if (strategyId === 'vp_mean_reversion') {
+    const vp = factors?.vp ?? calcVolumePriceFactors(subBars);
+    const gate = factors?.marketGate ?? { available: false, state: 'neutral', positionScale: 1 };
+    const boll = factors ? factors.boll : calcBollinger(subCloses, 20, 2);
+    const rsi6 = factors ? factors.rsi6 : calcRSI(subCloses, 6);
+    if (!boll || rsi6 == null || !vp?.volReady) return { action: 'hold' };
+
+    if (holding) {
+      if (boll.percentB >= 0.75 || rsi6 >= 72) {
+        return { action: 'sell', reason: `量价均值回归兑现(%B=${boll.percentB}, RSI6=${rsi6})` };
+      }
+      if ((ctx.unrealized ?? 0) >= 0.035 && vp.volRatio20 >= 1.6 && vp.clv <= 0.38) {
+        return { action: 'sell', reason: `反弹遇放量上影抛压(量比${vp.volRatio20}，CLV=${vp.clv})落袋` };
+      }
+      if (gate.state === 'bear_weak' && ((ctx.unrealized ?? 0) > 0.01 || dayRet <= -0.02)) {
+        return { action: 'sell', reason: '大盘量价转空，均值回归防守平仓' };
+      }
+      if (holdDays >= 7 && (ctx.unrealized ?? 0) < 0.015) {
+        return { action: 'sell', reason: `时间止损：持有满 ${holdDays} 日未脱离成本区` };
+      }
+      return { action: 'hold' };
+    }
+
+    if (gate.state === 'bear_weak') return { action: 'hold' };
+    if (boll.percentB <= 0.16 && rsi6 <= 30) {
+      const shrinkStabilize = vp.volRatio20 <= 0.75 && vp.clv >= 0.45;
+      const panicWashout = vp.volRatio20 >= 1.35 && vp.clv >= 0.65;
+      const obvDiv = vp.obvBullDiv && vp.clv >= 0.5;
+      if (shrinkStabilize || panicWashout || obvDiv) {
+        const tag = shrinkStabilize ? `地量企稳(量比${vp.volRatio20})` : panicWashout ? `放量探底出清(量比${vp.volRatio20}, CLV=${vp.clv})` : 'OBV量价底背离';
+        return {
+          action: 'buy',
+          positionScale: gate.state === 'bull_expand' ? 1 : 0.6,
+          reason: `超卖(%B=${boll.percentB}, RSI6=${rsi6}) + ${tag}`
+        };
+      }
+    }
+    return { action: 'hold' };
+  }
 
   if (strategyId === 'asymmetric_reentry') {
     const hmm = factors ? factors.hmm : detectMarketRegimeHMM(subBars);

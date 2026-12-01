@@ -407,7 +407,8 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   );
 
   // 运行第一+第二梯队短线数学算法包，并按「单标的专属策略 / 全局模式」计算最终评分
-  const strategyFactors = prepareDailyStrategyFactors(dailyKline);
+  const marketDailyBars = marketOverview?.shKline || [];
+  const strategyFactors = prepareDailyStrategyFactors(dailyKline, marketDailyBars);
   const shortTerm = analyzeTargetShortTerm({ ...bundle, dailyKline, strategyFactors }, marketOverview, settings);
   if (sellLocked && ACTION_RANK[shortTerm.action] < 0) {
     shortTerm.action = 'hold';
@@ -440,7 +441,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   let score = baseScore;
 
   if (canRunBoundSignal) {
-    const factors = strategyBars === dailyKline ? strategyFactors : prepareDailyStrategyFactors(strategyBars);
+    const factors = strategyBars === dailyKline ? strategyFactors : prepareDailyStrategyFactors(strategyBars, marketDailyBars);
     const { subBars, subCloses } = factors;
     const isHolding = posStatus === 'holding';
     const holdDays = (isHolding && openedDateStr)

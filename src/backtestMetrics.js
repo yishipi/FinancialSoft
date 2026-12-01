@@ -104,7 +104,17 @@ export function downsampleCurve(curve, maxPoints = 120) {
   );
   return points.map(point => ({ ...point, equity: +point.equity.toFixed(2), benchmark: +point.benchmark.toFixed(2) }));
 }
-/** 连续原始价格区间的买入持有基准，初值为 1。 */
-export function buyAndHoldSeries(bars) {
-  return bars.map(bar => bar.close / bars[0].close);
+/** 连续原始价格区间的全收益买入持有基准，初值为 1（支持按核验除权事件计入现金分红与送转）。 */
+export function buyAndHoldSeries(bars, corporateActions = null) {
+  if (!corporateActions?.size) return bars.map(bar => bar.close / bars[0].close);
+  const nav = [1];
+  for (let i = 1; i < bars.length; i++) {
+    const prevClose = bars[i - 1].close;
+    const event = corporateActions.get(bars[i].date);
+    const factor = prevClose > 0
+      ? (event ? (bars[i].close * event.splitRatio + event.dividend) / prevClose : bars[i].close / prevClose)
+      : 1;
+    nav.push(nav[i - 1] * factor);
+  }
+  return nav;
 }

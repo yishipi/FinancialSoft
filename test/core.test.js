@@ -503,7 +503,9 @@ test('local historical backtester enforces T+1, fees, and compares all 6 strateg
   }
 
   const comp = compareAllStrategies({ bars, symbol: { code: '600519', kind: 'stock' }, name: '测试标的' });
-  assert.equal(comp.results.length, 6);
+  assert.equal(comp.results.length, 8);
+  assert.ok(comp.results.some(r => r.strategyId === 'market_vp_trend'));
+  assert.ok(comp.results.some(r => r.strategyId === 'vp_mean_reversion'));
   assert.ok(comp.results.some(r => r.strategyId === 'asymmetric_reentry'));
   assert.ok(comp.bestStrategyId && comp.diagnosis.length > 10);
 });
@@ -1851,7 +1853,7 @@ test('real Chrome browser sandbox probes live Eastmoney+Tencent data and runs re
     });
     const bt = await btRes.json();
     assert.equal(btRes.status, 200, JSON.stringify(bt));
-    assert.equal(bt.results.length, 6);
+    assert.equal(bt.results.length, 8);
     assert.ok(bt.period.tradingDays >= 15 && bt.period.tradingDays <= 300);
     assert.equal(bt.historyCoverage.selectedBars, bt.period.tradingDays + 60);
     assert.ok(bt.historyCoverage.availableBars >= bt.historyCoverage.selectedBars);

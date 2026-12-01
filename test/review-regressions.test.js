@@ -561,7 +561,7 @@ test('平盘回测无唯一最优，短区间年化和不足窗口按真实天�
   assert.equal(result.bestStrategyId, null);
   assert.equal(result.historyCoverage.canCompare, true);
   assert.equal(result.historyCoverage.canRank, false);
-  assert.equal(result.results.length, 6);
+  assert.equal(result.results.length, 8);
   assert.ok(result.results.every(r => r.tradeCount === 0 && r.excessReturnPct === 0));
   assert.match(result.diagnosis, /无差异/);
   assert.match(result.diagnosis, /持平/);

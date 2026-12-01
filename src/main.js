@@ -865,7 +865,7 @@ function currentBacktestVersion(store, symbol, now, timeframe = 'day') {
     history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
   if (timeframe === 'day') {
     const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
-      marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind });
+      marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind, allowCorporateActions: true });
     const latest = replay.days.get(requiredDate);
     if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
   }

@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { analyzeTarget } from '../src/analyzer.js';
-import { affordableBuyShares, compareAllStrategies, isLimitUpPrice, runBacktest } from '../src/backtester.js';
-import { computePerformanceStats, decisionCoverage } from '../src/backtestMetrics.js';
+import { affordableBuyShares, compareAllStrategies, evaluateStrategySignal, isLimitUpPrice, runBacktest } from '../src/backtester.js';
+import { buyAndHoldSeries, computePerformanceStats, decisionCoverage } from '../src/backtestMetrics.js';
 import { calcBollinger } from '../src/indicators.js';
-import { prepareDailyReplay } from '../src/market/replay.js';
+import { detectVerifiedExRightEvent, pointInTimeAdjustedWindow, prepareDailyReplay } from '../src/market/replay.js';
+import { calcMarketVolumePriceRegime, calcVolumePriceFactors, prepareDailyStrategyFactors } from '../src/strategyFactors.js';
 import { compareIntradayStrategies, findDailyMismatchDates, runIntradayBacktest } from '../src/intradayBacktester.js';
 import { buildDailyCalendar, isIntradayBarGap } from '../src/intradayKlines.js';
 import { alignLatestDailyBar, parseIntradayBarRow, SandboxMarketCollector, syncLatestBar } from '../src/marketData.js';
@@ -1132,4 +1133,133 @@ test('复盘撤销按各期限已保存的基准日和期末日判断', () => {
     assert.equal(store.getSignal(signal.id).evalRet1d, null);
     assert.equal(store.getSignal(signal.id).evaluationEvidence.evalRet1d.pending, true);
   } finally { store.close(); }
+});
+
+test('大盘量价闸门阻止空头态买入、支持量价共振与时间止损，且绝不泄露未来大盘行情', () => {
+  const dates = tradingDates(110);
+  const makeBar = (date, close, volume = 1000, { open = close * 0.995, high = close * 1.01, low = close * 0.99 } = {}) => ({
+    date, open: +open.toFixed(3), close: +close.toFixed(3), high: +high.toFixed(3), low: +low.toFixed(3), volume
+  });
+
+  // 1) 构造上行放量大盘 vs 下行空头大盘
+  const bullMarket = dates.map((d, i) => makeBar(d, 3000 + i * 6, i >= 80 ? 1500 : 1000));
+  const bearMarket = dates.map((d, i) => makeBar(d, i < 50 ? 3300 : 3300 - (i - 50) * 14, i >= 80 ? 1800 : 1000, {
+    open: (i < 50 ? 3300 : 3300 - (i - 50) * 14) * 1.015,
+    high: (i < 50 ? 3300 : 3300 - (i - 50) * 14) * 1.02,
+    low: (i < 50 ? 3300 : 3300 - (i - 50) * 14) * 0.995
+  }));
+
+  // 构造一只在第 90 日放量突破的个股
+  const stock = dates.map((d, i) => {
+    if (i < 89) return makeBar(d, 10 + (i % 5) * 0.05 + i * 0.015, 1000);
+    if (i === 89) return makeBar(d, 12.1, 2200, { open: 11.55, high: 12.15, low: 11.5 });
+    return makeBar(d, 12.1 + (i - 89) * 0.08, 1300);
+  });
+
+  const sub90 = stock.slice(0, 90);
+  const bullFactors = prepareDailyStrategyFactors(sub90, bullMarket.slice(0, 90));
+  const bearFactors = prepareDailyStrategyFactors(sub90, bearMarket.slice(0, 90));
+  assert.equal(bullFactors.marketGate.state, 'bull_expand');
+  assert.equal(bearFactors.marketGate.state, 'bear_weak');
+  assert.equal(bullFactors.vp.volReady, true);
+  assert.ok(bullFactors.vp.volRatio20 >= 1.8);
+
+  const bullSignal = evaluateStrategySignal('market_vp_trend', bullFactors.subBars, bullFactors.subCloses, false, bullFactors.rsrs, 0, { preparedFactors: bullFactors });
+  const bearSignal = evaluateStrategySignal('market_vp_trend', bearFactors.subBars, bearFactors.subCloses, false, bearFactors.rsrs, 0, { preparedFactors: bearFactors });
+  assert.equal(bullSignal.action, 'buy');
+  assert.equal(bullSignal.positionScale, 1);
+  assert.equal(bearSignal.action, 'hold');
+
+  // 2) 零前视校验：向大盘追加未来暴跌日（date > signalDate），当日状态与决策必须完全一致
+  const bullWithFutureCrash = [
+    ...bullMarket.slice(0, 90),
+    makeBar(dates[90], 2500, 5000, { open: 3400, high: 3400, low: 2500 })
+  ];
+  const regimeBefore = calcMarketVolumePriceRegime(bullMarket.slice(0, 90), sub90);
+  const regimeWithFuture = calcMarketVolumePriceRegime(bullWithFutureCrash, sub90);
+  assert.deepEqual(regimeWithFuture, regimeBefore);
+
+  // 3) vp_mean_reversion 时间止损：持有满 7 日且未脱离成本区自动退出
+  const flatBars = dates.slice(0, 80).map(d => makeBar(d, 10, 1000));
+  const flatFactors = prepareDailyStrategyFactors(flatBars, bullMarket.slice(0, 80));
+  const timeStop = evaluateStrategySignal('vp_mean_reversion', flatFactors.subBars, flatFactors.subCloses, true, flatFactors.rsrs, 7, {
+    preparedFactors: flatFactors, unrealized: 0.004
+  });
+  assert.equal(timeStop.action, 'sell');
+  assert.match(timeStop.reason, /时间止损/);
+
+  // 4) 实盘 analyzeTarget 绑定 market_vp_trend 同步读取 marketOverview.shKline
+  const watchItem = { ...symbol, name: '量价共振', preferredStrategy: 'market_vp_trend', positionStatus: 'flat' };
+  const last = sub90.at(-1);
+  const bundle = {
+    capturedAt: `${last.date}T15:00:00+08:00`, watchItem,
+    quote: { price: last.close, prevClose: sub90.at(-2).close, pctChange: 4.5, quoteDate: last.date, quoteObservedAt: Date.parse(`${last.date}T15:00:00+08:00`) },
+    dailyKline: sub90, strategyDailyKline: sub90, dailyKlineAligned: true
+  };
+  const liveBull = analyzeTarget(bundle, { score: 72, pctChange: 0.8 }, {}, { shKline: bullMarket.slice(0, 90) });
+  const liveBear = analyzeTarget(bundle, { score: 45, pctChange: -1.8 }, {}, { shKline: bearMarket.slice(0, 90) });
+  assert.equal(liveBull.action, 'buy');
+  assert.equal(liveBear.action, 'hold');
+});
+
+test('已核验的现金分红与送转除权复原连续回测，保持零前视与财富守恒，未标注断点仍硬切段', () => {
+  const dates = tradingDates(150);
+  const exDivIdx = 90;
+  const exSplitIdx = 120;
+  const dividend = 0.5;
+  const splitRatio = 2;
+
+  // 构造真实价格轨迹：0..89 恒定 10.00；第 90 日纯现金分红 0.50 -> 9.50；第 120 日 10送10 -> 4.75
+  const raw = dates.map((date, i) => {
+    const close = i < exDivIdx ? 10 : i < exSplitIdx ? 9.5 : 4.75;
+    return { date, open: close, high: close + 0.05, low: close - 0.05, close, volume: 10000 };
+  });
+  const adjusted = dates.map((date, i) => {
+    const bar = { ...raw[i] };
+    if (i < exDivIdx) {
+      for (const k of ['open', 'high', 'low', 'close']) bar[k] = +((bar[k] - dividend) / splitRatio).toFixed(4);
+    } else if (i < exSplitIdx) {
+      for (const k of ['open', 'high', 'low', 'close']) bar[k] = +(bar[k] / splitRatio).toFixed(4);
+    }
+    if (i === exDivIdx) bar.exRightPreviousDate = dates[exDivIdx - 1];
+    if (i === exSplitIdx) bar.exRightPreviousDate = dates[exSplitIdx - 1];
+    return bar;
+  });
+
+  // 1) 未开启 allowCorporateActions 时保持原有切段行为；开启后识别现金分红与拆股且不断链
+  const strictReplay = prepareDailyReplay({ rawBars: raw, adjustedBars: adjusted, marketDailyBars: raw, kind: 'stock' });
+  assert.equal(strictReplay.basisBreaks.has(dates[exDivIdx]), true);
+  assert.equal(strictReplay.days.get(dates[exDivIdx]).unexplained, true);
+
+  const corpReplay = prepareDailyReplay({ rawBars: raw, adjustedBars: adjusted, marketDailyBars: raw, kind: 'stock', allowCorporateActions: true });
+  assert.equal(corpReplay.corporateActions.get(dates[exDivIdx])?.type, 'cash_dividend');
+  assert.equal(corpReplay.corporateActions.get(dates[exDivIdx])?.dividend, 0.5);
+  assert.equal(corpReplay.corporateActions.get(dates[exSplitIdx])?.type, 'split');
+  assert.equal(corpReplay.corporateActions.get(dates[exSplitIdx])?.splitRatio, 2);
+  assert.equal(corpReplay.days.get(dates.at(-1)).start, 0);
+
+  // 未标注 exRightPreviousDate 的价格跳变绝不被当作除权放行
+  const unmarked = adjusted.map(({ exRightPreviousDate, ...rest }) => rest);
+  const unmarkedReplay = prepareDailyReplay({ rawBars: raw, adjustedBars: unmarked, marketDailyBars: raw, kind: 'stock', allowCorporateActions: true });
+  assert.equal(unmarkedReplay.corporateActions.size, 0);
+  assert.equal(unmarkedReplay.days.get(dates[exDivIdx]).unexplained, true);
+
+  // 2) 全收益买入持有基准跨分红与拆股财富守恒（总收益 = 0%）
+  const nav = buyAndHoldSeries(raw.slice(60), corpReplay.corporateActions);
+  assert.ok(Math.abs(nav.at(-1) - 1) < 1e-6);
+
+  // 3) 时点前复权窗口严格零前视：截至第 89 日不受第 90 日/第 120 日未来除权影响
+  const winBeforeDiv = pointInTimeAdjustedWindow(raw, exDivIdx - 1, corpReplay.corporateActions, 120);
+  assert.equal(winBeforeDiv.at(-1).close, 10);
+  assert.equal(winBeforeDiv[0].close, 10);
+  const winAfterDiv = pointInTimeAdjustedWindow(raw, exDivIdx, corpReplay.corporateActions, 120);
+  assert.equal(winAfterDiv.at(-1).close, 9.5);
+  assert.equal(winAfterDiv.at(-2).close, 9.5);
+
+  // 4) 完整 150 日回测不断链，覆盖至最后一天且包含除权复原说明
+  const bt = compareAllStrategies({ bars: adjusted, rawBars: raw, historyEvidence: { marketDailyBars: raw }, symbol });
+  assert.equal(bt.historyCoverage.selectedBars, 150);
+  assert.equal(bt.period.endDate, dates.at(-1));
+  assert.equal(bt.results[0].benchmarkReturnPct, 0);
+  assert.match(bt.sizingNote, /已按核验除权记录复原 2 次分红\/送转现金流/);
 });

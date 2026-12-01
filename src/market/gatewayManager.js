@@ -19,7 +19,7 @@ function sleep(ms) {
 
 function killProcessTreeWindows(pid) {
   return new Promise(done => {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2_000 }, () => done());
+    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 800 }, () => done());
   });
 }
 
@@ -311,7 +311,9 @@ export class MarketGatewayManager {
       child.once('exit', resolve);
       try {
         if (process.platform === 'win32') await killProcessTreeWindows(child.pid);
-        else try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+        if (child.exitCode == null && child.signalCode == null) {
+          try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+        }
         await waitForExit(promise, 1_000);
       } finally {
         child.off('exit', resolve);
