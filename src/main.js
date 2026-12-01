@@ -1,0 +1,872 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createServer as createPipeServer } from 'node:net';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_BARS, compareAllStrategies } from './backtester.js';
+import { nextCronTime, parseCron, previewCron } from './cron.js';
+import { AppError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
+import { compareIntradayStrategies } from './intradayBacktester.js';
+import { MailService } from './mailer.js';
+import { backtestInputVersion, marketHistoryVersion } from './market/history.js';
+import { MINUTE_PRICES_ENABLED, requireMinutePrices } from './market/features.js';
+import { MarketGatewayManager } from './market/gatewayManager.js';
+import { currentMarketSnapshot } from './market/snapshot.js';
+import { prepareDailyReplay } from './market/replay.js';
+import { SandboxMarketCollector } from './marketData.js';
+import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret } from './notificationChannels.js';
+import { NotificationService } from './notifier.js';
+import { BrowserSandboxRuntime } from './sandbox.js';
+import { MarketScanner } from './scanner.js';
+import { evaluateSignalScorecard, summarizeScorecard } from './scorecard.js';
+import { currentRadarSnapshot, scanSectorRotationRadar } from './sectorRadar.js';
+import { FinancialStore } from './store.js';
+import { filterCompletedDailyBars, filterCompletedIntradayBars, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
+export { filterCompletedDailyBars, filterCompletedIntradayBars };
+
+const GLOBAL_STRATEGY_LABELS = {
+  balanced: '综合平衡模式',
+  short_term: '短线自适应主导',
+  asymmetric_reentry: '宽卖严买 + 卖后回接 V3',
+  swing: '传统五维波段'
+};
+const ALLOWED_GLOBAL_STRATEGIES = Object.keys(GLOBAL_STRATEGY_LABELS);
+const ALLOWED_TARGET_STRATEGIES = [...new Set(['auto', ...ALLOWED_GLOBAL_STRATEGIES, ...BACKTEST_BOUND_IDS])];
+const STRATEGY_LABELS = {
+  ...Object.fromEntries(BACKTEST_STRATEGIES.map(({ id, name }) => [id, name])),
+  ...GLOBAL_STRATEGY_LABELS,
+  auto: '跟随全局策略'
+};
+const ALLOWED_POSITIONS = ['flat', 'holding', 'sold_watch'];
+
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  ...Object.fromEntries([
+    'app.js', 'api.js', 'dialogs.js', 'format.js', 'views/shared.js',
+    'views/dashboard.js', 'views/watchlist.js', 'views/backtest.js',
+    'views/signals.js', 'views/sandboxes.js', 'views/settings.js'
+  ].map(file => [`/${file}`, [file, 'text/javascript; charset=utf-8']]))
+};
+
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+/** 启动仅本机 127.0.0.1 可达的 A 股分析服务、浏览器沙盒运行时与实时扫描调度器。 */
+export async function startApp({
+  root,
+  port = 43228,
+  autoSchedule = true,
+  sandboxOptions,
+  collectorFactory,
+  marketMode,
+  gatewayOptions,
+  mailOptions,
+  notifyOptions,
+  llmReviewer
+} = {}) {
+  const requested = resolve(root || process.env.FINSOFT_DATA?.trim() || join(process.env.LOCALAPPDATA ?? homedir(), 'FinancialSoft'));
+  await mkdir(requested, { recursive: true });
+  const directory = await realpath(requested);
+  const releaseLock = await lockDirectory(directory);
+
+  try {
+    return await startLocalServer(directory, {
+      port,
+      autoSchedule,
+      sandboxOptions,
+      collectorFactory,
+      marketMode,
+      gatewayOptions,
+      mailOptions,
+      notifyOptions,
+      llmReviewer,
+      releaseLock
+    });
+  } catch (error) {
+    await releaseLock();
+    throw error;
+  }
+}
+
+/** Windows 命名管道随宿主退出自动释放，同一数据目录仅允许一个实例。 */
+async function lockDirectory(directory) {
+  const key = createHash('sha256').update(directory.toLowerCase()).digest('hex');
+  const lock = createPipeServer(socket => socket.destroy());
+  try {
+    await new Promise((ready, error) => lock.once('error', error).listen(`\\\\.\\pipe\\finsoft-${key}`, ready));
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
+    throw new AppError('此数据目录正在由另一个 FinancialSoft 实例使用', { code: 'data_directory_in_use', status: 409 });
+  }
+  return () => new Promise(done => lock.close(done));
+}
+
+/** 清理启动过程中已经取得的资源，包括未完成监听时的失败。 */
+async function startLocalServer(directory, options) {
+  const runtime = { requests: new Set() };
+  try {
+    return await initializeLocalServer(directory, options, runtime);
+  } catch (error) {
+    await closeLocalRuntime(runtime).catch(() => {});
+    throw error;
+  }
+}
+
+async function initializeLocalServer(directory, { port, autoSchedule, sandboxOptions, collectorFactory, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, releaseLock }, runtime) {
+  const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
+  const rawMode = String(marketMode ?? process.env.FINSOFT_MARKET_MODE ?? 'sandbox').trim().toLowerCase();
+  const effectiveMode = ['sandbox', 'hybrid', 'gateway'].includes(rawMode) ? rawMode : 'sandbox';
+  store.syncMarketMode(effectiveMode);
+
+  const managedEnv = process.env.FINSOFT_GATEWAY_MANAGED;
+  const gatewayManaged = gatewayOptions?.managed ?? (managedEnv === undefined ? effectiveMode !== 'sandbox' : managedEnv !== '0' && managedEnv !== 'false');
+  const gatewayManager = runtime.gatewayManager = effectiveMode === 'sandbox' ? null : new MarketGatewayManager({
+    mode: effectiveMode,
+    managed: gatewayManaged,
+    holidaysProvider: () => {
+      try { return store.settings({ strict: false }).holidays || ''; } catch { return ''; }
+    },
+    ...gatewayOptions
+  });
+  if (gatewayManager) {
+    await gatewayManager.start().catch(() => false);
+  }
+  const gatewayStatus = () => gatewayManager
+    ? gatewayManager.status()
+    : { mode: 'sandbox', managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
+
+  const sandbox = runtime.sandbox = new BrowserSandboxRuntime(join(directory, 'profiles'), {
+    ...sandboxOptions,
+    getSettings: () => store.settings()
+  });
+  const collectorOptions = { marketMode: effectiveMode, gatewayClient: gatewayManager?.client ?? null,
+    gatewayAvailable: () => gatewayManager?.available === true };
+  const collector = collectorFactory
+    ? collectorFactory(sandbox, store, collectorOptions)
+    : new SandboxMarketCollector(sandbox, store, collectorOptions);
+  const mail = new MailService(store, mailOptions);
+  const notifier = new NotificationService(store, mail, notifyOptions);
+  const scanner = runtime.scanner = new MarketScanner(store, sandbox, collector, notifier, llmReviewer ? { llmReviewer } : {});
+  let onSchedulingChanged;
+  const setScheduling = enabled => {
+    if (enabled) scanner.start();
+    else scanner.pause();
+    onSchedulingChanged?.(scanner.enabled);
+    return scanner.enabled;
+  };
+  const api = createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, gatewayManager, gatewayStatus });
+
+  let launchToken = randomBytes(32).toString('base64url');
+  const session = randomBytes(32).toString('base64url');
+  let origin = '';
+
+  const handleRequest = async (request, response) => {
+    response.setHeader('Content-Security-Policy', CSP);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Cache-Control', 'no-store');
+    try {
+      const urlPath = (request.url || '/').split('?')[0];
+      if (`http://${request.headers.host}` !== origin) {
+        throw new AppError('只允许通过本机地址访问', { status: 403 });
+      }
+      if (request.method === 'GET' && Object.hasOwn(STATIC_FILES, urlPath)) {
+        const [file, mime] = STATIC_FILES[urlPath];
+        const data = await readFile(new URL(`../public/${file}`, import.meta.url));
+        response.writeHead(200, { 'Content-Type': mime });
+        return response.end(data);
+      }
+      if (request.method === 'POST' && urlPath === '/api/session') {
+        requireConsoleOrigin(request, origin);
+        const { token } = await readJsonObject(request);
+        if (!launchToken || !matchesToken(token, launchToken)) throw sessionRequired();
+        launchToken = null;
+        return sendJson(response, 200, { session });
+      }
+      if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
+
+      if (request.method === 'GET' && urlPath === '/api/backtest/version') {
+        const params = new URL(request.url, origin).searchParams;
+        const symbol = normalizeTradableSymbol(params.get('code'));
+        const timeframe = readBacktestTimeframe(params.get('timeframe'));
+        return sendJson(response, 200, { historyVersion: currentBacktestVersion(store, symbol, collector.now?.() ?? Date.now(), timeframe) });
+      }
+
+      if (request.method === 'GET' && urlPath === '/api/state') {
+        const now = collector.now?.() ?? Date.now();
+        const settings = store.publicSettings();
+        const holidays = parseHolidays(settings.holidays);
+        const latestSignals = store.latestSignalsByTarget(now, holidays);
+        const { currentMarketSignal, ...status } = scanner.status(latestSignals, now);
+        const watchlist = store.listWatchlist();
+        const marketGateway = gatewayStatus();
+        if (new URL(request.url, origin).searchParams.get('health') === '1') {
+          return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway });
+        }
+        const sandboxes = store.listSandboxes();
+        const marketSnapshot = currentMarketSnapshot(store.latestMarketSnapshot(), now, holidays);
+        return sendJson(response, 200, {
+          scanner: status,
+          marketGateway,
+          minutePricesEnabled: MINUTE_PRICES_ENABLED,
+          currentMarketSignal,
+          marketSnapshot,
+          watchlist,
+          latestSignals,
+          recentSignals: store.recentSignals({ limit: 80 }),
+          radar: currentRadarSnapshot(store.latestRadarSnapshot(), store, now, holidays),
+          scorecard: summarizeScorecard(store),
+          sandboxes,
+          sandboxStates: sandbox.statusList(sandboxes.map(s => s.id)),
+          plans: store.listPlans(),
+          emailLogs: store.recentEmailLogs(50),
+          settings,
+          enabledChannels: notifier.enabledChannels(settings),
+          strategies: { global: ALLOWED_GLOBAL_STRATEGIES, target: ALLOWED_TARGET_STRATEGIES, labels: STRATEGY_LABELS }
+        });
+      }
+
+      if (request.method !== 'POST' || !api.has(urlPath)) {
+        throw new AppError('请求入口不存在', { status: 404 });
+      }
+      requireConsoleOrigin(request, origin);
+      const body = await readJsonObject(request);
+      return sendJson(response, 200, await api.get(urlPath)(body));
+    } catch (error) {
+      if (error instanceof AppError) {
+        return sendJson(response, error.status, { error: error.message, code: error.code });
+      }
+      console.error(`请求处理失败: ${error?.message || error}`);
+      return sendJson(response, 500, { error: error?.message || '本地操作失败', code: 'internal' });
+    }
+  };
+  const server = runtime.server = createServer((request, response) => {
+    const task = handleRequest(request, response).catch(() => response.destroy())
+      .finally(() => runtime.requests.delete(task));
+    runtime.requests.add(task);
+  });
+
+  await new Promise((ready, error) => {
+    server.once('error', error);
+    server.listen(port, '127.0.0.1', ready);
+  });
+  origin = `http://127.0.0.1:${server.address().port}`;
+  if (autoSchedule) scanner.start();
+
+  return {
+    origin,
+    store,
+    scanner,
+    sandbox,
+    gatewayManager,
+    launchUrl: `${origin}/#session=${launchToken}`,
+    issueLaunchUrl() {
+      launchToken = randomBytes(32).toString('base64url');
+      return `${origin}/#session=${launchToken}`;
+    },
+    setScheduling,
+    onSchedulingChanged(listener) { onSchedulingChanged = listener; },
+    close() {
+      runtime.closing ??= closeLocalRuntime(runtime).finally(releaseLock);
+      return runtime.closing;
+    }
+  };
+}
+
+/** 停止接收新请求，给正在提交的本机操作留出返回结果的时间。 */
+async function closeLocalRuntime({ server, requests, scanner, gatewayManager, sandbox, store }) {
+  let forceClose;
+  const serverClosed = new Promise(done => {
+    if (!server) return done();
+    server.close(() => {
+      clearTimeout(forceClose);
+      done();
+    });
+    server.closeIdleConnections();
+    forceClose = setTimeout(() => server.closeAllConnections(), 3_000);
+    forceClose.unref();
+  });
+  try {
+    const stopped = await Promise.allSettled([serverClosed, scanner?.stop(), ...requests]);
+    const released = await Promise.allSettled([gatewayManager?.stop(), sandbox?.closeAll()]);
+    const failure = [...stopped, ...released].find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  } finally {
+    store?.close();
+  }
+}
+
+function matchesToken(actual, expected) {
+  if (typeof actual !== 'string' || actual.length !== expected.length) return false;
+  const received = Buffer.from(actual);
+  const token = Buffer.from(expected);
+  return received.length === token.length && timingSafeEqual(received, token);
+}
+
+function readInteger(value, name, min, max) {
+  return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
+}
+
+function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, gatewayManager, gatewayStatus }) {
+  const readSymbol = input => normalizeTradableSymbol(input.code, text(input.kind, '类型', { optional: true }));
+  const verifiedWatchQuote = async symbol => {
+    const quote = await collector.lookupSymbol(symbol.secid, symbol.tencentCode);
+    const name = requireListedSymbolName(symbol, quote?.name);
+    const now = collector.now?.() ?? Date.now();
+    if (!isMarketQuoteCurrent(quote, now, parseHolidays(store.settings().holidays))) {
+      throw new AppError('证券报价已过期，暂无法核验名称', { status: 502, code: 'data_unavailable' });
+    }
+    return { ...quote, name };
+  };
+  return new Map([
+    ['/api/scan/now', () => scanner.scanNow({ trigger: 'manual' })],
+    ['/api/scan/target', input => scanner.scanSingleTarget(text(input.id, '标的ID'))],
+    ['/api/scan/toggle', input => {
+      setScheduling(Boolean(input.enabled));
+      return scanner.status();
+    }],
+    ['/api/gateway/probe', async () => {
+      if (!gatewayManager) return gatewayStatus();
+      return gatewayManager.probe();
+    }],
+    ['/api/watchlist/lookup', async input => {
+      const sym = readSymbol(input);
+      const quote = await verifiedWatchQuote(sym);
+      return { ...sym, name: quote.name, price: quote.price, pctChange: quote.pctChange };
+    }],
+    ['/api/watchlist/save', async input => {
+      const id = text(input.id, '标识', { optional: true, max: 80 }) || undefined;
+      const existing = id ? store.watchItem(id) : null;
+      const expectedRevision = id ? readWatchRevision(input) : undefined;
+      const sym = readSymbol(input);
+      let name = existing?.name;
+      const preferredStrategy = input.preferredStrategy !== undefined
+        ? text(input.preferredStrategy, '专属策略')
+        : (existing?.preferredStrategy || 'auto');
+      if (!ALLOWED_TARGET_STRATEGIES.includes(preferredStrategy)) throw new AppError('专属策略无效');
+
+      const positionStatus = input.positionStatus !== undefined
+        ? text(input.positionStatus, '持仓状态')
+        : (existing?.positionStatus || 'flat');
+      if (!ALLOWED_POSITIONS.includes(positionStatus)) throw new AppError('持仓状态无效');
+      const details = readPositionDetails(input);
+      if ((!existing && !store.findWatchBySecid(sym.secid)) ||
+          (existing && input.enabled !== false && (!existing.enabled || !isTradableSymbol(existing)))) {
+        name = (await verifiedWatchQuote(sym)).name;
+      }
+
+      const saved = store.saveWatchItem({
+        id,
+        expectedRevision,
+        ...sym,
+        name: name || existing?.name || sym.code,
+        enabled: input.enabled !== false,
+        targetBuyPrice: decimal(input.targetBuyPrice, '目标买入价', { min: 0.001, max: 100000, optional: true }),
+        targetSellPrice: decimal(input.targetSellPrice, '目标卖出价', { min: 0.001, max: 100000, optional: true }),
+        stopLossPrice: decimal(input.stopLossPrice, '止损价', { min: 0.001, max: 100000, optional: true }),
+        preferredStrategy,
+        positionStatus,
+        ...details,
+        note: text(input.note, '备注', { optional: true, max: 200 })
+      });
+      if (!saved.enabled) scanner.forgetTarget(saved.secid);
+      return saved;
+    }],
+    ['/api/watchlist/open-position', input => store.openInitialStockPosition(text(input.id, '标的ID'), {
+      expectedRevision: readWatchRevision(input),
+      costPrice: decimal(input.costPrice, '建仓成交价', { min: 0.001, max: 100000 }),
+      holdingShares: integer(input.holdingShares, '建仓股数', 1, 1e9)
+    })],
+    ['/api/watchlist/position', input => {
+      const id = text(input.id, '标的ID');
+      const expectedRevision = readWatchRevision(input);
+      const positionStatus = text(input.positionStatus, '持仓状态');
+      if (!ALLOWED_POSITIONS.includes(positionStatus)) throw new AppError('持仓状态无效');
+      const details = readPositionDetails(input);
+      if (input.confirmCurrentBasis === true) {
+        if (positionStatus === 'holding' && !(details.costPrice > 0)) throw new AppError('请填写当前价格口径的持仓成本');
+        if (positionStatus === 'sold_watch' && !(details.lastSellPrice > 0)) throw new AppError('请填写当前价格口径的卖出观察基准');
+        if (positionStatus === 'flat') throw new AppError('请先选择持仓或卖后观察状态');
+      }
+      if (input.prefilledSignalId !== undefined || input.prefilledQuoteObservedAt !== undefined) {
+        scanner.assertPositionPrefillAvailable(store.watchItem(id), {
+          signalId: text(input.prefilledSignalId, '参考信号 ID', { max: 80 }),
+          quoteObservedAt: integer(input.prefilledQuoteObservedAt, '参考报价时间', 1, Number.MAX_SAFE_INTEGER),
+          price: positionStatus === 'holding' ? details.costPrice : positionStatus === 'sold_watch' ? details.lastSellPrice : null
+        });
+      }
+      return store.updateWatchPosition(id, { positionStatus, ...details, confirmCurrentBasis: input.confirmCurrentBasis === true, expectedRevision });
+    }],
+    ['/api/watchlist/strategy', async input => {
+      const strategy = text(input.strategy, '专属策略');
+      if (!ALLOWED_TARGET_STRATEGIES.includes(strategy)) throw new AppError('专属策略无效');
+      const id = text(input.id, '标的ID', { optional: true, max: 80 });
+      const sym = id ? store.watchItem(id) : readSymbol(input);
+      requireTradableSymbol(sym);
+      const existing = id ? sym : store.findWatchBySecid(sym.secid);
+      if (existing && existing.kind !== sym.kind) throw new AppError('自选标的类型与回测类型不一致，请先核对自选中的证券类型', {
+        status: 409, code: 'watch_kind_mismatch'
+      });
+      const validateVersion = () => {
+        if (!Object.hasOwn(input, 'historyVersion')) return;
+        const version = currentBacktestVersion(store, sym, collector.now?.() ?? Date.now());
+        if (!version || input.historyVersion !== version) throw new AppError(
+          '行情已更新或失效，请重新运行回测后绑定', { status: 409, code: 'backtest_history_changed' }
+        );
+      };
+      validateVersion();
+      const { name } = await verifiedWatchQuote(sym);
+      validateVersion();
+      if (existing) {
+        const current = store.watchItem(existing.id);
+        requireTradableSymbol(current);
+        return store.setWatchPreferredStrategy(current.id, strategy, existing.decisionRevision);
+      }
+      return store.saveWatchItem({ ...sym, name, enabled: true, preferredStrategy: strategy });
+    }],
+    ['/api/watchlist/delete', input => {
+      const item = store.deleteWatchItem(text(input.id, '标的ID'), readWatchRevision(input));
+      scanner.forgetTarget(item.secid);
+      return item;
+    }],
+    ['/api/radar/scan', () => scanSectorRotationRadar(collector, store)],
+    ['/api/scorecard/evaluate', async () => {
+      const result = await evaluateSignalScorecard(store, collector, { nowMs: collector.now?.() ?? Date.now(), forceRecalc: true });
+      if (!result.checkedTargets && result.errors.length) {
+        const issue = result.errors.find(item => item.verificationRequired) ?? result.errors[0];
+        throw new AppError(`复盘未完成：${issue.target} ${issue.error}`,
+          { status: issue.code === 'scorecard_history_changed' ? 409 : 502, code: issue.code });
+      }
+      return result;
+    }],
+    ['/api/signals/review', input => scanner.reviewSignalNow(text(input.id, '信号ID'))],
+    ['/api/signals/email', async input => {
+      const signal = store.getSignal(text(input.id, '信号ID'));
+      if (!signal) throw new AppError('信号记录不存在', { status: 404 });
+      scanner.assertSignalAvailable(signal);
+      store.pinSignalToHistory(signal);
+      const { currentMarketSignal: latestMarket } = scanner.marketDecision();
+      const result = await notifier.sendSignal(signal, latestMarket, '手动推送');
+      if (!result.sent) throw new AppError(`推送失败：${result.error}`, { status: 502 });
+      store.updateSignalEmail(signal.id, { emailed: true, emailStatus: `手动${result.summary || '已推送'}` });
+      return result;
+    }],
+    ['/api/sandboxes/open', input => {
+      const sb = store.sandbox(text(input.id, '沙盒ID'));
+      return sandbox.openManual(sb);
+    }],
+    ['/api/sandboxes/close', input => sandbox.closeManual(store.sandbox(text(input.id, '沙盒ID')).id)],
+    ['/api/sandboxes/probe', input => collector.probeSandbox(text(input.id, '沙盒ID'))],
+    ['/api/sandboxes/verify', () => collector.openMarketVerification()],
+    ['/api/sandboxes/sleep', async input => ({
+      slept: await sandbox.sleepResident(store.sandbox(text(input.id, '沙盒ID')).id)
+    })],
+    ['/api/sandboxes/reset', input => sandbox.resetProfile(store.sandbox(text(input.id, '沙盒ID')).id)],
+    ['/api/plans/save', input => {
+      const id = text(input.id, '任务ID', { optional: true, max: 80 }) || undefined;
+      const label = text(input.label, '任务名称', { max: 80 });
+      const cronExpression = parseCron(text(input.cronExpression, 'Cron 表达式', { max: 100 })).expression;
+      nextCronTime(cronExpression, Date.now());
+      return store.savePlan({ id, label, jobType: 'summary_email', cronExpression, enabled: input.enabled !== false });
+    }],
+    ['/api/plans/delete', input => store.deletePlan(text(input.id, '任务ID'))],
+    ['/api/plans/run', async input => {
+      const plan = store.plan(text(input.id, '任务ID'));
+      return await scanner.runCronPlan(plan, Date.now());
+    }],
+    ['/api/cron/preview', input => previewCron(
+      text(input.expression, 'Cron 表达式', { max: 100 }),
+      integer(input.count ?? 5, '预览次数', 1, 10)
+    )],
+    ['/api/kline/rebuild', async input => {
+      const sym = readSymbol(input);
+      const period = text(input.period ?? 'all', 'K线周期', { optional: true }) || 'all';
+      if (!['all', 'day', 'm60', 'm30', 'm15'].includes(period)) {
+        throw new AppError('K线周期仅支持 all / day / m60 / m30 / m15');
+      }
+      if (period !== 'all') readBacktestTimeframe(period);
+      const periods = period === 'all' ? (MINUTE_PRICES_ENABLED ? ['m60', 'm30', 'm15'] : []) : (period === 'day' ? [] : [period]);
+      return await collector.rebuildTargetKlines(sym, { periods });
+    }],
+    ['/api/backtest/run', async input => {
+      const sym = readSymbol(input);
+      const watched = store.findWatchBySecid(sym.secid);
+      if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
+      const timeframe = readBacktestTimeframe(input.timeframe);
+      const initialCapital = decimal(input.initialCapital ?? 100_000, '初始资金', { min: 10000, max: 1e8 });
+      const commissionRate = decimal(input.commissionRate ?? 0.00025, '佣金费率', { min: 0, max: 0.01 });
+      const slippageRate = decimal(input.slippageRate ?? 0.001, '滑点比例', { min: 0, max: 0.03 });
+      const holidays = parseHolidays(store.settings().holidays);
+
+      if (timeframe !== 'day') {
+        const hist = await collector.collectIntradayBacktestHistory(sym, timeframe);
+        requireListedSymbolName(sym, hist.name);
+        if (hist.dailyPriceBasis === 'unavailable') {
+          throw new AppError('前复权日K暂不可用，等待核验分钟回测的跨日价格口径', { code: 'data_unavailable', status: 502 });
+        }
+        const now = collector.now?.() ?? Date.now();
+        const completedIntraday = filterCompletedIntradayBars(hist.intradayBars, now);
+        const completedDaily = filterCompletedDailyBars(hist.dailyBars, now);
+        const completedRawDaily = filterCompletedDailyBars(hist.rawDailyBars || [], now);
+        requireBacktestThroughLatestClose(completedDaily, now, holidays);
+        if (hist.rawDailyBars) requireBacktestThroughLatestClose(completedRawDaily, now, holidays);
+        const result = compareIntradayStrategies({
+          intradayBars: completedIntraday,
+          dailyBars: completedDaily,
+          rawDailyBars: completedRawDaily,
+          marketDailyBars: filterCompletedDailyBars(hist.marketDailyBars || [], now),
+          holidays,
+          historyEvidence: hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null,
+          requireDailyBasis: hist.dailyPriceBasis !== undefined || completedRawDaily.length > 0,
+          reconcileReport: hist.reconcileReport || null,
+          symbol: sym,
+          name: hist.name,
+          timeframe,
+          archiveStats: hist.archiveStats,
+          initialCapital,
+          commissionRate,
+          slippageRate
+        });
+        const deliveredAt = collector.now?.() ?? Date.now();
+        requireBacktestThroughLatestClose(completedDaily, deliveredAt, holidays);
+        if (hist.rawDailyBars) requireBacktestThroughLatestClose(completedRawDaily, deliveredAt, holidays);
+        const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
+        return { historyVersion, ...result };
+      }
+
+      const days = readInteger(input.days ?? 300, '回测周期(交易日)', 90, 550);
+      const targetLen = days + BACKTEST_WARMUP;
+      // 多拉 2 根用于补偿盘中未收盘 K 线剔除，过滤后再精确截回 targetLen，确保请求 180 日即精确回测 180 日
+      const hist = await collector.collectBacktestHistory(sym, targetLen + 2);
+      requireListedSymbolName(sym, hist.name);
+      const now = collector.now?.() ?? Date.now();
+      const completedBars = filterCompletedDailyBars(hist.bars, now).slice(-targetLen);
+      const firstDate = completedBars[0]?.date || '';
+      const completedRaw = hist.rawBars
+        ? filterCompletedDailyBars(hist.rawBars, now).filter(b => !firstDate || b.date >= firstDate)
+        : null;
+      requireBacktestThroughLatestClose(completedBars, now, holidays);
+      if (completedRaw) requireBacktestThroughLatestClose(completedRaw, now, holidays);
+      const result = compareAllStrategies({
+        bars: completedBars,
+        rawBars: completedRaw,
+        historyEvidence: hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null,
+        symbol: sym,
+        name: hist.name,
+        initialCapital,
+        commissionRate,
+        slippageRate
+      });
+      const deliveredAt = collector.now?.() ?? Date.now();
+      requireBacktestThroughLatestClose(completedBars, deliveredAt, holidays);
+      if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
+      const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
+      const canBind = Boolean(historyVersion && result.period.endDate === latestCompletedTradingDate(deliveredAt, holidays) &&
+        result.historyCoverage.canCompare);
+      return {
+        timeframe: 'day',
+        timeframeLabel: '日K（长期宏观）',
+        historyVersion: canBind ? historyVersion : null,
+        canBind,
+        ...result
+      };
+    }],
+    ['/api/settings/save', async input => {
+      const current = store.settings({ strict: true });
+      const patch = {};
+      if (input.strategyMode != null) {
+        const mode = text(input.strategyMode, '策略模式');
+        if (!ALLOWED_GLOBAL_STRATEGIES.includes(mode)) throw new AppError('策略模式无效');
+        patch.strategyMode = mode;
+      }
+      if (input.scanIntervalSeconds != null) patch.scanIntervalSeconds = readInteger(input.scanIntervalSeconds, '扫描间隔(秒)', 10, 3600);
+      if (input.scanOutsideTradingHours != null) patch.scanOutsideTradingHours = Boolean(input.scanOutsideTradingHours);
+      if (input.autoSleepSandbox != null) patch.autoSleepSandbox = Boolean(input.autoSleepSandbox);
+      if (input.hideAutomation != null) patch.hideAutomation = Boolean(input.hideAutomation);
+      if (input.buyThreshold != null) patch.buyThreshold = readInteger(input.buyThreshold, '买入阈值', 51, 95);
+      if (input.strongBuyThreshold != null) patch.strongBuyThreshold = readInteger(input.strongBuyThreshold, '强买阈值', 60, 99);
+      if (input.sellThreshold != null) patch.sellThreshold = readInteger(input.sellThreshold, '卖出阈值', 5, 49);
+      if (input.strongSellThreshold != null) patch.strongSellThreshold = readInteger(input.strongSellThreshold, '强卖阈值', 1, 40);
+      // 强校验买卖阈值严格递增，防止保存成强买 <= 买入或强卖 >= 卖出导致档位互相覆盖
+      const effStrongSell = patch.strongSellThreshold ?? current.strongSellThreshold;
+      const effSell = patch.sellThreshold ?? current.sellThreshold;
+      const effBuy = patch.buyThreshold ?? current.buyThreshold;
+      const effStrongBuy = patch.strongBuyThreshold ?? current.strongBuyThreshold;
+      if (!(effStrongSell < effSell && effSell < effBuy && effBuy < effStrongBuy)) {
+        throw new AppError(`买卖阈值须满足严格递增：强卖(${effStrongSell}) < 卖出(${effSell}) < 买入(${effBuy}) < 强买(${effStrongBuy})`);
+      }
+      if (input.alertCooldownMinutes != null) patch.alertCooldownMinutes = readInteger(input.alertCooldownMinutes, '提醒冷却分钟数', 1, 1440);
+      if (input.alertOnMarketSignal != null) patch.alertOnMarketSignal = Boolean(input.alertOnMarketSignal);
+      if (input.alertOnWatchlistSignal != null) patch.alertOnWatchlistSignal = Boolean(input.alertOnWatchlistSignal);
+      if (input.alertMinLevel != null) {
+        const lv = text(input.alertMinLevel, '提醒级别');
+        if (!['strong', 'actionable', 'all'].includes(lv)) throw new AppError('提醒级别无效');
+        patch.alertMinLevel = lv;
+      }
+      if (input.holidays != null) patch.holidays = text(input.holidays, '节假日列表', { optional: true, max: 2000 });
+
+      if (input.smtp != null) {
+        const s = record(input.smtp, 'SMTP 配置');
+        const passInput = text(s.pass ?? '', 'SMTP 授权码', { optional: true, max: 200 });
+        patch.smtp = {
+          enabled: Boolean(s.enabled),
+          host: text(s.host ?? '', 'SMTP 服务器', { optional: true, max: 150 }),
+          port: readInteger(s.port ?? 465, 'SMTP 端口', 1, 65535),
+          secure: Boolean(s.secure),
+          user: text(s.user ?? '', '发件邮箱', { optional: true, max: 150 }),
+          from: text(s.from ?? current.smtp.from ?? '', '发件显示名', { optional: true, max: 150 }),
+          to: text(s.to ?? '', '收件邮箱', { optional: true, max: 300 })
+        };
+        patch.smtp.pass = restoreNotificationSecret('smtp', passInput, current, patch.smtp);
+      }
+
+      if (input.push != null) {
+        const p = record(input.push, '推送配置');
+        patch.push = {};
+        if (p.bark && typeof p.bark === 'object') {
+          const dk = text(p.bark.deviceKey ?? '', 'Bark Device Key', { optional: true, max: 200 });
+          const lv = text(p.bark.level ?? 'timeSensitive', 'Bark 提醒级别', { optional: true, max: 40 }) || 'timeSensitive';
+          patch.push.bark = {
+            enabled: Boolean(p.bark.enabled),
+            serverUrl: httpEndpoint(text(p.bark.serverUrl ?? 'https://api.day.app', 'Bark 服务地址', { optional: true, max: 200 }) ||
+              'https://api.day.app', 'Bark 服务地址'),
+            sound: text(p.bark.sound ?? 'bell', 'Bark 提示音', { optional: true, max: 60 }) || 'bell',
+            level: ['active', 'timeSensitive', 'passive'].includes(lv) ? lv : 'timeSensitive'
+          };
+          patch.push.bark.deviceKey = restoreNotificationSecret('bark', dk, current, patch.push.bark);
+        }
+        if (p.wxpusher && typeof p.wxpusher === 'object') {
+          const tk = text(p.wxpusher.appToken ?? '', 'WxPusher appToken', { optional: true, max: 200 });
+          patch.push.wxpusher = {
+            enabled: Boolean(p.wxpusher.enabled),
+            appToken: restoreNotificationSecret('wxpusher', tk, current),
+            uids: text(p.wxpusher.uids ?? '', 'WxPusher UIDs', { optional: true, max: 400 })
+          };
+        }
+        if (p.pushplus && typeof p.pushplus === 'object') {
+          const tk = text(p.pushplus.token ?? '', 'PushPlus Token', { optional: true, max: 200 });
+          patch.push.pushplus = {
+            enabled: Boolean(p.pushplus.enabled),
+            token: restoreNotificationSecret('pushplus', tk, current)
+          };
+        }
+        if (p.serverchan && typeof p.serverchan === 'object') {
+          const sk = text(p.serverchan.sendKey ?? '', 'Server酱 SendKey', { optional: true, max: 200 });
+          patch.push.serverchan = {
+            enabled: Boolean(p.serverchan.enabled),
+            sendKey: restoreNotificationSecret('serverchan', sk, current)
+          };
+        }
+      }
+
+      if (input.llm != null) {
+        const l = record(input.llm, '大模型配置');
+        const keyInput = text(l.apiKey ?? '', '大模型 API Key', { optional: true, max: 300 });
+        const baseUrl = text(l.baseUrl ?? '', '接口地址', { optional: true, max: 300 });
+        patch.llm = {
+          enabled: Boolean(l.enabled),
+          baseUrl: baseUrl ? httpEndpoint(baseUrl, '大模型接口地址') : '',
+          apiKey: restoreBoundSecret(keyInput, current.llm, { baseUrl }, 'apiKey', ['baseUrl']),
+          model: text(l.model ?? '', '模型名称', { optional: true, max: 100 }),
+          triggerOnAlert: l.triggerOnAlert !== false,
+          timeoutSeconds: readInteger(l.timeoutSeconds ?? 25, 'AI 超时秒数', 5, 120)
+        };
+      }
+
+      store.saveSettings(patch);
+      if (patch.holidays !== undefined && patch.holidays !== current.holidays) await gatewayManager?.syncCalendar();
+      return store.publicSettings();
+    }],
+    ['/api/push/test', async input => {
+      const channel = text(input.channel, '推送通道');
+      if (!NOTIFICATION_CHANNELS.includes(channel)) throw new AppError('不支持的推送通道');
+      const current = store.settings();
+      const override = restoreNotificationConfig(channel, input.config, current);
+      return await notifier.testChannel(channel, override);
+    }],
+    ['/api/mail/test', input => {
+      const current = store.settings();
+      return mail.sendTestEmail(restoreNotificationConfig('smtp', input.smtp, current));
+    }],
+    ['/api/mail/summary', async () => {
+      const { market, signals, radar } = scanner.summarySnapshots();
+      return await notifier.sendSummary(market, signals, 'A股盘面即时汇总', radar);
+    }]
+  ]);
+}
+
+function readBacktestTimeframe(input) {
+  const timeframe = text(input, 'K线周期', { optional: true }) || 'day';
+  if (!['day', 'm60', 'm30', 'm15'].includes(timeframe)) throw new AppError('K线周期仅支持 day / m60 / m30 / m15');
+  if (timeframe !== 'day') requireMinutePrices();
+  return timeframe;
+}
+
+/** 采集结束时复核完整收盘窗口，跨过 15:05 后必须包含当天日 K。 */
+function requireBacktestThroughLatestClose(bars, now, holidays) {
+  const latest = latestCompletedTradingDate(now, holidays);
+  if (!bars.length || bars.at(-1).date < latest) {
+    throw new AppError(`回测缺少 ${latest} 的已核验收盘日 K，请刷新行情后重试`, { status: 502, code: 'data_unavailable' });
+  }
+}
+
+/** 回测交付前核对本次使用的日历、标的、基准及分钟归档版本。 */
+function verifyBacktestInput(store, symbol, input, holidays, timeframe) {
+  const calendar = dates => JSON.stringify([...new Set(dates)].sort());
+  const holidayChanged = calendar(holidays) !== calendar(parseHolidays(store.settings().holidays));
+  const dailyChanged = input.historyVersion !== undefined &&
+    input.historyVersion !== marketHistoryVersion(store.readMarketHistory(symbol.tencentCode));
+  const benchmarkChanged = input.benchmarkVersion !== undefined &&
+    input.benchmarkVersion !== marketHistoryVersion(store.readMarketHistory('sh000001'));
+  const minutesChanged = input.archiveRevision !== undefined &&
+    input.archiveRevision !== store.intradayArchiveRevision(symbol.secid, timeframe);
+  if (holidayChanged || dailyChanged || benchmarkChanged || minutesChanged) {
+    throw new AppError('回测期间交易日历或行情已更新，请重新运行回测', { status: 409, code: 'backtest_history_changed' });
+  }
+  return backtestInputVersion(input.historyVersion, input.benchmarkVersion ?? null, holidays, input.archiveRevision);
+}
+
+/** 版本检查和策略绑定必须覆盖最近收盘，分钟结果还绑定对应周期归档。 */
+function currentBacktestVersion(store, symbol, now, timeframe = 'day') {
+  const history = store.readMarketHistory(symbol.tencentCode);
+  if (history?.kind !== symbol.kind) return null;
+  const holidays = parseHolidays(store.settings().holidays);
+  const requiredDate = latestCompletedTradingDate(now, holidays);
+  const minutes = timeframe === 'day' ? undefined : store.intradayArchiveRevision(symbol.secid, timeframe);
+  const benchmark = store.readMarketHistory('sh000001');
+  const historyVersion = marketHistoryVersion(history, requiredDate);
+  if (!historyVersion) return null;
+  if (history.sourceDomain === 'gateway' && !store.acceptsMarketHistoryRevision(symbol.tencentCode,
+    history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
+  if (timeframe === 'day') {
+    const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
+      marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind });
+    const latest = replay.days.get(requiredDate);
+    if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
+  }
+  return backtestInputVersion(historyVersion, marketHistoryVersion(benchmark), holidays, minutes);
+}
+
+function readWatchRevision(input) {
+  return integer(input.decisionRevision, '持仓与自选版本', 0, Number.MAX_SAFE_INTEGER);
+}
+
+/** 校验 API 提交的持仓字段，保留显式清空和未填写的区别。 */
+function readPositionDetails(input) {
+  const price = (value, label) => value === undefined ? undefined
+    : decimal(value, label, { min: 0.001, max: 100000, optional: true });
+  const lastSellAt = input.lastSellAt === undefined ? undefined
+    : text(input.lastSellAt, '上次卖出时间', { optional: true, max: 60 }) || null;
+  if (lastSellAt && (!isBarDate(lastSellAt.slice(0, 10)) || !Number.isFinite(Date.parse(lastSellAt)))) {
+    throw new AppError('上次卖出时间格式无效');
+  }
+  return {
+    costPrice: price(input.costPrice, '持仓成本价'),
+    peakPrice: price(input.peakPrice, '持仓最高价'),
+    lastSellPrice: price(input.lastSellPrice, '上次卖出价'),
+    holdingShares: input.holdingShares == null ? input.holdingShares
+      : integer(input.holdingShares, '持仓股数', 0, 1e9),
+    lastSellAt,
+    trimmedOnce: input.trimmedOnce === undefined ? undefined : Boolean(input.trimmedOnce)
+  };
+}
+
+function requireConsoleOrigin(request, origin) {
+  if (request.headers.origin !== origin || !/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+    throw new AppError('请从本机控制台提交请求', { status: 403 });
+  }
+}
+
+function sessionRequired() {
+  return new AppError('请通过托盘「打开控制台」或启动终端一次性链接访问', { status: 401, code: 'session_required' });
+}
+
+async function readJsonObject(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 128 * 1024) throw new AppError('请求内容过大', { status: 413 });
+    chunks.push(chunk);
+  }
+  try {
+    return record(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+  } catch {
+    throw new AppError('请求须提供有效的 JSON 对象');
+  }
+}
+
+function sendJson(response, status, value) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(value));
+}
+
+/** 托盘将采集失败和需验证的结果作为告警，部分成功也说明暂停范围。 */
+export function trayScanMessage(result) {
+  const errors = result.errors ?? [];
+  const problem = errors[0];
+  const paused = result.market?.levels?.dataPausedReason;
+  if (problem || !result.market || paused) {
+    const detail = problem ? `${problem.target} ${problem.error}` : paused || '暂无可核验的大盘行情';
+    const more = errors.length > 1 ? `（另有 ${errors.length - 1} 项）` : '';
+    const verify = errors.some(error => error.verificationRequired) ? '。请打开控制台完成行情验证' : '';
+    return { type: 'scan_error', message: `扫盘有异常，相关判断已暂停。${detail}${more}${verify}` };
+  }
+  return { type: 'scan_done', summary: result.market.summary || '扫盘完成', alertsSent: result.alertsSent };
+}
+
+async function main() {
+  const port = Number(process.env.FINSOFT_PORT ?? 43228);
+  const desktop = process.argv.includes('--desktop');
+  const autoSchedule = !desktop || process.env.FINSOFT_AUTO_SCHEDULE === '1';
+  const app = await startApp({ port: integer(port, '本机端口', 0, 65535), autoSchedule });
+  const input = desktop ? createInterface({ input: process.stdin }) : null;
+  const send = msg => console.log(JSON.stringify(msg));
+  let closing = false;
+
+  function shutdown() {
+    if (closing) return;
+    closing = true;
+    input?.close();
+    if (desktop) process.stdin.destroy();
+    if (!desktop) console.log('正在退出 FinancialSoft，等待沙盒与任务收尾…');
+    app.close().catch(() => { process.exitCode = 1; });
+  }
+
+  if (input) {
+    app.onSchedulingChanged(enabled => send({ type: 'scheduling', enabled }));
+    input.on('line', command => {
+      if (closing) return;
+      if (command === 'open') send({ type: 'console', url: app.issueLaunchUrl() });
+      if (command === 'start' || command === 'pause') {
+        app.setScheduling(command === 'start');
+      }
+      if (command === 'scan') {
+        app.scanner.scanNow({ trigger: 'tray' })
+          .then(result => send(trayScanMessage(result)))
+          .catch(err => {
+            const message = err?.message?.trim() || '扫盘失败，请查看控制台';
+            send({ type: 'scan_error', message: err?.code === MARKET_VERIFICATION_REQUIRED
+              ? `${message}。请打开控制台完成行情验证` : message });
+          });
+      }
+      if (command === 'exit') shutdown();
+    });
+    input.on('close', shutdown);
+    send({ type: 'ready', scheduling: autoSchedule });
+  } else {
+    console.log(`FinancialSoft (A股脉搏) ${app.launchUrl}`);
+  }
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(error => {
+    console.error(error.code === 'EADDRINUSE' ? `端口 ${process.env.FINSOFT_PORT ?? 43228} 已被占用，请查看已有实例或设置 FINSOFT_PORT` : error.message);
+    process.exitCode = 1;
+  });
+}

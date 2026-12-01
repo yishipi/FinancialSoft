@@ -1,0 +1,248 @@
+import { AppError } from './input.js';
+import { esc as escapeHtml } from './mailer.js';
+import { enabledNotificationChannels, notificationConfig } from './notificationChannels.js';
+
+/**
+ * 多通道实时通知分发器：
+ * 同时支持 Bark (iOS 系统级秒推) + 微信个人推送 (WxPusher / PushPlus / Server酱) + SMTP 邮件。
+ * 各通道独立并行发送与记录审计日志，单一通道异常不影响其他通道送达。
+ */
+export class NotificationService {
+  constructor(store, mailService, { fetchImpl = globalThis.fetch } = {}) {
+    this.store = store;
+    this.mailService = mailService;
+    this.fetchImpl = fetchImpl;
+  }
+
+  enabledChannels(settings = this.store.settings()) {
+    return enabledNotificationChannels(settings);
+  }
+
+  /** 分发实时买卖信号到所有已启用通道。 */
+  async sendSignal(signal, marketSignal, reasonNote = '') {
+    const settings = this.store.settings();
+    const channels = this.enabledChannels(settings);
+    if (!channels.length) return { sent: false, error: '未启用任何推送通道', channels: [] };
+
+    const pctText = signal.pctChange != null ? `${signal.pctChange >= 0 ? '+' : ''}${signal.pctChange.toFixed(2)}%` : '--';
+    const title = `【${signal.actionLabel}】${signal.targetName} ${signal.price ?? '--'} (${pctText}) · ${signal.score}分`;
+    const bodyLines = [
+      reasonNote ? `触发：${reasonNote}` : '',
+      `理由：${(signal.reasons || []).slice(0, 2).join('；')}`,
+      signal.shortTerm?.t0Hint && signal.shortTerm.t0Hint.action !== 'wait'
+        ? `做T：${signal.shortTerm.t0Hint.label}（${signal.shortTerm.t0Hint.reason}）`
+        : '',
+      signal.levels?.trailingStopPrice
+        ? `移动止盈线：${signal.levels.trailingStopPrice}`
+        : (signal.levels?.suggestedStopLoss ? `参考止损：${signal.levels.suggestedStopLoss} | 目标：${signal.levels.suggestedTakeProfit ?? '--'}` : ''),
+      signal.risks?.length ? `风险：${signal.risks[0]}` : '',
+      signal.llmReview ? `AI复核(${signal.llmReview.verdict})：${signal.llmReview.summary}` : ''
+    ].filter(Boolean);
+    const shortBody = bodyLines.join('\n');
+
+    const tasks = channels.map(ch => this.dispatchOne(ch, {
+      kind: 'signal',
+      targetKey: signal.targetKey,
+      title,
+      shortBody,
+      signal,
+      marketSignal,
+      reasonNote,
+      settings
+    }));
+    const settled = await Promise.all(tasks);
+    const okList = settled.filter(r => r.ok).map(r => r.channel);
+    const failList = settled.filter(r => !r.ok).map(r => `${r.channel}:${r.error}`);
+
+    return {
+      sent: okList.length > 0,
+      channels: okList,
+      failed: failList,
+      error: failList.join('；'),
+      summary: okList.length ? `已推送(${okList.join('/')})` : `推送失败: ${failList.join('；')}`
+    };
+  }
+
+  /** 分发午盘/收盘汇总简报（含主线 ETF 轮动雷达 Top 3）。 */
+  async sendSummary(marketSnapshot, signals, label = 'A股盘面汇总简报', radar = null) {
+    const settings = this.store.settings();
+    const channels = this.enabledChannels(settings);
+    if (!channels.length) throw new AppError('请先启用至少一个通知通道（SMTP / Bark / 微信推送）');
+
+    const title = `【A股脉搏】${label} · 大盘 ${marketSnapshot?.score ?? '--'}分`;
+    const lines = [marketSnapshot?.summary || '暂无大盘快照'];
+    for (const s of signals.slice(0, 8)) {
+      const pct = s.pctChange != null ? `${s.pctChange >= 0 ? '+' : ''}${s.pctChange.toFixed(2)}%` : '--';
+      lines.push(`• ${s.targetName}: ${s.price ?? '--'} (${pct}) ${s.score}分 [${s.actionLabel}]`);
+    }
+    if (radar?.leaders?.length) {
+      lines.push('--- 主线轮动 Top 3 ---');
+      for (const item of radar.leaders.slice(0, 3)) {
+        lines.push(`★ ${item.name}(${item.code}) ${item.pctChange >= 0 ? '+' : ''}${item.pctChange}% | ${item.regimeLabel} | RSRS ${item.rsrs ?? '--'}`);
+      }
+    }
+    const shortBody = lines.join('\n');
+
+    const settled = await Promise.all(channels.map(ch => this.dispatchSummaryOne(ch, {
+      title,
+      shortBody,
+      marketSnapshot,
+      signals,
+      label,
+      radar,
+      settings
+    })));
+    const okList = settled.filter(r => r.ok).map(r => r.channel);
+    const failList = settled.filter(r => !r.ok).map(r => `${r.channel}:${r.error}`);
+    if (!okList.length) {
+      throw new AppError(`汇总推送失败：${failList.join('；')}`, { code: 'notify_failed', status: 502 });
+    }
+    return { sent: true, channels: okList, failed: failList };
+  }
+
+  /** 单通道一键测试推送（Bark / WxPusher / PushPlus / Server酱 / SMTP）。 */
+  async testChannel(channel, overrideConfig = null) {
+    const settings = this.store.settings();
+    const nowText = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    const title = '【A股脉搏】实时秒推通道测试成功';
+    const body = `通道 ${channel} 已连通，后续触发买入/卖出、移动止盈或卖后接回信号时将秒级推送到此设备。\n时间：${nowText}`;
+
+    if (channel === 'smtp') {
+      return await this.mailService.sendTestEmail(overrideConfig);
+    }
+    const config = { ...notificationConfig(settings, channel), ...overrideConfig };
+    const res = await this.sendPushChannel(channel, config, title, body, 'test', null);
+    if (!res.ok) {
+      throw new AppError(`${channel} 测试推送失败：${res.error}`, { code: 'notify_failed', status: 502 });
+    }
+    return { ok: true, channel };
+  }
+
+  async dispatchOne(channel, ctx) {
+    if (channel === 'smtp') {
+      try {
+        const r = await this.mailService.sendSignalAlert(ctx.signal, ctx.marketSignal, ctx.reasonNote);
+        return { channel: 'smtp', ok: Boolean(r.sent), error: r.error || '' };
+      } catch (err) {
+        return { channel: 'smtp', ok: false, error: err?.message || String(err) };
+      }
+    }
+    return await this.sendPushChannel(channel, ctx.settings.push[channel], ctx.title, ctx.shortBody, ctx.kind, ctx.targetKey);
+  }
+
+  async dispatchSummaryOne(channel, ctx) {
+    if (channel === 'smtp') {
+      try {
+        await this.mailService.sendSummaryDigest(ctx.marketSnapshot, ctx.signals, ctx.label, ctx.radar);
+        return { channel: 'smtp', ok: true, error: '' };
+      } catch (err) {
+        return { channel: 'smtp', ok: false, error: err?.message || String(err) };
+      }
+    }
+    return await this.sendPushChannel(channel, ctx.settings.push[channel], ctx.title, ctx.shortBody, 'summary', null);
+  }
+
+  async sendPushChannel(channel, cfg, title, body, kind, targetKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    let recipient = channel;
+    const parseJsonStrictly = async (res) => {
+      try {
+        const parsed = await res.json();
+        if (!parsed || typeof parsed !== 'object') throw new Error('响应非 JSON 对象');
+        return parsed;
+      } catch {
+        throw new Error(`推送接口返回非 JSON 响应 (HTTP ${res.status})`);
+      }
+    };
+    try {
+      if (channel === 'bark') {
+        if (!cfg?.deviceKey) throw new Error('未填写 Bark Device Key');
+        const base = (cfg.serverUrl || 'https://api.day.app').replace(/\/+$/, '');
+        recipient = `Bark(${cfg.deviceKey.slice(0, 6)}…)`;
+        const res = await this.fetchImpl(`${base}/push`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            device_key: cfg.deviceKey,
+            title,
+            body,
+            group: 'A股脉搏',
+            sound: cfg.sound || 'bell',
+            level: cfg.level || 'timeSensitive'
+          }),
+          signal: controller.signal
+        });
+        const json = await parseJsonStrictly(res);
+        if (!res.ok || json.code !== 200) {
+          throw new Error(json.message || `Bark 返回异常 (code=${json.code ?? 'none'}, HTTP ${res.status})`);
+        }
+      } else if (channel === 'wxpusher') {
+        if (!cfg?.appToken || !cfg?.uids) throw new Error('未完整填写 WxPusher appToken 与 UID');
+        const uids = String(cfg.uids).split(/[\s,;，；]+/).map(s => s.trim()).filter(Boolean);
+        if (!uids.length) throw new Error('未填写有效的 WxPusher UID');
+        recipient = `WxPusher(${uids.length}人)`;
+        const res = await this.fetchImpl('https://wxpusher.zjiecode.com/api/send/message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            appToken: cfg.appToken,
+            summary: title.slice(0, 96),
+            content: `${title}\n\n${body}`,
+            contentType: 1,
+            uids
+          }),
+          signal: controller.signal
+        });
+        const json = await parseJsonStrictly(res);
+        if (!res.ok || json.success !== true || json.code !== 1000) {
+          throw new Error(json.msg || `WxPusher 返回异常 (code=${json.code ?? 'none'}, HTTP ${res.status})`);
+        }
+      } else if (channel === 'pushplus') {
+        if (!cfg?.token) throw new Error('未填写 PushPlus Token');
+        recipient = 'PushPlus(微信)';
+        const res = await this.fetchImpl('https://www.pushplus.plus/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            token: cfg.token,
+            title,
+            content: escapeHtml(body).replace(/\n/g, '<br>'),
+            template: 'html',
+            channel: 'wechat'
+          }),
+          signal: controller.signal
+        });
+        const json = await parseJsonStrictly(res);
+        if (!res.ok || json.code !== 200) {
+          throw new Error(json.msg || `PushPlus 返回异常 (code=${json.code ?? 'none'}, HTTP ${res.status})`);
+        }
+      } else if (channel === 'serverchan') {
+        if (!cfg?.sendKey) throw new Error('未填写 Server酱 SendKey');
+        recipient = 'Server酱(微信)';
+        const url = `https://sctapi.ftqq.com/${encodeURIComponent(cfg.sendKey)}.send`;
+        const res = await this.fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ title, desp: body }),
+          signal: controller.signal
+        });
+        const json = await parseJsonStrictly(res);
+        if (!res.ok || json.code !== 0) {
+          throw new Error(json.message || json.info || `Server酱 返回异常 (code=${json.code ?? 'none'}, HTTP ${res.status})`);
+        }
+      } else {
+        throw new Error(`不支持的推送通道: ${channel}`);
+      }
+
+      this.store.logEmail({ kind, channel, targetKey, recipient, subject: title, status: 'sent' });
+      return { channel, ok: true, error: '' };
+    } catch (error) {
+      const msg = error.name === 'AbortError' ? '推送请求超时' : (error.message || String(error));
+      this.store.logEmail({ kind, channel, targetKey, recipient, subject: title, status: 'failed', error: msg });
+      return { channel, ok: false, error: msg };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}

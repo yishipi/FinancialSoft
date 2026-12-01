@@ -1,0 +1,17 @@
+{
+  "name": "financial-soft",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "nodemailer": "^7.0.3",
+    "playwright-core": "^1.52.0"
+  }
+}

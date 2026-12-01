@@ -1,0 +1,1702 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { nextCronTime } from './cron.js';
+import { AppError, hasValidOhlc, isBarDate, isTradableSymbol, mustFind, record } from './input.js';
+import { aggregateIntradayByDay, intradayCloseTimes, isCompleteIntradayDay, isIntradayCloseTime } from './intradayKlines.js';
+import { positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
+import { NOTIFICATION_CHANNELS, publicNotificationConfig, SECRET_MASK } from './notificationChannels.js';
+import { isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
+import { marketSnapshotDependencies, quoteDependenciesCurrent } from './market/snapshot.js';
+import { decisionSettingsKey } from './signalActions.js';
+import { currentRadarSnapshot } from './sectorRadar.js';
+
+const EVALUABLE_SIGNAL = `action IN ('strong_buy', 'buy', 'sell', 'strong_sell') AND price > 0
+  AND COALESCE(json_extract(levels, '$.quoteUnverified'), 0) = 0`;
+const HAS_EVALUATION = '(evalRet1d IS NOT NULL OR evalRet3d IS NOT NULL OR evalRet5d IS NOT NULL)';
+const SIGNAL_HISTORY_LIMIT = 1500;
+const knownVolume = value => Number.isFinite(value) && value >= 0 ? value : null;
+const VALID_INTRADAY_ROW = `
+  low > 0 AND low <= MIN(open, close) AND high >= MAX(open, close)
+  AND barDate GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+  AND date(barDate, '+0 days') = barDate
+  AND length(barTime)=16 AND substr(barTime,1,11)=barDate || ' '
+  AND substr(barTime,12) IN (SELECT value FROM json_each(?))
+`;
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS sandboxes (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    homeUrl TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '',
+    lastCheckedAt TEXT,
+    lastStatus TEXT NOT NULL DEFAULT 'idle'
+  );
+
+  CREATE TABLE IF NOT EXISTS watchlist (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    market TEXT NOT NULL,
+    secid TEXT NOT NULL UNIQUE,
+    tencentCode TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'stock',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    targetBuyPrice REAL,
+    targetSellPrice REAL,
+    stopLossPrice REAL,
+    costPrice REAL,
+    preferredStrategy TEXT NOT NULL DEFAULT 'auto',
+    positionStatus TEXT NOT NULL DEFAULT 'flat',
+    hasOpenedPosition INTEGER NOT NULL DEFAULT 0,
+    holdingShares REAL,
+    lockedShares INTEGER,
+    lockedSharesDate TEXT,
+    peakPrice REAL,
+    entryDayPeak REAL,
+    manualPeakPrice REAL,
+    peakNeedsReview INTEGER NOT NULL DEFAULT 0,
+    positionOpenedAt TEXT,
+    positionBasisAt TEXT,
+    trimmedOnce INTEGER NOT NULL DEFAULT 0,
+    lastSellPrice REAL,
+    lastSellAt TEXT,
+    decisionRevision INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS market_snapshots (
+    id TEXT PRIMARY KEY,
+    capturedAt TEXT NOT NULL,
+    sessionPhase TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_market_snapshots_time ON market_snapshots(capturedAt DESC);
+
+  CREATE TABLE IF NOT EXISTS market_scan_pauses (
+    targetKey TEXT PRIMARY KEY,
+    watchId TEXT REFERENCES watchlist(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    verificationRequired INTEGER NOT NULL,
+    startedAt REAL NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS radar_snapshots (
+    id TEXT PRIMARY KEY,
+    capturedAt TEXT NOT NULL,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_radar_snapshots_time ON radar_snapshots(capturedAt DESC);
+
+  CREATE TABLE IF NOT EXISTS intraday_bars (
+    secid TEXT NOT NULL,
+    period TEXT NOT NULL,
+    barTime TEXT NOT NULL,
+    barDate TEXT NOT NULL,
+    open REAL NOT NULL,
+    close REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    volume REAL,
+    PRIMARY KEY (secid, period, barTime)
+  );
+  CREATE INDEX IF NOT EXISTS idx_intraday_lookup ON intraday_bars(secid, period, barTime);
+
+  CREATE TABLE IF NOT EXISTS intraday_revisions (
+    secid TEXT NOT NULL,
+    period TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (secid, period)
+  );
+  CREATE TRIGGER IF NOT EXISTS intraday_revision_insert AFTER INSERT ON intraday_bars BEGIN
+    INSERT INTO intraday_revisions VALUES (NEW.secid, NEW.period, 1)
+    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS intraday_revision_update AFTER UPDATE ON intraday_bars
+    WHEN NEW.open IS NOT OLD.open OR NEW.close IS NOT OLD.close OR NEW.high IS NOT OLD.high
+      OR NEW.low IS NOT OLD.low OR NEW.volume IS NOT OLD.volume OR NEW.barDate IS NOT OLD.barDate BEGIN
+    INSERT INTO intraday_revisions VALUES (NEW.secid, NEW.period, 1)
+    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS intraday_revision_delete AFTER DELETE ON intraday_bars BEGIN
+    INSERT INTO intraday_revisions VALUES (OLD.secid, OLD.period, 1)
+    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
+  END;
+
+  CREATE TABLE IF NOT EXISTS market_daily_history (
+    symbol TEXT PRIMARY KEY,
+    valid INTEGER NOT NULL,
+    snapshot TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS market_daily_references (
+    symbol TEXT NOT NULL,
+    date TEXT NOT NULL,
+    referencePrevClose REAL NOT NULL,
+    limitUp REAL,
+    limitDown REAL,
+    closePrice REAL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    sourceDomain TEXT NOT NULL DEFAULT 'sandbox',
+    PRIMARY KEY (symbol, date, sourceDomain)
+  );
+
+  CREATE TABLE IF NOT EXISTS latest_target_snapshots (
+    targetKey TEXT PRIMARY KEY,
+    signalId TEXT NOT NULL,
+    targetName TEXT NOT NULL,
+    targetKind TEXT NOT NULL,
+    capturedAt TEXT NOT NULL,
+    price REAL,
+    pctChange REAL,
+    score INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    actionLabel TEXT NOT NULL,
+    confidence INTEGER NOT NULL,
+    dimensions TEXT NOT NULL,
+    reasons TEXT NOT NULL,
+    risks TEXT NOT NULL,
+    levels TEXT NOT NULL,
+    llmReview TEXT,
+    emailed INTEGER NOT NULL DEFAULT 0,
+    emailStatus TEXT NOT NULL DEFAULT '',
+    shortTerm TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS signals (
+    id TEXT PRIMARY KEY,
+    targetKey TEXT NOT NULL,
+    targetName TEXT NOT NULL,
+    targetKind TEXT NOT NULL,
+    capturedAt TEXT NOT NULL,
+    price REAL,
+    pctChange REAL,
+    score INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    actionLabel TEXT NOT NULL,
+    confidence INTEGER NOT NULL,
+    dimensions TEXT NOT NULL,
+    reasons TEXT NOT NULL,
+    risks TEXT NOT NULL,
+    levels TEXT NOT NULL,
+    llmReview TEXT,
+    emailed INTEGER NOT NULL DEFAULT 0,
+    emailStatus TEXT NOT NULL DEFAULT '',
+    shortTerm TEXT,
+    evalRet1d REAL,
+    evalRet3d REAL,
+    evalRet5d REAL,
+    evaluationEvidence TEXT,
+    evaluatedAt TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_signals_target_time ON signals(targetKey, capturedAt DESC);
+  CREATE INDEX IF NOT EXISTS idx_signals_time ON signals(capturedAt DESC);
+
+  CREATE TABLE IF NOT EXISTS alert_state (
+    targetKey TEXT PRIMARY KEY,
+    lastAction TEXT NOT NULL,
+    lastScore INTEGER NOT NULL,
+    lastSeenScore INTEGER NOT NULL DEFAULT 50,
+    lastAlertedAt INTEGER NOT NULL DEFAULT 0,
+    lastAlertAction TEXT NOT NULL DEFAULT '',
+    failCount INTEGER NOT NULL DEFAULT 0,
+    retryAfter INTEGER NOT NULL DEFAULT 0,
+    seenHoldSinceAlert INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS email_logs (
+    id TEXT PRIMARY KEY,
+    sentAt TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'smtp',
+    targetKey TEXT,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS idx_email_logs_time ON email_logs(sentAt DESC);
+
+  CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    jobType TEXT NOT NULL,
+    cronExpression TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    nextAt INTEGER,
+    lastRunAt TEXT,
+    lastStatus TEXT NOT NULL DEFAULT '',
+    lastMessage TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`;
+
+export const DEFAULT_SETTINGS = {
+  strategyMode: 'balanced', // 'balanced' | 'short_term' | 'asymmetric_reentry' | 'swing'
+  scanIntervalSeconds: 30,
+  scanOutsideTradingHours: false,
+  autoSleepSandbox: true,
+  hideAutomation: true,
+  buyThreshold: 70,
+  strongBuyThreshold: 82,
+  sellThreshold: 32,
+  strongSellThreshold: 20,
+  alertCooldownMinutes: 30,
+  alertOnMarketSignal: true,
+  alertOnWatchlistSignal: true,
+  alertMinLevel: 'actionable', // 'strong' | 'actionable' | 'all'
+  holidays: '',
+  smtp: {
+    enabled: false,
+    host: 'smtp.qq.com',
+    port: 465,
+    secure: true,
+    user: '',
+    pass: '',
+    from: '',
+    to: ''
+  },
+  push: {
+    bark: {
+      enabled: false,
+      serverUrl: 'https://api.day.app',
+      deviceKey: '',
+      sound: 'bell',
+      level: 'timeSensitive' // 'active' | 'timeSensitive' | 'passive'
+    },
+    wxpusher: {
+      enabled: false,
+      appToken: '',
+      uids: ''
+    },
+    pushplus: {
+      enabled: false,
+      token: ''
+    },
+    serverchan: {
+      enabled: false,
+      sendKey: ''
+    }
+  },
+  llm: {
+    enabled: false,
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKey: '',
+    model: 'deepseek-chat',
+    triggerOnAlert: true,
+    timeoutSeconds: 25
+  }
+};
+
+const DEFAULT_SANDBOXES = [
+  {
+    id: 'eastmoney',
+    label: '东方财富主沙盒',
+    provider: 'eastmoney',
+    homeUrl: 'https://quote.eastmoney.com/center/',
+    enabled: 1,
+    notes: '默认主数据源：大盘指数、个股实时行情、K线、分时均线、主力资金流与公告，免登录即可采集，也支持手动打开登录。'
+  },
+  {
+    id: 'ths',
+    label: '同花顺扩展沙盒',
+    provider: 'ths',
+    homeUrl: 'https://q.10jqka.com.cn/',
+    enabled: 0,
+    notes: '扩展数据源：可手动打开 Chrome 登录同花顺账号，会话保存在独立 Profile 中供后续扩展采集。'
+  },
+  {
+    id: 'xueqiu',
+    label: '雪球扩展沙盒',
+    provider: 'xueqiu',
+    homeUrl: 'https://xueqiu.com/',
+    enabled: 0,
+    notes: '扩展数据源：可手动打开 Chrome 登录雪球，用于社区讨论与情绪扩展。'
+  }
+];
+
+const DEFAULT_WATCHLIST = [
+  { code: '510300', market: 'SH', secid: '1.510300', tencentCode: 'sh510300', name: '沪深300ETF', kind: 'etf', preferredStrategy: 'auto', note: '大盘核心宽基代表' },
+  { code: '600519', market: 'SH', secid: '1.600519', tencentCode: 'sh600519', name: '贵州茅台', kind: 'stock', preferredStrategy: 'auto', note: '核心权重风向标' },
+  { code: '300750', market: 'SZ', secid: '0.300750', tencentCode: 'sz300750', name: '宁德时代', kind: 'stock', preferredStrategy: 'auto', note: '创业板权重风向标' }
+];
+
+const DEFAULT_PLANS = [
+  { id: 'plan-midday', label: '午盘简报推送', jobType: 'summary_email', cronExpression: '35 11 * * 1-5', enabled: 0 },
+  { id: 'plan-close', label: '收盘复盘推送', jobType: 'summary_email', cronExpression: '10 15 * * 1-5', enabled: 1 }
+];
+
+/** SQLite WAL 持久化存储 + 明文 config.json 配置文件。 */
+export class FinancialStore {
+  constructor(file, { configFile } = {}) {
+    this.dbFile = file;
+    this.configFile = configFile || (file === ':memory:' ? null : join(dirname(file), 'config.json'));
+    this.memoryConfig = null;
+    this.db = new DatabaseSync(file);
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=4000;');
+      this.db.exec(schema);
+      this.migrateSchema();
+      this.seedDefaults();
+      this.ensureConfigFile();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  migrateSchema() {
+    const addCol = (table, col, def, backfill) => {
+      const cols = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(r => r.name));
+      if (cols.has(col)) return;
+      const alter = `ALTER TABLE ${table} ADD COLUMN ${col} ${def}`;
+      if (!backfill) {
+        this.db.exec(alter);
+        return;
+      }
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(alter);
+        this.db.exec(backfill);
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    };
+    addCol('alert_state', 'lastSeenScore', 'INTEGER NOT NULL DEFAULT 50');
+    addCol('alert_state', 'failCount', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('alert_state', 'retryAfter', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('alert_state', 'seenHoldSinceAlert', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('signals', 'shortTerm', 'TEXT');
+    addCol('signals', 'evalRet1d', 'REAL');
+    addCol('signals', 'evalRet3d', 'REAL');
+    addCol('signals', 'evalRet5d', 'REAL');
+    addCol('signals', 'evaluationEvidence', 'TEXT');
+    addCol('signals', 'evaluatedAt', 'TEXT');
+    addCol('latest_target_snapshots', 'shortTerm', 'TEXT');
+    addCol('watchlist', 'preferredStrategy', "TEXT NOT NULL DEFAULT 'auto'");
+    addCol('watchlist', 'positionStatus', "TEXT NOT NULL DEFAULT 'flat'");
+    addCol('watchlist', 'holdingShares', 'REAL');
+    addCol('watchlist', 'lockedShares', 'INTEGER');
+    addCol('watchlist', 'lockedSharesDate', 'TEXT');
+    addCol('watchlist', 'peakPrice', 'REAL');
+    addCol('watchlist', 'entryDayPeak', 'REAL');
+    // 旧账本未区分手填或自动峰值。迁移时保留没有建仓日证据的已登记峰值。
+    addCol('watchlist', 'manualPeakPrice', 'REAL', `UPDATE watchlist SET manualPeakPrice=peakPrice
+      WHERE positionStatus='holding' AND entryDayPeak IS NULL AND peakPrice>COALESCE(costPrice, 0)`);
+    addCol('watchlist', 'peakNeedsReview', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('watchlist', 'positionOpenedAt', 'TEXT');
+    addCol('watchlist', 'positionBasisAt', 'TEXT');
+    addCol('watchlist', 'trimmedOnce', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('watchlist', 'lastSellPrice', 'REAL');
+    addCol('watchlist', 'lastSellAt', 'TEXT');
+    addCol('watchlist', 'hasOpenedPosition', 'INTEGER NOT NULL DEFAULT 0');
+    this.db.exec(`UPDATE watchlist SET hasOpenedPosition=1 WHERE hasOpenedPosition=0
+      AND (positionStatus IN ('holding', 'sold_watch') OR positionOpenedAt IS NOT NULL OR lastSellAt IS NOT NULL)`);
+    addCol('watchlist', 'decisionRevision', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('email_logs', 'channel', "TEXT NOT NULL DEFAULT 'smtp'");
+    addCol('market_daily_references', 'confirmed', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('market_daily_history', 'sourceDomain', "TEXT NOT NULL DEFAULT 'sandbox'");
+    this.#migrateMarketReferenceKey();
+  }
+
+  /** 迁移历史锚点时保留原来源，切换模式后两域可以各自确认同一天。 */
+  #migrateMarketReferenceKey() {
+    const sourceColumn = this.db.prepare('PRAGMA table_info(market_daily_references)').all().find(column => column.name === 'sourceDomain');
+    if (sourceColumn?.pk === 3) return;
+    this.db.exec('BEGIN');
+    try {
+      this.db.exec(`ALTER TABLE market_daily_references RENAME TO market_daily_references_previous;
+        CREATE TABLE market_daily_references (
+          symbol TEXT NOT NULL, date TEXT NOT NULL, referencePrevClose REAL NOT NULL,
+          limitUp REAL, limitDown REAL, closePrice REAL, confirmed INTEGER NOT NULL DEFAULT 0,
+          sourceDomain TEXT NOT NULL DEFAULT 'sandbox', PRIMARY KEY (symbol, date, sourceDomain)
+        );
+        INSERT INTO market_daily_references (symbol, date, referencePrevClose, limitUp, limitDown, closePrice, confirmed, sourceDomain)
+          SELECT symbol, date, referencePrevClose, limitUp, limitDown, closePrice, confirmed,
+            ${sourceColumn ? 'sourceDomain' : "'sandbox'"} FROM market_daily_references_previous;
+        DROP TABLE market_daily_references_previous;`);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  seedDefaults() {
+    const sbCount = this.db.prepare('SELECT COUNT(*) AS n FROM sandboxes').get().n;
+    if (sbCount === 0) {
+      const insert = this.db.prepare(
+        'INSERT INTO sandboxes (id, label, provider, homeUrl, enabled, notes) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      for (const s of DEFAULT_SANDBOXES) {
+        insert.run(s.id, s.label, s.provider, s.homeUrl, s.enabled, s.notes);
+      }
+    }
+
+    const initialized = this.db.prepare("SELECT value FROM settings WHERE key='initialized'").get();
+    if (!initialized) {
+      const insertWatch = this.db.prepare(`
+        INSERT OR IGNORE INTO watchlist (id, code, market, secid, tencentCode, name, kind, enabled, preferredStrategy, note, createdAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+      `);
+      const now = new Date().toISOString();
+      for (const w of DEFAULT_WATCHLIST) {
+        insertWatch.run(randomUUID(), w.code, w.market, w.secid, w.tencentCode, w.name, w.kind, w.preferredStrategy || 'auto', w.note, now);
+      }
+      const insertPlan = this.db.prepare(`
+        INSERT OR IGNORE INTO plans (id, label, jobType, cronExpression, enabled, nextAt)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const p of DEFAULT_PLANS) {
+        const nextAt = p.enabled ? nextCronTime(p.cronExpression, Date.now()) : null;
+        insertPlan.run(p.id, p.label, p.jobType, p.cronExpression, p.enabled, nextAt);
+      }
+      this.db.prepare("INSERT INTO settings (key, value) VALUES ('initialized', '1')").run();
+    }
+  }
+
+  ensureConfigFile() {
+    const legacyRow = this.db.prepare("SELECT value FROM settings WHERE key='config'").get();
+    if (!this.configFile) {
+      this.memoryConfig = mergeSettings(legacyRow ? safeJsonParse(legacyRow.value) : {});
+      return;
+    }
+    if (!existsSync(this.configFile)) {
+      const initial = mergeSettings(legacyRow ? safeJsonParse(legacyRow.value) : {});
+      this.writeConfigFile(initial);
+    }
+    if (legacyRow) {
+      this.db.prepare("DELETE FROM settings WHERE key='config'").run();
+    }
+  }
+
+  writeConfigFile(cfg) {
+    if (!this.configFile) {
+      this.memoryConfig = mergeSettings(cfg);
+      return;
+    }
+    mkdirSync(dirname(this.configFile), { recursive: true });
+    const tmp = `${this.configFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    renameSync(tmp, this.configFile);
+  }
+
+  /** 读取配置，覆盖写入前必须能解析现有文件。 */
+  settings({ strict = true } = {}) {
+    if (!this.configFile) return mergeSettings(this.memoryConfig || {});
+    try {
+      const raw = readFileSync(this.configFile, 'utf8');
+      const config = mergeSettings(record(JSON.parse(raw), '配置文件'));
+      if (!decisionSettingsKey(config)) throw new Error('决策配置无效');
+      return config;
+    } catch {
+      if (strict) {
+        throw new AppError('无法核验 config.json，交易判断已暂停，请修复配置后重试', { status: 409, code: 'invalid_config_file' });
+      }
+      return mergeSettings({});
+    }
+  }
+
+  saveSettings(patch) {
+    const current = this.settings({ strict: true });
+    const next = mergeSettings({
+      ...current,
+      ...patch,
+      smtp: { ...current.smtp, ...(patch.smtp || {}) },
+      push: {
+        bark: { ...current.push.bark, ...(patch.push?.bark || {}) },
+        wxpusher: { ...current.push.wxpusher, ...(patch.push?.wxpusher || {}) },
+        pushplus: { ...current.push.pushplus, ...(patch.push?.pushplus || {}) },
+        serverchan: { ...current.push.serverchan, ...(patch.push?.serverchan || {}) }
+      },
+      llm: { ...current.llm, ...(patch.llm || {}) }
+    });
+    if (!decisionSettingsKey(next)) throw new AppError('决策配置无效', { status: 400, code: 'invalid_request' });
+    this.writeConfigFile(next);
+    if (patch.smtp || patch.push) {
+      this.resetAlertFailures();
+    }
+    return this.settings();
+  }
+
+  publicSettings() {
+    const cfg = this.settings();
+    return {
+      ...cfg,
+      configFile: this.configFile || '',
+      smtp: publicNotificationConfig('smtp', cfg.smtp),
+      push: Object.fromEntries(NOTIFICATION_CHANNELS.filter(channel => channel !== 'smtp')
+        .map(channel => [channel, publicNotificationConfig(channel, cfg.push[channel])])),
+      llm: { ...cfg.llm, apiKey: cfg.llm.apiKey ? SECRET_MASK : '', hasApiKey: Boolean(cfg.llm.apiKey) }
+    };
+  }
+
+  listSandboxes() {
+    return this.db.prepare("SELECT * FROM sandboxes ORDER BY CASE id WHEN 'eastmoney' THEN 0 ELSE 1 END, id").all();
+  }
+
+  sandbox(id) {
+    return mustFind(this.db.prepare('SELECT * FROM sandboxes WHERE id=?').get(id), '浏览器沙盒');
+  }
+
+  updateSandboxStatus(id, status) {
+    this.db.prepare('UPDATE sandboxes SET lastCheckedAt=?, lastStatus=? WHERE id=?')
+      .run(new Date().toISOString(), status, id);
+  }
+
+  setSandboxEnabled(id, enabled) {
+    this.sandbox(id);
+    this.db.prepare('UPDATE sandboxes SET enabled=? WHERE id=?').run(enabled ? 1 : 0, id);
+    return this.sandbox(id);
+  }
+
+  listWatchlist() {
+    return this.db.prepare('SELECT * FROM watchlist ORDER BY enabled DESC, createdAt ASC').all();
+  }
+
+  watchItem(id) {
+    return mustFind(this.db.prepare('SELECT * FROM watchlist WHERE id=?').get(id), '自选标的');
+  }
+
+  findWatchBySecid(secid) {
+    return this.db.prepare('SELECT * FROM watchlist WHERE secid=?').get(secid) || null;
+  }
+
+  /** 保存自选标的，并通过同一套规则更新持仓账本。 */
+  saveWatchItem({
+    id, code, market, secid, tencentCode, name, kind, enabled = true,
+    targetBuyPrice = null, targetSellPrice = null, stopLossPrice = null,
+    preferredStrategy = 'auto', note = '', expectedRevision, ...positionPatch
+  }) {
+    const existingBySecid = this.db.prepare('SELECT id FROM watchlist WHERE secid=?').get(secid);
+    if (existingBySecid && existingBySecid.id !== id) {
+      throw new AppError(`标的 ${code} 已在自选列表中`);
+    }
+    const prev = id ? this.db.prepare('SELECT * FROM watchlist WHERE id=?').get(id) : null;
+    if (id && (!prev || prev.tencentCode !== tencentCode)) {
+      throw new AppError('编辑自选时不能更换标的代码，请新增标的');
+    }
+    checkWatchRevision(prev, expectedRevision);
+    const itemId = id || randomUUID();
+    const now = new Date().toISOString();
+    const { positionStatus, hasOpenedPosition, costPrice, holdingShares, lockedShares, lockedSharesDate,
+      peakPrice, manualPeakPrice, positionOpenedAt, trimmedOnce, lastSellPrice, lastSellAt } =
+      resolveWatchPosition(prev, positionPatch, now);
+    const saved = this.db.prepare(`
+      INSERT INTO watchlist (
+        id, code, market, secid, tencentCode, name, kind, enabled,
+        targetBuyPrice, targetSellPrice, stopLossPrice, costPrice,
+        preferredStrategy, positionStatus, hasOpenedPosition, holdingShares, lockedShares, lockedSharesDate,
+        peakPrice, manualPeakPrice, positionOpenedAt, trimmedOnce, lastSellPrice, lastSellAt,
+        note, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, kind=excluded.kind, enabled=excluded.enabled,
+        targetBuyPrice=excluded.targetBuyPrice, targetSellPrice=excluded.targetSellPrice,
+        stopLossPrice=excluded.stopLossPrice, costPrice=excluded.costPrice,
+        preferredStrategy=excluded.preferredStrategy, positionStatus=excluded.positionStatus,
+        hasOpenedPosition=excluded.hasOpenedPosition,
+        holdingShares=excluded.holdingShares, lockedShares=excluded.lockedShares, lockedSharesDate=excluded.lockedSharesDate,
+        peakPrice=excluded.peakPrice, manualPeakPrice=excluded.manualPeakPrice,
+        positionOpenedAt=excluded.positionOpenedAt, trimmedOnce=excluded.trimmedOnce,
+        positionBasisAt=CASE WHEN watchlist.positionOpenedAt IS excluded.positionOpenedAt THEN watchlist.positionBasisAt END,
+        entryDayPeak=CASE WHEN watchlist.positionOpenedAt IS excluded.positionOpenedAt THEN watchlist.entryDayPeak END,
+        peakNeedsReview=CASE WHEN watchlist.positionOpenedAt IS excluded.positionOpenedAt THEN watchlist.peakNeedsReview ELSE 0 END,
+        lastSellPrice=excluded.lastSellPrice, lastSellAt=excluded.lastSellAt,
+        decisionRevision=watchlist.decisionRevision+1, note=excluded.note
+      WHERE watchlist.decisionRevision=?
+    `).run(
+      itemId, code, market, secid, tencentCode, name, kind, enabled ? 1 : 0,
+      targetBuyPrice, targetSellPrice, stopLossPrice, costPrice,
+      preferredStrategy, positionStatus, hasOpenedPosition, holdingShares, lockedShares, lockedSharesDate,
+      peakPrice, manualPeakPrice, positionOpenedAt, trimmedOnce, lastSellPrice, lastSellAt,
+      note, now, prev?.decisionRevision ?? 0
+    );
+    if (!saved.changes) throw watchRevisionChanged();
+    return this.watchItem(itemId);
+  }
+
+  /** 从未建仓的股票登记首笔买入，仓位与锁定股数沿用持仓账本规则。 */
+  openInitialStockPosition(id, { expectedRevision, costPrice, holdingShares }) {
+    const item = this.watchItem(id);
+    checkWatchRevision(item, expectedRevision);
+    if (item.kind !== 'stock' || item.positionStatus !== 'flat' || item.hasOpenedPosition) {
+      throw new AppError('只有从未建仓的空仓股票可以首次建仓', { status: 409, code: 'initial_position_unavailable' });
+    }
+    return this.updateWatchPosition(id, { expectedRevision: item.decisionRevision, positionStatus: 'holding', costPrice, holdingShares });
+  }
+
+  /** 更新持仓/卖出账本状态，并保留既有建仓记录。 */
+  updateWatchPosition(id, patch) {
+    const item = this.watchItem(id);
+    checkWatchRevision(item, patch.expectedRevision);
+    const now = new Date().toISOString();
+    const reset = patch.confirmCurrentBasis === true;
+    const details = !reset ? patch : patch.positionStatus === 'sold_watch'
+      ? { ...patch, lastSellAt: now }
+      : { ...patch, peakPrice: null };
+    const { positionStatus, hasOpenedPosition, costPrice, holdingShares, lockedShares, lockedSharesDate,
+      peakPrice, manualPeakPrice, positionOpenedAt, trimmedOnce, lastSellPrice, lastSellAt } =
+      resolveWatchPosition(item, details, now, { recordSale: patch.lastSellPrice != null });
+    const samePosition = !reset && positionStatus === 'holding' && positionOpenedAt === item.positionOpenedAt;
+    const basisAt = reset && positionStatus === 'holding' ? now : samePosition ? item.positionBasisAt : null;
+    const updated = this.db.prepare(`
+      UPDATE watchlist SET positionStatus=?, hasOpenedPosition=?, costPrice=?, holdingShares=?, lockedShares=?, lockedSharesDate=?,
+        peakPrice=?, manualPeakPrice=?, positionOpenedAt=?, positionBasisAt=?, trimmedOnce=?, lastSellPrice=?, lastSellAt=?,
+        entryDayPeak=?, peakNeedsReview=?, targetBuyPrice=?, targetSellPrice=?, stopLossPrice=?, decisionRevision=decisionRevision+1
+      WHERE id=? AND decisionRevision=?
+    `).run(positionStatus, hasOpenedPosition, costPrice, holdingShares, lockedShares, lockedSharesDate,
+      peakPrice, manualPeakPrice, positionOpenedAt, basisAt, trimmedOnce, lastSellPrice, lastSellAt,
+      samePosition ? item.entryDayPeak : null, samePosition ? item.peakNeedsReview : 0,
+      reset ? null : item.targetBuyPrice, reset ? null : item.targetSellPrice, reset ? null : item.stopLossPrice, id, item.decisionRevision);
+    if (!updated.changes) throw watchRevisionChanged();
+    return this.watchItem(id);
+  }
+
+  /** 仅用可信报价累积原始价格峰值。 */
+  updateWatchPeakPrice(id, highPrice, entryDay = false) {
+    if (!(highPrice > 0)) return;
+    const rounded = +highPrice.toFixed(4);
+    this.db.prepare(`UPDATE watchlist SET peakPrice=MAX(COALESCE(peakPrice, costPrice, 0), ?),
+      entryDayPeak=CASE WHEN ? THEN MAX(COALESCE(entryDayPeak, 0), ?) ELSE entryDayPeak END
+      WHERE id=? AND positionStatus='holding' AND peakNeedsReview=0`).run(rounded, Number(entryDay), rounded, id);
+  }
+
+  /** 已定稿日高用于补齐停扫期间的峰值，历史更正时按同一证据重建。 */
+  restoreWatchPeakPrice(item, evidence) {
+    if (!evidence) return item;
+    if (!item.peakNeedsReview) {
+      if (evidence.highAfterEntry <= (item.peakPrice ?? 0)) return item;
+      this.updateWatchPeakPrice(item.id, evidence.highAfterEntry);
+      return this.watchItem(item.id);
+    }
+    if (item.entryDayPeak > 0 && !(item.entryDayPeak <= evidence.entryDayHigh)) return item;
+    const peak = Math.max(item.costPrice ?? 0, item.entryDayPeak ?? 0, item.manualPeakPrice ?? 0, evidence.highAfterEntry);
+    this.db.prepare('UPDATE watchlist SET peakPrice=?, peakNeedsReview=0 WHERE id=?')
+      .run(peak || null, item.id);
+    return this.watchItem(item.id);
+  }
+
+  /** 切换行情运行模式时失效异域日线缓存，保留 priceRevision 递增及全部用户账本。 */
+  syncMarketMode(mode = 'sandbox') {
+    const normalized = ['sandbox', 'hybrid', 'gateway'].includes(mode) ? mode : 'sandbox';
+    const domain = normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    const prev = this.db.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get()?.value || '';
+    this.activeSourceDomain = domain;
+    this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE sourceDomain != ? AND valid=1').run(domain);
+    this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(normalized);
+    return { previousMode: prev || null, mode: normalized, sourceDomain: domain };
+  }
+
+  readMarketHistory(symbol, { sourceDomain = this.activeSourceDomain } = {}) {
+    const row = this.db.prepare('SELECT valid, snapshot, sourceDomain FROM market_daily_history WHERE symbol=?').get(symbol);
+    if (!row) return null;
+    const domain = row.sourceDomain || 'sandbox';
+    const valid = Boolean(row.valid) && (!sourceDomain || domain === sourceDomain);
+    return { ...JSON.parse(row.snapshot), sourceDomain: domain, valid };
+  }
+
+  invalidateMarketHistory(symbol) {
+    this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE symbol=?').run(symbol);
+  }
+
+  /** 盘口前收和限价按交易日保存，收盘柱迟到或阶段采集失败时仍可核验。 */
+  saveMarketReference(symbol, date, { referencePrevClose, limitUp, limitDown, closePrice }, confirmed = false, sourceDomain = 'sandbox') {
+    this.db.prepare(`INSERT INTO market_daily_references (symbol, date, referencePrevClose, limitUp, limitDown, closePrice, confirmed, sourceDomain)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(symbol, date, sourceDomain) DO UPDATE SET referencePrevClose=excluded.referencePrevClose,
+        limitUp=excluded.limitUp, limitDown=excluded.limitDown,
+        closePrice=CASE WHEN confirmed=1 AND referencePrevClose IS excluded.referencePrevClose
+          THEN COALESCE(excluded.closePrice, closePrice) ELSE excluded.closePrice END,
+        confirmed=MAX(confirmed, excluded.confirmed)
+      WHERE (confirmed=0 OR excluded.confirmed=1) AND (referencePrevClose IS NOT excluded.referencePrevClose
+        OR limitUp IS NOT excluded.limitUp OR limitDown IS NOT excluded.limitDown OR confirmed<excluded.confirmed
+        OR (excluded.closePrice IS NOT NULL AND closePrice IS NOT excluded.closePrice))`)
+      .run(symbol, date, referencePrevClose, limitUp ?? null, limitDown ?? null, closePrice ?? null, Number(confirmed), sourceDomain);
+  }
+
+  marketReferences(symbol, firstDate = '', { sourceDomain = this.activeSourceDomain } = {}) {
+    if (sourceDomain) {
+      return this.db.prepare(`SELECT date, referencePrevClose, limitUp, limitDown, closePrice, confirmed, sourceDomain
+        FROM market_daily_references WHERE symbol=? AND date>=? AND sourceDomain=? ORDER BY date`).all(symbol, firstDate, sourceDomain);
+    }
+    return this.db.prepare(`SELECT date, referencePrevClose, limitUp, limitDown, closePrice, confirmed, sourceDomain
+      FROM market_daily_references WHERE symbol=? AND date>=? ORDER BY date`).all(symbol, firstDate);
+  }
+
+  /** 日线版本与依赖它的复盘结果以及同批分钟归档一并提交。 */
+  publishMarketHistory(symbol, { stockRebaseDate, confirmedReference, correctedReferences = [], historicalReferences = [], ...snapshot }, archives = [], { sourceDomain = 'sandbox' } = {}) {
+    this.db.exec('BEGIN');
+    try {
+      const previous = this.readMarketHistory(symbol.tencentCode);
+      const domainChanged = Boolean(previous && previous.sourceDomain !== sourceDomain);
+      if (domainChanged) snapshot.priceRevision = Math.max(snapshot.priceRevision ?? 0, (previous.priceRevision ?? 0) + 1);
+      this.db.prepare(`INSERT INTO market_daily_history (symbol, valid, snapshot, sourceDomain) VALUES (?, 1, ?, ?)
+        ON CONFLICT(symbol) DO UPDATE SET valid=1, snapshot=excluded.snapshot, sourceDomain=excluded.sourceDomain`)
+        .run(symbol.tencentCode, JSON.stringify({ ...snapshot, sourceDomain }), sourceDomain);
+      if (confirmedReference) this.saveMarketReference(symbol.tencentCode, confirmedReference.date, confirmedReference, true, sourceDomain);
+      for (const reference of historicalReferences) this.saveMarketReference(symbol.tencentCode, reference.date, reference, true, sourceDomain);
+      for (const reference of correctedReferences) {
+        if (reference.date !== confirmedReference?.date) this.saveMarketReference(symbol.tencentCode, reference.date, reference, true, sourceDomain);
+      }
+      if (stockRebaseDate || domainChanged) {
+        this.db.prepare('DELETE FROM intraday_bars WHERE secid=?').run(symbol.secid);
+        this.db.prepare('DELETE FROM latest_target_snapshots WHERE targetKey=?')
+          .run(symbol.tencentCode === 'sh000001' ? 'MARKET' : symbol.secid);
+      }
+      const affectedDates = stockRebaseDate || domainChanged
+        ? [...new Set([...(domainChanged ? previous.raw.map(bar => bar.date) : []), ...snapshot.raw.map(bar => bar.date), ...snapshot.revisionDates])]
+        : snapshot.revisionDates;
+      if (affectedDates.length) {
+        this.invalidateSignalEvaluation(symbol.secid, affectedDates);
+        if (symbol.tencentCode === 'sh000001') this.invalidateSignalEvaluation('MARKET', affectedDates);
+      }
+      if (symbol.tencentCode === 'sh000001') {
+        const calendarChanges = new Set(snapshot.calendarRevisionDates);
+        if (domainChanged) {
+          const oldDates = new Set(previous.raw.map(bar => bar.date));
+          const newDates = new Set(snapshot.raw.map(bar => bar.date));
+          for (const date of oldDates.symmetricDifference(newDates)) calendarChanges.add(date);
+        }
+        if (calendarChanges.size) this.invalidateSignalEvaluation(null, [...calendarChanges]);
+      }
+      if (stockRebaseDate || domainChanged || snapshot.highRevisionDates?.length) {
+        const item = this.findWatchBySecid(symbol.secid);
+        const since = toShanghaiDateStr(positionBasisTimestamp(item));
+        if (item?.positionStatus === 'holding' && since && (domainChanged || (stockRebaseDate && since < stockRebaseDate) ||
+            snapshot.highRevisionDates?.some(date => date >= since))) {
+          this.db.prepare('UPDATE watchlist SET peakNeedsReview=1 WHERE id=?').run(item.id);
+        }
+      }
+      const result = this.#replaceIntradayArchives(symbol.secid, archives);
+      this.db.exec('COMMIT');
+      return { ...result, domainChanged };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** 在受影响的期限上撤下旧收益，保留其它期限和未过期的历史证据。 */
+  invalidateSignalEvaluation(secid, affected) {
+    const dates = Array.isArray(affected) ? affected : [affected];
+    const filter = secid ? 'targetKey=? AND ' : '';
+    const rows = this.db.prepare(`SELECT * FROM signals WHERE ${filter}${HAS_EVALUATION}`).all(...(secid ? [secid] : []));
+    const update = this.db.prepare('UPDATE signals SET evalRet1d=?, evalRet3d=?, evalRet5d=?, evaluationEvidence=? WHERE id=?');
+    for (const row of rows) {
+      const evidence = safeJsonParse(row.evaluationEvidence) ?? {};
+      const signalDate = safeJsonParse(row.levels)?.quoteDate || toShanghaiDateStr(row.capturedAt);
+      let changed = false;
+      for (const key of ['evalRet1d', 'evalRet3d', 'evalRet5d']) {
+        const prior = evidence[key];
+        const base = prior?.baseDate || signalDate;
+        const end = prior?.endDate || toShanghaiDateStr(row.evaluatedAt);
+        if (row[key] == null || !dates.some(date => base <= date && (!end || date <= end))) continue;
+        row[key] = null;
+        evidence[key] = { ...prior, pending: true };
+        changed = true;
+      }
+      if (changed) update.run(row.evalRet1d, row.evalRet3d, row.evalRet5d, JSON.stringify(evidence), row.id);
+    }
+  }
+
+  /** 绑定单标的专属策略（如回测页一键设为实盘策略）。 */
+  setWatchPreferredStrategy(id, strategy, expectedRevision) {
+    checkWatchRevision(this.watchItem(id), expectedRevision);
+    this.db.prepare('UPDATE watchlist SET preferredStrategy=?, decisionRevision=decisionRevision+1 WHERE id=?').run(strategy, id);
+    return this.watchItem(id);
+  }
+
+  updateWatchName(secid, name) {
+    if (!name) return;
+    const item = this.findWatchBySecid(secid);
+    if (!item || item.name === name) return;
+    const changed = isTradableSymbol(item) !== isTradableSymbol({ ...item, name });
+    this.db.prepare('UPDATE watchlist SET name=?, decisionRevision=decisionRevision+? WHERE secid=?').run(name, Number(changed), secid);
+  }
+
+  deleteWatchItem(id, expectedRevision) {
+    const item = this.watchItem(id);
+    checkWatchRevision(item, expectedRevision);
+    const deleted = this.db.prepare('DELETE FROM watchlist WHERE id=? AND decisionRevision=?').run(id, item.decisionRevision);
+    if (!deleted.changes) throw watchRevisionChanged();
+    this.db.prepare('DELETE FROM latest_target_snapshots WHERE targetKey=?').run(item.secid);
+    return item;
+  }
+
+  saveMarketSnapshot({ capturedAt, sessionPhase, score, action, summary, payload }) {
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO market_snapshots (id, capturedAt, sessionPhase, score, action, summary, payload)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, capturedAt, sessionPhase, score, action, summary, JSON.stringify(payload));
+    this.db.prepare(`
+      DELETE FROM market_snapshots WHERE id NOT IN (
+        SELECT id FROM market_snapshots ORDER BY rowid DESC LIMIT 500
+      )
+    `).run();
+    return id;
+  }
+
+  /** 大盘展示、归档和个股因子共用同一次行情排序与提交。 */
+  recordMarketObservation(snapshot, { forceHistory, now = Date.now(), holidays } = {}) {
+    const candidate = snapshot.payload.signal;
+    const previous = this.latestMarketSnapshot();
+    const latestSignal = this.getLatestSnapshot('MARKET');
+    const observationClock = { now, holidays };
+    if (!this.acceptsSignalObservation(candidate, previous?.payload.signal, observationClock) ||
+        !this.acceptsSignalObservation(candidate, latestSignal, observationClock)) {
+      return { accepted: false, signal: previous?.payload.signal ?? null };
+    }
+    this.db.exec('BEGIN');
+    try {
+      const signal = { ...this.recordSignal(candidate, { forceHistory, ...observationClock }), summary: snapshot.summary };
+      this.saveMarketSnapshot({ ...snapshot, payload: { ...snapshot.payload, signal } });
+      this.db.exec('COMMIT');
+      return { accepted: true, signal };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** 观测顺序在提交时决定，墙钟回拨不会覆盖最后一次有效发布。 */
+  latestMarketSnapshot() {
+    const row = this.db.prepare('SELECT * FROM market_snapshots ORDER BY rowid DESC LIMIT 1').get();
+    if (!row) return null;
+    return { ...row, payload: JSON.parse(row.payload) };
+  }
+
+  /** 将最新失败与最后成功快照分开保存，服务重启后仍能暂停消费旧行情。 */
+  marketScanPauses() {
+    return this.db.prepare('SELECT * FROM market_scan_pauses').all();
+  }
+
+  marketVerificationUrl() {
+    return this.db.prepare("SELECT value FROM settings WHERE key='marketVerificationUrl'").get()?.value ?? '';
+  }
+
+  saveMarketVerificationUrl(url) {
+    this.db.prepare("INSERT OR REPLACE INTO settings (key,value) VALUES ('marketVerificationUrl',?)").run(url);
+  }
+
+  saveMarketScanPause(targetKey, { watchId = null, reason, verificationRequired = false, startedAt }) {
+    if (!reason) {
+      this.db.prepare('DELETE FROM market_scan_pauses WHERE targetKey=?').run(targetKey);
+      return;
+    }
+    this.db.prepare(`INSERT INTO market_scan_pauses (targetKey, watchId, reason, verificationRequired, startedAt)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(targetKey) DO UPDATE SET watchId=excluded.watchId,
+      reason=excluded.reason, verificationRequired=excluded.verificationRequired, startedAt=excluded.startedAt`)
+      .run(targetKey, watchId, reason, Number(verificationRequired), startedAt);
+  }
+
+  saveRadarSnapshot(payload) {
+    const id = randomUUID();
+    this.db.prepare('INSERT INTO radar_snapshots (id, capturedAt, payload) VALUES (?, ?, ?)')
+      .run(id, payload.capturedAt || new Date().toISOString(), JSON.stringify(payload));
+    this.db.prepare("DELETE FROM settings WHERE key='radarFailure'").run();
+    this.db.prepare(`
+      DELETE FROM radar_snapshots WHERE id NOT IN (
+        SELECT id FROM radar_snapshots ORDER BY capturedAt DESC, rowid DESC LIMIT 60
+      )
+    `).run();
+    return id;
+  }
+
+  latestRadarSnapshot() {
+    const row = this.db.prepare('SELECT * FROM radar_snapshots ORDER BY capturedAt DESC, rowid DESC LIMIT 1').get();
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  /** 失败状态独立于成功榜单，重启后也不会把失败前的榜单当作当前结果发送。 */
+  setRadarFailure({ code, message }) {
+    this.db.prepare("INSERT OR REPLACE INTO settings (key,value) VALUES ('radarFailure',?)").run(JSON.stringify({ code, message }));
+  }
+
+  radarFailure() {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key='radarFailure'").get();
+    return row ? JSON.parse(row.value) : null;
+  }
+
+  recordSignal(signal, { forceHistory = false, now, holidays } = {}) {
+    const existingLatest = this.getLatestSnapshot(signal.targetKey);
+    if (!this.acceptsSignalObservation(signal, existingLatest, { now, holidays })) return existingLatest;
+    const prevHist = this.latestHistorySignal(signal.targetKey);
+    const elapsedHistMs = prevHist ? (Date.parse(signal.capturedAt) - Date.parse(prevHist.capturedAt)) : Infinity;
+    const actionChanged = !existingLatest || existingLatest.action !== signal.action;
+    const decisionChanged = existingLatest?.levels?.decisionSettingsKey !== signal.levels?.decisionSettingsKey;
+    const writeHistory = forceHistory || !prevHist || actionChanged || decisionChanged || elapsedHistMs >= 30 * 60_000;
+
+    // 实时快照与历史归档彻底解耦，且在非归档刷新时保持快照槽位 ID 稳定：
+    // - writeHistory=true：分配新 ID 写入不可变历史行 signals，并将快照指向该新 ID；
+    // - writeHistory=false：若当前快照已是独立于 signals 的快照槽位 ID，则复用该槽位 ID（并保留刚写入的 llmReview），
+    //   既绝不改写历史归档行，又防止后台扫盘刷新导致正在进行的 AI 复核丢失！
+    let id = signal.id;
+    let carryReview = signal.llmReview;
+    let carryEmailed = signal.emailed;
+    let carryEmailStatus = signal.emailStatus;
+    if (!id) {
+      if (writeHistory) {
+        id = randomUUID();
+      } else {
+        const existingInHist = existingLatest
+          ? Boolean(this.db.prepare('SELECT 1 FROM signals WHERE id=?').get(existingLatest.id))
+          : true;
+        if (existingLatest && !existingInHist) {
+          id = existingLatest.id;
+          if (carryReview === undefined) carryReview = existingLatest.llmReview;
+          if (carryEmailed === undefined) carryEmailed = existingLatest.emailed;
+          if (carryEmailStatus === undefined) carryEmailStatus = existingLatest.emailStatus;
+        } else {
+          id = randomUUID();
+        }
+      }
+    }
+    const recordObj = {
+      ...signal,
+      id,
+      llmReview: carryReview ?? null,
+      emailed: Boolean(carryEmailed),
+      emailStatus: carryEmailStatus || ''
+    };
+
+    if (writeHistory) {
+      this.saveSignalHistory(recordObj);
+    }
+    this.upsertLatestSnapshot(recordObj);
+    return this.getLatestSnapshot(signal.targetKey);
+  }
+
+  /** 同日先比较已核验日 K 版本，再比较报价时间与采集发起顺序。 */
+  acceptsSignalObservation(signal, latest = this.getLatestSnapshot(signal.targetKey), { now = Date.now(), holidays } = {}) {
+    if (!latest) return true;
+    const observed = signal.levels ?? {};
+    const previous = latest.levels ?? {};
+    if (previous.quoteDate && !observed.quoteDate) return false;
+    if (observed.quoteDate && previous.quoteDate && observed.quoteDate !== previous.quoteDate) {
+      return observed.quoteDate > previous.quoteDate;
+    }
+    if (previous.quoteObservedAt != null && observed.quoteObservedAt == null) return false;
+    if (observed.quoteDate && observed.quoteDate === previous.quoteDate && observed.marketHistoryLastDate) {
+      const finalized = observed.marketHistoryLastDate === observed.quoteDate;
+      const wasFinalized = previous.marketHistoryLastDate === previous.quoteDate;
+      if (wasFinalized && !finalized) return false;
+      if (Number.isInteger(observed.marketHistoryRevision) && Number.isInteger(previous.marketHistoryRevision) &&
+          observed.marketHistoryRevision !== previous.marketHistoryRevision) {
+        const symbol = signal.targetKey === 'MARKET' ? 'sh000001' : this.findWatchBySecid(signal.targetKey)?.tencentCode;
+        const calendar = holidays ?? parseHolidays(this.settings().holidays);
+        return observed.marketHistoryRevision > previous.marketHistoryRevision &&
+          !observed.dataPausedReason && isMarketQuoteCurrent({ ...observed, price: signal.price }, now, calendar) &&
+          quoteDependenciesCurrent(observed.quoteDependencies ?? [], now, calendar) &&
+          this.acceptsSignalHistory(signal, symbol, now, calendar);
+      }
+      if (finalized !== wasFinalized) return finalized;
+    }
+    if (observed.quoteObservedAt != null && previous.quoteObservedAt != null &&
+        observed.quoteObservedAt !== previous.quoteObservedAt) return observed.quoteObservedAt > previous.quoteObservedAt;
+    // 上游时间相同才比较本地发起顺序，重启后的墙钟与旧进程不能比较。
+    if (observed.scanSession && observed.scanSession !== previous.scanSession) return true;
+    const order = observed.scanStartedAt ?? Date.parse(signal.capturedAt);
+    const priorOrder = previous.scanStartedAt ?? Date.parse(latest.capturedAt);
+    return !(order < priorOrder);
+  }
+
+  /** 消费只能匹配当前已提交观察，实时槽位 ID 可能被多次更新。 */
+  isCurrentSignal(signal) {
+    const latest = this.getLatestSnapshot(signal.targetKey);
+    const levels = signal.levels;
+    const current = latest?.levels;
+    return Boolean(latest && levels && current && signal.id === latest.id && signal.capturedAt === latest.capturedAt &&
+      signal.action === latest.action && signal.price === latest.price && signal.score === latest.score &&
+      levels.scanSession === current.scanSession && levels.scanStartedAt === current.scanStartedAt &&
+      levels.quoteObservedAt === current.quoteObservedAt);
+  }
+
+  upsertLatestSnapshot(signal) {
+    this.db.prepare(`
+      INSERT INTO latest_target_snapshots (
+        targetKey, signalId, targetName, targetKind, capturedAt, price, pctChange,
+        score, action, actionLabel, confidence, dimensions, reasons, risks, levels,
+        llmReview, emailed, emailStatus, shortTerm
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(targetKey) DO UPDATE SET
+        signalId=excluded.signalId, targetName=excluded.targetName, targetKind=excluded.targetKind,
+        capturedAt=excluded.capturedAt, price=excluded.price, pctChange=excluded.pctChange,
+        score=excluded.score, action=excluded.action, actionLabel=excluded.actionLabel,
+        confidence=excluded.confidence, dimensions=excluded.dimensions, reasons=excluded.reasons,
+        risks=excluded.risks, levels=excluded.levels, llmReview=excluded.llmReview,
+        emailed=excluded.emailed, emailStatus=excluded.emailStatus, shortTerm=excluded.shortTerm
+    `).run(signal.targetKey, signal.id, ...serializeSignalFields(signal));
+  }
+
+  saveSignalHistory(signal) {
+    const id = signal.id || randomUUID();
+    this.db.prepare(`
+      INSERT OR REPLACE INTO signals (
+        id, targetKey, targetName, targetKind, capturedAt, price, pctChange,
+        score, action, actionLabel, confidence, dimensions, reasons, risks, levels,
+        llmReview, emailed, emailStatus, shortTerm
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, signal.targetKey, ...serializeSignalFields(signal));
+    this.db.prepare(`
+      DELETE FROM signals WHERE id NOT IN (
+        SELECT id FROM signals ORDER BY capturedAt DESC, rowid DESC LIMIT ?
+      )
+    `).run(SIGNAL_HISTORY_LIMIT);
+    return this.getSignal(id);
+  }
+
+  /** 若某信号尚仅存在于实时快照表中，将其当前版本固化写入不可变历史表 signals（用于发起异步 AI 复核前锁版）。 */
+  pinSignalToHistory(signal) {
+    if (!signal?.id) return null;
+    const exists = this.db.prepare('SELECT 1 FROM signals WHERE id=?').get(signal.id);
+    if (!exists) {
+      this.saveSignalHistory(signal);
+    }
+    return this.db.prepare('SELECT * FROM signals WHERE id=?').get(signal.id);
+  }
+
+  /**
+   * 仅将 AI 复核意见回写到发起复核时的精确信号 ID：
+   * - 始终更新 signals 中该精确 ID 的 llmReview（绝不修改 emailed / emailStatus）；
+   * - 仅当 latest_target_snapshots 当前仍指向同一 signalId 且动作一致时才同步快照的 llmReview，
+   *   彻底杜绝把「买入复核」错误写到后续新出现的「卖出信号」上。
+   */
+  attachSignalReview(id, llmReview, expectedAction = '') {
+    const reviewJson = llmReview ? JSON.stringify(llmReview) : null;
+    const histRow = this.db.prepare('SELECT id, action FROM signals WHERE id=?').get(id);
+    if (histRow) {
+      this.db.prepare('UPDATE signals SET llmReview=? WHERE id=?').run(reviewJson, id);
+    }
+    const snapRow = this.db.prepare('SELECT targetKey, signalId, action FROM latest_target_snapshots WHERE signalId=?').get(id);
+    if (snapRow && (!expectedAction || snapRow.action === expectedAction)) {
+      this.db.prepare('UPDATE latest_target_snapshots SET llmReview=? WHERE signalId=?').run(reviewJson, id);
+    }
+    if (!histRow && !snapRow) return null;
+    const updatedHist = this.db.prepare('SELECT * FROM signals WHERE id=?').get(id);
+    if (updatedHist) return parseSignal(updatedHist);
+    const updatedSnap = this.db.prepare('SELECT * FROM latest_target_snapshots WHERE signalId=?').get(id);
+    return updatedSnap ? parseSnapshotRow(updatedSnap) : null;
+  }
+
+  /** 写入精确信号版本的推送状态，首次成功推送时将快照归档。 */
+  updateSignalEmail(id, { emailed, emailStatus }) {
+    const status = [emailed ? 1 : 0, emailStatus || '', id];
+    this.db.exec('BEGIN');
+    try {
+      const history = this.db.prepare('UPDATE signals SET emailed=?, emailStatus=? WHERE id=? RETURNING *').get(...status);
+      const snapshot = this.db.prepare('UPDATE latest_target_snapshots SET emailed=?, emailStatus=? WHERE signalId=? RETURNING *').get(...status);
+      const signal = snapshot ? parseSnapshotRow(snapshot) : history ? parseSignal(history) : null;
+      if (snapshot && !history && emailed) this.saveSignalHistory(signal);
+      this.db.exec('COMMIT');
+      return signal;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** 回填历史信号的 T+1 / T+3 / T+5 事后实际收益率（Signal Scorecard）。 */
+  updateSignalEvaluation(id, { evalRet1d, evalRet3d, evalRet5d, evaluationEvidence }) {
+    this.db.prepare('UPDATE signals SET evalRet1d=?, evalRet3d=?, evalRet5d=?, evaluationEvidence=?, evaluatedAt=? WHERE id=?')
+      .run(evalRet1d ?? null, evalRet3d ?? null, evalRet5d ?? null, evaluationEvidence ? JSON.stringify(evaluationEvidence) : null,
+        new Date().toISOString(), id);
+  }
+
+  getSignalForEvaluation(id) {
+    const row = this.db.prepare('SELECT * FROM signals WHERE id=?').get(id);
+    return row ? parseSignal(row) : null;
+  }
+
+  listSignalsForEvaluation(limit = 500, { forceRecalc = false, dueBefore } = {}) {
+    if (forceRecalc) {
+      // 强制重算时取「最新 limit 条可操作信号」与「最新 limit 条已评估信号」的并集，
+      // 保证 summarizeScorecard(limit) 统计展示的每一条历史记录都一定被重算覆盖
+      return this.db.prepare(`
+        SELECT * FROM signals
+        WHERE id IN (
+          SELECT id FROM signals
+          WHERE ${EVALUABLE_SIGNAL}
+          ORDER BY capturedAt DESC LIMIT ?
+        )
+        OR id IN (
+          SELECT id FROM signals
+          WHERE ${EVALUABLE_SIGNAL}
+            AND ${HAS_EVALUATION}
+          ORDER BY capturedAt DESC LIMIT ?
+        )
+        ORDER BY capturedAt DESC
+      `).all(limit, limit).map(parseSignal);
+    }
+    if (dueBefore) {
+      // 历史表有硬上限。扫描成熟窗口内的待评期限，避免新信号或待核验旧信号占满队列。
+      return this.db.prepare(`
+        SELECT * FROM signals
+        WHERE ${EVALUABLE_SIGNAL}
+          AND (evalRet1d IS NULL OR evalRet3d IS NULL OR evalRet5d IS NULL)
+          AND COALESCE(NULLIF(json_extract(levels, '$.quoteDate'), ''),
+            CASE WHEN time(capturedAt, '+8 hours') < '09:30:00' THEN date(capturedAt, '+8 hours', '-1 day')
+              ELSE date(capturedAt, '+8 hours') END) <= ?
+        ORDER BY capturedAt
+        LIMIT ?
+      `).all(dueBefore, SIGNAL_HISTORY_LIMIT).map(parseSignal);
+    }
+    return this.db.prepare(`
+      SELECT * FROM signals
+      WHERE ${EVALUABLE_SIGNAL}
+        AND (evalRet5d IS NULL OR evalRet3d IS NULL OR evalRet1d IS NULL)
+      ORDER BY capturedAt DESC LIMIT ?
+    `).all(limit).map(parseSignal);
+  }
+
+  listEvaluatedSignals(limit = 500) {
+    return this.db.prepare(`
+      SELECT * FROM signals
+      WHERE ${EVALUABLE_SIGNAL}
+        AND ${HAS_EVALUATION}
+      ORDER BY capturedAt DESC LIMIT ?
+    `).all(limit).map(parseSignal);
+  }
+
+  getSignal(id) {
+    // 优先读取最新实时快照（若该 ID 即当前最新信号），避免与历史归档行产生旧价偏差
+    const snap = this.db.prepare('SELECT * FROM latest_target_snapshots WHERE signalId=?').get(id);
+    if (snap) return parseSnapshotRow(snap);
+    const row = this.db.prepare('SELECT * FROM signals WHERE id=?').get(id);
+    return row ? parseSignal(row) : null;
+  }
+
+  getLatestSnapshot(targetKey) {
+    const row = this.db.prepare('SELECT * FROM latest_target_snapshots WHERE targetKey=?').get(targetKey);
+    return row ? parseSnapshotRow(row) : null;
+  }
+
+  latestHistorySignal(targetKey) {
+    const row = this.db.prepare('SELECT * FROM signals WHERE targetKey=? ORDER BY capturedAt DESC, rowid DESC LIMIT 1').get(targetKey);
+    return row ? parseSignal(row) : null;
+  }
+
+  latestSignalsByTarget(now = Date.now(), holidays = parseHolidays(this.settings().holidays)) {
+    const rows = this.db.prepare('SELECT * FROM latest_target_snapshots').all();
+    const symbols = new Map(this.listWatchlist().filter(isTradableSymbol).map(item => [item.secid, item]));
+    const snapshots = rows.map(parseSnapshotRow).filter(signal => signal.targetKey === 'MARKET'
+      ? this.acceptsSignalHistory(signal, 'sh000001', now, holidays)
+      : symbols.has(signal.targetKey) && this.#currentTargetSnapshot(signal, symbols.get(signal.targetKey), now, holidays));
+    return Object.fromEntries(snapshots.map(signal => [signal.targetKey, signal]));
+  }
+
+  /** 允许同一账本版本的暂停诊断回到页面，实际行情仍须有有效历史版本。 */
+  #currentTargetSnapshot(signal, item, now, holidays) {
+    const levels = signal.levels;
+    return this.acceptsSignalHistory(signal, item.tencentCode, now, holidays) ||
+      Boolean(levels?.dataPausedReason && levels.watchId === item.id && levels.decisionRevision === item.decisionRevision);
+  }
+
+  /** 手动和定时简报共用同一时点的行情与决策有效性筛选。 */
+  summarySnapshots({ scanned = null, radar = this.latestRadarSnapshot(), now = Date.now(), requireMarket = false, pausedTargets } = {}) {
+    const market = this.latestMarketSnapshot();
+    const payload = market?.payload;
+    const signal = payload?.signal;
+    const marketDate = payload?.marketDate;
+    const settings = this.settings();
+    const holidays = parseHolidays(settings.holidays);
+    const settingsKey = decisionSettingsKey(settings);
+    if (!marketDate || payload.quoteUnverified || signal?.levels?.quoteDate !== marketDate ||
+        signal.levels.quoteObservedAt == null || !this.acceptsMarketSnapshotQuote(payload, now, holidays) ||
+        !this.acceptsDecisionSettings(signal, settingsKey) || !this.acceptsSignalHistory(signal, 'sh000001', now, holidays)) {
+      if (requireMarket) throw new AppError('暂无已核验的大盘快照，请刷新行情后重试', {
+        status: 409, code: 'summary_market_unavailable'
+      });
+      return { market: null, signals: [], radar: null };
+    }
+    const targets = new Map(this.listWatchlist().filter(item => item.enabled && isTradableSymbol(item)).map(item => [item.secid, item]));
+    const keys = scanned == null ? targets.keys() : new Set(scanned.filter(Boolean).map(signal => signal.targetKey));
+    const candidates = [...keys].map(key => this.getLatestSnapshot(key));
+    const signals = candidates.filter(signal => {
+      const item = targets.get(signal?.targetKey);
+      const levels = signal?.levels;
+      return item && !pausedTargets?.has(item.secid) && levels?.watchId === item.id && levels.decisionRevision === item.decisionRevision &&
+        levels.quoteDate === marketDate && levels.quoteObservedAt != null &&
+        this.acceptsSignalQuote(signal, now, holidays) &&
+        this.acceptsDecisionSettings(signal, settingsKey) &&
+        this.acceptsSignalHistory(signal, item.tencentCode, now, holidays);
+    });
+    const currentRadar = currentRadarSnapshot(radar, this, now, holidays);
+    const leaders = currentRadar?.all.filter(item => item.quoteDate === marketDate).slice(0, 5);
+    return { market, signals, radar: leaders?.length ? { ...currentRadar, leaders } : null };
+  }
+
+  acceptsDecisionSettings(signal, settingsKey) {
+    const key = signal?.levels?.decisionSettingsKey;
+    return Boolean(settingsKey) && key === settingsKey;
+  }
+
+  /** 实际发送时重新核对行情时效，复核和摘要等待期间的报价也可能过期。 */
+  acceptsSignalQuote(signal, now = Date.now(), holidays = parseHolidays(this.settings().holidays)) {
+    const levels = signal?.levels;
+    if (levels?.quoteUnverified || levels?.quoteTradePending || levels?.positionQuotePending || levels?.dataPausedReason) return false;
+    const dependencies = levels?.quoteDependencies ?? levels?.marketQuoteDependencies ?? [];
+    if (!quoteDependenciesCurrent(dependencies, now, holidays)) return false;
+    return isMarketQuoteCurrent({ ...levels, price: signal.price }, now, holidays);
+  }
+
+  /** 旧快照按原始指数和广度凭证重建依赖，新快照使用计算时保存的依赖。 */
+  acceptsMarketSnapshotQuote(payload, now, holidays) {
+    return this.acceptsSignalQuote(payload.signal, now, holidays) &&
+      (payload.signal.levels?.quoteDependencies != null ||
+        quoteDependenciesCurrent(marketSnapshotDependencies(payload), now, holidays));
+  }
+
+  /** 实时判断要求日 K 版本一致，并覆盖当前日历规定的最近收盘。 */
+  acceptsSignalHistory(signal, symbol, now = Date.now(), holidays = parseHolidays(this.settings().holidays)) {
+    const levels = signal.levels;
+    if (levels?.benchmarkHistoryRevision != null && !this.acceptsMarketHistoryRevision('sh000001',
+      levels.benchmarkHistoryRevision, levels.benchmarkHistoryLastDate, now, holidays)) return false;
+    return this.acceptsMarketHistoryRevision(symbol, levels?.marketHistoryRevision, levels?.marketHistoryLastDate, now, holidays);
+  }
+
+  acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays) {
+    if (!symbol || !Number.isInteger(revision) || !lastDate) return false;
+    const history = this.db.prepare(`SELECT valid, sourceDomain, json_extract(snapshot, '$.priceRevision') AS revision,
+      json_extract(snapshot, '$.finalizedDate') AS finalizedDate,
+      json_array_length(snapshot, '$.finalizedVendors') AS proofCount,
+      json_extract(snapshot, '$.raw[#-1].date') AS lastDate
+      FROM market_daily_history WHERE symbol=?`).get(symbol);
+    const requiredDate = latestCompletedTradingDate(now, holidays);
+    const requiresFinalProof = history?.sourceDomain === 'gateway';
+    return Boolean(history?.valid && (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
+      history.revision === revision && history.lastDate === lastDate && lastDate >= requiredDate &&
+      (!requiresFinalProof || (lastDate === requiredDate && (history.finalizedDate ?? lastDate) === lastDate && history.proofCount >= 2)));
+  }
+
+  recentSignals({ targetKey = '', action = '', limit = 80 } = {}) {
+    const filters = [];
+    const params = [];
+    if (targetKey) { filters.push('targetKey=?'); params.push(targetKey); }
+    if (action) { filters.push('action=?'); params.push(action); }
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    return this.db.prepare(`SELECT * FROM signals ${where} ORDER BY capturedAt DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit)
+      .map(parseSignal);
+  }
+
+  getAlertState(targetKey) {
+    return this.db.prepare('SELECT * FROM alert_state WHERE targetKey=?').get(targetKey) || null;
+  }
+
+  saveAlertState({
+    targetKey, lastAction, lastScore, lastSeenScore = lastScore,
+    lastAlertedAt = 0, lastAlertAction = '', failCount = 0, retryAfter = 0, seenHoldSinceAlert = 0
+  }) {
+    this.db.prepare(`
+      INSERT INTO alert_state (targetKey, lastAction, lastScore, lastSeenScore, lastAlertedAt, lastAlertAction, failCount, retryAfter, seenHoldSinceAlert)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(targetKey) DO UPDATE SET
+        lastAction=excluded.lastAction,
+        lastScore=excluded.lastScore,
+        lastSeenScore=excluded.lastSeenScore,
+        lastAlertedAt=excluded.lastAlertedAt,
+        lastAlertAction=excluded.lastAlertAction,
+        failCount=excluded.failCount,
+        retryAfter=excluded.retryAfter,
+        seenHoldSinceAlert=excluded.seenHoldSinceAlert
+    `).run(targetKey, lastAction, lastScore, lastSeenScore, lastAlertedAt, lastAlertAction, failCount, retryAfter, seenHoldSinceAlert ? 1 : 0);
+  }
+
+  recordObservedAction(targetKey, action, score) {
+    const prev = this.getAlertState(targetKey);
+    // 冷却期间只要曾回落到 hold，就持久化置位 seenHoldSinceAlert=1，直到下次成功发出提醒才清零
+    const seenHold = action === 'hold' ? 1 : (prev?.seenHoldSinceAlert ? 1 : 0);
+    this.saveAlertState({
+      targetKey,
+      lastAction: action,
+      lastScore: prev ? prev.lastScore : score,
+      lastSeenScore: score,
+      lastAlertedAt: prev ? prev.lastAlertedAt : 0,
+      lastAlertAction: prev ? prev.lastAlertAction : '',
+      failCount: prev ? prev.failCount : 0,
+      retryAfter: prev ? prev.retryAfter : 0,
+      seenHoldSinceAlert: seenHold
+    });
+  }
+
+  resetAlertFailures() {
+    this.alertFailureRevision = (this.alertFailureRevision ?? 0) + 1;
+    this.db.prepare('UPDATE alert_state SET failCount=0, retryAfter=0').run();
+  }
+
+  logEmail({ kind, channel = 'smtp', targetKey = null, recipient, subject, status, error = '' }) {
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO email_logs (id, sentAt, kind, channel, targetKey, recipient, subject, status, error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, new Date().toISOString(), kind, channel, targetKey, recipient, subject, status, error);
+    return id;
+  }
+
+  recentEmailLogs(limit = 50) {
+    return this.db.prepare('SELECT * FROM email_logs ORDER BY sentAt DESC, rowid DESC LIMIT ?').all(limit);
+  }
+
+  listPlans() {
+    return this.db.prepare('SELECT * FROM plans ORDER BY id').all();
+  }
+
+  plan(id, { optional = false } = {}) {
+    const plan = this.db.prepare('SELECT * FROM plans WHERE id=?').get(id);
+    return optional ? plan ?? null : mustFind(plan, '定时任务');
+  }
+
+  savePlan({ id = randomUUID(), label, jobType = 'summary_email', cronExpression, enabled = true }) {
+    const nextAt = enabled ? nextCronTime(cronExpression, Date.now()) : null;
+    this.db.prepare(`
+      INSERT INTO plans (id, label, jobType, cronExpression, enabled, nextAt)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        label=excluded.label, jobType=excluded.jobType, cronExpression=excluded.cronExpression,
+        enabled=excluded.enabled, nextAt=excluded.nextAt
+    `).run(id, label, jobType, cronExpression, enabled ? 1 : 0, nextAt);
+    return this.plan(id);
+  }
+
+  duePlans(nowMs = Date.now()) {
+    return this.db.prepare('SELECT * FROM plans WHERE enabled=1 AND nextAt IS NOT NULL AND nextAt <= ? ORDER BY nextAt').all(nowMs);
+  }
+
+  /** 领取计划时推进下次执行时间，版本已变化则由新配置负责。 */
+  startPlanRun(plan, nextAt) {
+    return this.db.prepare(`
+      UPDATE plans SET lastRunAt=?, lastStatus='running', lastMessage=?, nextAt=?
+      WHERE id=? AND cronExpression=? AND enabled=? AND nextAt IS ?
+    `).run(new Date().toISOString(), '正在生成汇总简报与主线雷达…', nextAt,
+      plan.id, plan.cronExpression, plan.enabled, plan.nextAt).changes > 0;
+  }
+
+  markPlanRun(id, { status, message }) {
+    this.db.prepare('UPDATE plans SET lastStatus=?, lastMessage=? WHERE id=?').run(status, message, id);
+  }
+
+  deletePlan(id) {
+    this.plan(id);
+    this.db.prepare('DELETE FROM plans WHERE id=?').run(id);
+    return { id };
+  }
+
+  /** 沉淀分钟级 K 线到本地 SQLite（自动按 secid+period+barTime 去重更新），越用历史越长。 */
+  upsertIntradayBars(secid, period, bars = []) {
+    if (!secid || !period || !Array.isArray(bars) || !bars.length) return 0;
+    this.db.exec('BEGIN');
+    try {
+      const count = this.#writeIntradayBars(secid, period, bars);
+      this.db.exec('COMMIT');
+      return count;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  #writeIntradayBars(secid, period, bars, { keepVolume = false } = {}) {
+    const stmt = this.db.prepare(`
+      INSERT INTO intraday_bars (secid, period, barTime, barDate, open, close, high, low, volume)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(secid, period, barTime) DO UPDATE SET
+        open=excluded.open, close=excluded.close, high=excluded.high, low=excluded.low,
+        volume=${keepVolume ? 'COALESCE(intraday_bars.volume, excluded.volume)' : 'excluded.volume'}
+    `);
+    let count = 0;
+    for (const b of bars) {
+      const ts = String(b.ts || b.barTime || b.date || '');
+      const d = String(b.date || ts.slice(0, 10));
+      if (!isBarDate(d) || ts.length !== 16 || !ts.startsWith(d + ' ') ||
+          !isIntradayCloseTime(ts.slice(11), period) || !hasValidOhlc(b)) continue;
+      stmt.run(secid, period, ts, d, b.open, b.close, b.high, b.low, knownVolume(b.volume));
+      count++;
+    }
+    return count;
+  }
+
+  #deleteIntradayGhosts(secid, period, dates, times) {
+    return this.db.prepare(`DELETE FROM intraday_bars WHERE secid=? AND period=? AND barDate IN (SELECT value FROM json_each(?))
+      AND barTime NOT IN (SELECT value FROM json_each(?))`)
+      .run(secid, period, JSON.stringify([...dates]), JSON.stringify([...times])).changes;
+  }
+
+  /**
+   * 对账以日 K 校验价格和时间栅格，成交量只取首次写入的分钟行情。
+   */
+  reconcileIntradayBars(secid, period, bars = [], { replaceRange = true, verified = true, verifiedDates } = {}) {
+    const empty = { written: 0, deletedGhosts: 0, updatedCount: 0, driftDetected: false };
+    if (!secid || !period || !Array.isArray(bars) || !bars.length) return empty;
+
+    const dedup = new Map();
+    for (const b of bars) {
+      const ts = String(b?.ts || b?.barTime || b?.date || '').trim();
+      const d = String(b?.date || ts.slice(0, 10)).trim();
+      if (!isBarDate(d) || ts.length !== 16 || !ts.startsWith(d + ' ') ||
+          !isIntradayCloseTime(ts.slice(11), period) || !hasValidOhlc(b)) continue;
+      dedup.set(ts, {
+        ts,
+        date: d,
+        time: ts.slice(11),
+        open: b.open,
+        close: b.close,
+        high: b.high,
+        low: b.low,
+        volume: knownVolume(b.volume)
+      });
+    }
+    const clean = [...dedup.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+    if (!clean.length) return empty;
+    const completeDays = new Set();
+    if (replaceRange && clean.length === bars.length) {
+      for (const day of aggregateIntradayByDay(clean, period).values()) {
+        if (isCompleteIntradayDay(day, period) && (verified || verifiedDates?.has(day.date))) completeDays.add(day.date);
+      }
+    }
+
+    const minTs = clean[0].ts;
+    const maxTs = clean[clean.length - 1].ts;
+    const priceFields = ['open', 'close', 'high', 'low'];
+
+    this.db.exec('BEGIN');
+    try {
+      const existing = this.db.prepare(`
+        SELECT barTime, open, close, high, low, volume
+        FROM intraday_bars
+        WHERE secid=? AND period=? AND barTime >= ? AND barTime <= ?
+      `).all(secid, period, minTs, maxTs);
+
+      let deletedGhosts = 0;
+      let overlapCount = 0;
+      let updatedCount = 0;
+      let significantDriftCount = 0;
+      const conflicts = new Set();
+      const volumeConflicts = [];
+
+      for (const cur of existing) {
+        const inc = dedup.get(cur.barTime);
+        if (!inc) continue;
+        overlapCount++;
+        const changed = priceFields.some(field => inc[field] !== cur[field]);
+        if (inc.volume != null && cur.volume != null && inc.volume !== cur.volume) volumeConflicts.push(cur.barTime);
+        const drifted = priceFields.some(field =>
+          cur[field] > 0 && Math.abs(inc[field] - cur[field]) / cur[field] > 0.015);
+        if (drifted) significantDriftCount++;
+        if (changed && !verified && !verifiedDates?.has(inc.date)) conflicts.add(cur.barTime);
+        else if (changed) updatedCount++;
+      }
+
+      const driftDetected = overlapCount >= 5 && significantDriftCount >= Math.max(4, Math.ceil(overlapCount * 0.5));
+      if (completeDays.size) {
+        deletedGhosts = this.#deleteIntradayGhosts(secid, period, completeDays, dedup.keys());
+      }
+      const writable = clean.filter(bar => !conflicts.has(bar.ts) && (!driftDetected || verified || verifiedDates?.has(bar.date)));
+      const written = this.#writeIntradayBars(secid, period, writable, { keepVolume: true });
+      this.db.exec('COMMIT');
+      return { written, deletedGhosts, updatedCount, driftDetected, ...(conflicts.size ? { conflictTimes: [...conflicts] } : {}),
+        ...(volumeConflicts.length ? { volumeConflictTimes: volumeConflicts } : {}) };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** 一次事务替换各周期已核验的交易日区间。 */
+  replaceIntradayArchives(secid, archives) {
+    this.db.exec('BEGIN');
+    try {
+      const result = this.#replaceIntradayArchives(secid, archives);
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  #replaceIntradayArchives(secid, archives) {
+    let clearedIntradayRows = 0;
+    const intradayCounts = {};
+    const count = this.db.prepare(`SELECT COUNT(*) AS count FROM intraday_bars
+      WHERE secid=? AND period=? AND barDate IN (SELECT value FROM json_each(?))`);
+    for (const [period, bars] of archives) {
+      if (!bars.length) throw new AppError(`${period} K 线为空，已保留本地归档`);
+      const dates = [...new Set(bars.map(bar => bar.date))];
+      clearedIntradayRows += count.get(secid, period, JSON.stringify(dates)).count;
+      this.#deleteIntradayGhosts(secid, period, dates, bars.map(bar => bar.ts));
+      intradayCounts[period] = this.#writeIntradayBars(secid, period, bars, { keepVolume: true });
+      if (intradayCounts[period] !== bars.length) {
+        throw new AppError(`${period} K 线写入不完整，已保留本地归档`);
+      }
+    }
+    return { clearedIntradayRows, intradayCounts };
+  }
+
+  /** 读取本地已沉淀的指定周期分钟K线（按时间升序）。 */
+  listIntradayBars(secid, period, limit = 4000) {
+    const rows = this.db.prepare(`
+      SELECT barTime, barDate, open, close, high, low, volume
+      FROM intraday_bars
+      WHERE secid=? AND period=?
+        AND ${VALID_INTRADAY_ROW}
+      ORDER BY barTime DESC
+      LIMIT ?
+    `).all(secid, period, JSON.stringify(intradayCloseTimes(period)), limit);
+    rows.reverse();
+    return rows.map(r => ({
+      ts: r.barTime,
+      date: r.barDate,
+      time: r.barTime.slice(11),
+      open: r.open,
+      close: r.close,
+      high: r.high,
+      low: r.low,
+      volume: r.volume
+    }));
+  }
+
+  intradayArchiveRevision(secid, period) {
+    return this.db.prepare('SELECT revision FROM intraday_revisions WHERE secid=? AND period=?').get(secid, period)?.revision ?? 0;
+  }
+
+  /** 查询某标的本地已沉淀的分钟K线统计（根数与日期跨度）。 */
+  intradayArchiveStats(secid, period) {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS count, MIN(barDate) AS firstDate, MAX(barDate) AS lastDate, COUNT(DISTINCT barDate) AS tradingDays
+      FROM intraday_bars
+      WHERE secid=? AND period=? AND ${VALID_INTRADAY_ROW}
+    `).get(secid, period, JSON.stringify(intradayCloseTimes(period)));
+    return {
+      count: row?.count || 0,
+      firstDate: row?.firstDate || '',
+      lastDate: row?.lastDate || '',
+      tradingDays: row?.tradingDays || 0
+    };
+  }
+
+  close() {
+    this.db.close();
+  }
+}
+
+/** 所有自选修改在 SQLite 同步读写前校验页面读取的版本。 */
+function checkWatchRevision(item, expected) {
+  if (expected !== undefined && item?.decisionRevision !== expected) throw watchRevisionChanged();
+}
+
+function watchRevisionChanged() {
+  return new AppError('自选或持仓已被更新，请重新打开表单后再保存', { status: 409, code: 'watch_revision_changed' });
+}
+/** 附带持仓字段的编辑与快捷状态转换使用同一套默认值。 */
+function resolveWatchPosition(previous, patch, now, { recordSale = false } = {}) {
+  const positionStatus = patch.positionStatus ?? previous?.positionStatus ?? 'flat';
+  const hasOpenedPosition = Number(Boolean(previous?.hasOpenedPosition) || positionStatus !== 'flat');
+  const holding = positionStatus === 'holding';
+  const continuing = holding && previous?.positionStatus === 'holding';
+  const leaving = patch.positionStatus !== undefined && !holding;
+  const clearing = patch.positionStatus === 'flat';
+  const selling = positionStatus === 'sold_watch' &&
+    (recordSale || previous?.positionStatus !== 'sold_watch' || (patch.lastSellPrice != null && patch.lastSellPrice !== previous.lastSellPrice));
+  const costPrice = patch.costPrice !== undefined ? patch.costPrice : leaving ? null : previous?.costPrice ?? null;
+  const holdingShares = patch.holdingShares !== undefined ? patch.holdingShares : leaving ? null : previous?.holdingShares ?? null;
+  const positionOpenedAt = holding ? (patch.positionOpenedAt ?? (continuing ? previous.positionOpenedAt : null) ?? now) : null;
+  const samePosition = continuing && (!previous.positionOpenedAt || previous.positionOpenedAt === positionOpenedAt);
+  const priorPeak = patch.peakPrice !== undefined ? patch.peakPrice : samePosition ? previous.peakPrice : null;
+  const peakPrice = holding ? Math.max(priorPeak ?? 0, costPrice ?? 0) || null : null;
+  const peakEdited = patch.peakPrice !== undefined && (!samePosition || patch.peakPrice !== previous.peakPrice);
+  const manualPeakPrice = !holding || patch.confirmCurrentBasis ? null
+    : peakEdited ? patch.peakPrice : samePosition ? previous.manualPeakPrice ?? null : null;
+  const trimmedOnce = holding && (patch.trimmedOnce ?? (continuing && previous.trimmedOnce)) ? 1 : 0;
+  const lastSellPrice = patch.lastSellPrice !== undefined ? patch.lastSellPrice : clearing ? null : previous?.lastSellPrice ?? null;
+  const lastSellAt = patch.lastSellAt !== undefined ? patch.lastSellAt : clearing ? null : selling ? now : previous?.lastSellAt ?? null;
+  const lock = positionShareLock(previous, { holding, samePosition, holdingShares, positionOpenedAt, basisReset: patch.confirmCurrentBasis }, now);
+  return { positionStatus, hasOpenedPosition, costPrice, holdingShares, ...lock, peakPrice, manualPeakPrice, positionOpenedAt, trimmedOnce, lastSellPrice, lastSellAt };
+}
+
+/** 加仓增加当日锁定数，减仓先扣可卖数。未知股数的变更保留待核验状态。 */
+function positionShareLock(previous, { holding, samePosition, holdingShares, positionOpenedAt, basisReset }, now) {
+  if (!holding) return { lockedShares: null, lockedSharesDate: null };
+  if (!samePosition) return { lockedShares: holdingShares, lockedSharesDate: toShanghaiDateStr(positionOpenedAt) };
+  const oldShares = previous.holdingShares ?? null;
+  if (holdingShares === oldShares) {
+    return { lockedShares: previous.lockedShares ?? null, lockedSharesDate: previous.lockedSharesDate ?? null };
+  }
+  const today = toShanghaiDateStr(now);
+  const priorLocked = previous.lockedSharesDate === today ? previous.lockedShares
+    : toShanghaiDateStr(positionOpenedAt) === today ? oldShares : 0;
+  if (basisReset) return { lockedShares: priorLocked === 0 ? 0 : null, lockedSharesDate: today };
+  const lockedShares = oldShares == null || holdingShares == null || priorLocked == null ? null
+    : Math.min(holdingShares, priorLocked + Math.max(0, holdingShares - oldShares));
+  return { lockedShares, lockedSharesDate: today };
+}
+
+function mergeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const srcPush = src.push && typeof src.push === 'object' ? src.push : {};
+  return {
+    ...DEFAULT_SETTINGS,
+    ...src,
+    smtp: { ...DEFAULT_SETTINGS.smtp, ...(src.smtp || {}) },
+    push: {
+      bark: { ...DEFAULT_SETTINGS.push.bark, ...(srcPush.bark || {}) },
+      wxpusher: { ...DEFAULT_SETTINGS.push.wxpusher, ...(srcPush.wxpusher || {}) },
+      pushplus: { ...DEFAULT_SETTINGS.push.pushplus, ...(srcPush.pushplus || {}) },
+      serverchan: { ...DEFAULT_SETTINGS.push.serverchan, ...(srcPush.serverchan || {}) }
+    },
+    llm: { ...DEFAULT_SETTINGS.llm, ...(src.llm || {}) }
+  };
+}
+
+function safeJsonParse(raw) {
+  try { return JSON.parse(raw); } catch { return {}; }
+}
+
+/** 历史与实时快照共用信号字段与 JSON 编码。 */
+function serializeSignalFields(signal) {
+  return [
+    signal.targetName, signal.targetKind, signal.capturedAt,
+    signal.price ?? null, signal.pctChange ?? null, signal.score,
+    signal.action, signal.actionLabel, signal.confidence,
+    JSON.stringify(signal.dimensions), JSON.stringify(signal.reasons), JSON.stringify(signal.risks),
+    JSON.stringify(signal.levels || {}), signal.llmReview ? JSON.stringify(signal.llmReview) : null,
+    signal.emailed ? 1 : 0, signal.emailStatus || '',
+    signal.shortTerm ? JSON.stringify(signal.shortTerm) : null
+  ];
+}
+
+function parseSignal(row) {
+  return {
+    ...row,
+    evaluationEvidence: row.evaluationEvidence ? JSON.parse(row.evaluationEvidence) : null,
+    emailed: Boolean(row.emailed),
+    dimensions: JSON.parse(row.dimensions),
+    reasons: JSON.parse(row.reasons),
+    risks: JSON.parse(row.risks),
+    levels: JSON.parse(row.levels || '{}'),
+    llmReview: row.llmReview ? JSON.parse(row.llmReview) : null,
+    shortTerm: row.shortTerm ? JSON.parse(row.shortTerm) : null
+  };
+}
+
+function parseSnapshotRow(row) {
+  return {
+    ...parseSignal(row),
+    id: row.signalId
+  };
+}

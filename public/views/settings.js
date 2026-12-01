@@ -1,0 +1,259 @@
+import { channelLabel, esc } from '../format.js';
+
+/** 渲染系统配置和通知通道。 */
+export function renderSettings({ workspace, state, runAction, strategyLabel }) {
+  const s = state.data.settings;
+  const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
+  workspace.innerHTML = `
+    <div class="page-heading">
+      <div>
+        <h1>系统与通知设置</h1>
+        <p>配置全局决策算法（保留全部历史算法随时切换）、iPhone Bark 秒推、个人微信推送（WxPusher/PushPlus/Server酱）、SMTP 邮件与可选大模型${s.configFile ? ` · 明文配置：<code>${esc(s.configFile)}</code>` : ''}</p>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btn-save-settings">保存全部设置</button>
+      </div>
+    </div>
+
+    <form id="settings-form" class="settings-grid">
+      <section class="section">
+        <div class="section-header"><h2>扫描与浏览器沙盒策略</h2></div>
+        <div class="section-body field-grid">
+          <label>盘中扫描间隔（秒，自动 ±15% 随机抖动）
+            <input name="scanIntervalSeconds" type="number" min="10" max="3600" value="${s.scanIntervalSeconds}">
+          </label>
+          <label>同信号冷却时间（分钟）
+            <input name="alertCooldownMinutes" type="number" min="1" max="1440" value="${s.alertCooldownMinutes}">
+          </label>
+          <label class="check full"><input name="scanOutsideTradingHours" type="checkbox" ${s.scanOutsideTradingHours ? 'checked' : ''}> 非交易时段也继续定时扫描（调试时可勾）</label>
+          <label class="check full"><input name="autoSleepSandbox" type="checkbox" ${s.autoSleepSandbox ? 'checked' : ''}> 非交易时段自动休眠后台沙盒，手动探测启动的主沙盒保持就绪</label>
+          <label class="check full"><input name="hideAutomation" type="checkbox" ${s.hideAutomation ? 'checked' : ''}> 移除浏览器 --enable-automation 自动化标记</label>
+          <label class="full">额外法定节假日休市日期（逗号/换行分隔 YYYY-MM-DD）
+            <textarea name="holidays" placeholder="例如：2026-10-01, 2026-10-02">${esc(s.holidays || '')}</textarea>
+          </label>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header"><h2>多维买卖阈值与全局算法切换</h2></div>
+        <div class="section-body field-grid">
+          <label class="full">全局默认决策模式（各标的仍可在自选/回测页单独绑定专属算法）
+            <select name="strategyMode">
+              ${state.data.strategies.global.map(id => `<option value="${esc(id)}" ${(s.strategyMode || 'balanced') === id ? 'selected' : ''}>${esc(strategyLabel(id))}</option>`).join('')}
+            </select>
+          </label>
+          <label>建议买入阈值（分）<input name="buyThreshold" type="number" min="51" max="95" value="${s.buyThreshold}"></label>
+          <label>强烈买入阈值（分）<input name="strongBuyThreshold" type="number" min="60" max="99" value="${s.strongBuyThreshold}"></label>
+          <label>建议卖出阈值（分）<input name="sellThreshold" type="number" min="5" max="49" value="${s.sellThreshold}"></label>
+          <label>强烈卖出阈值（分）<input name="strongSellThreshold" type="number" min="1" max="40" value="${s.strongSellThreshold}"></label>
+          <label class="full">推送提醒触发级别
+            <select name="alertMinLevel">
+              <option value="actionable" ${s.alertMinLevel === 'actionable' ? 'selected' : ''}>买入 / 卖出 / 强买 / 强卖（推荐）</option>
+              <option value="strong" ${s.alertMinLevel === 'strong' ? 'selected' : ''}>仅强烈买入 / 强烈卖出</option>
+              <option value="all" ${s.alertMinLevel === 'all' ? 'selected' : ''}>全部信号</option>
+            </select>
+          </label>
+          <label class="check full"><input name="alertOnMarketSignal" type="checkbox" ${s.alertOnMarketSignal ? 'checked' : ''}> 大盘触发买卖信号时自动推送</label>
+          <label class="check full"><input name="alertOnWatchlistSignal" type="checkbox" ${s.alertOnWatchlistSignal ? 'checked' : ''}> 自选标的触发买卖信号/移动止盈/卖后回接时自动推送</label>
+        </div>
+      </section>
+
+      <section class="section col-span-all">
+        <div class="section-header">
+          <div>
+            <h2>iPhone 秒推（Bark）与个人微信推送（支持多通道并行）</h2>
+            <p>推荐组合：iPhone 开启 <strong>Bark</strong>（App Store 免费，1秒系统级锁屏弹窗+提示音）+ 微信开启 <strong>WxPusher</strong>（扫码关注即可接收微信服务号消息，免费不限次）</p>
+          </div>
+        </div>
+        <div class="section-body push-grid">
+          <div class="push-block">
+            <div class="push-head">
+              <h3>1. Bark（iPhone 原生 APNs 秒推 · 强推）</h3>
+              <button type="button" class="small" data-test-push="bark">测试 Bark</button>
+            </div>
+            <div class="field-grid">
+              <label class="check full"><input name="push.bark.enabled" type="checkbox" ${p.bark?.enabled ? 'checked' : ''}> 启用 Bark iPhone 秒推</label>
+              <label class="full">Device Key（在 iPhone Bark App 首页复制）
+                <input name="push.bark.deviceKey" type="password" value="${esc(p.bark?.deviceKey || '')}" placeholder="如：aBcDeFgHiJkLmN">
+              </label>
+              <label>服务地址<input name="push.bark.serverUrl" value="${esc(p.bark?.serverUrl || 'https://api.day.app')}"></label>
+              <label>通知级别
+                <select name="push.bark.level">
+                  <option value="timeSensitive" ${(p.bark?.level || 'timeSensitive') === 'timeSensitive' ? 'selected' : ''}>时效性通知（专注模式穿透）</option>
+                  <option value="active" ${p.bark?.level === 'active' ? 'selected' : ''}>标准弹窗响铃</option>
+                  <option value="passive" ${p.bark?.level === 'passive' ? 'selected' : ''}>静默进入通知中心</option>
+                </select>
+              </label>
+              <label class="full">提示音（如 bell / alarm / chime / glass）
+                <input name="push.bark.sound" value="${esc(p.bark?.sound || 'bell')}">
+              </label>
+            </div>
+          </div>
+
+          <div class="push-block">
+            <div class="push-head">
+              <h3>2. WxPusher（个人微信秒推 · 免费）</h3>
+              <button type="button" class="small" data-test-push="wxpusher">测试 WxPusher</button>
+            </div>
+            <div class="field-grid">
+              <label class="check full"><input name="push.wxpusher.enabled" type="checkbox" ${p.wxpusher?.enabled ? 'checked' : ''}> 启用 WxPusher 微信推送</label>
+              <label class="full">appToken（在 wxpusher.zjiecode.com 创建应用获取）
+                <input name="push.wxpusher.appToken" type="password" value="${esc(p.wxpusher?.appToken || '')}" placeholder="AT_xxxxxxxx">
+              </label>
+              <label class="full">接收人 UID（微信扫码关注后获得，多个逗号分隔）
+                <input name="push.wxpusher.uids" value="${esc(p.wxpusher?.uids || '')}" placeholder="UID_xxxxxxxx">
+              </label>
+            </div>
+          </div>
+
+          <div class="push-block">
+            <div class="push-head">
+              <h3>3. PushPlus（微信模板消息推送）</h3>
+              <button type="button" class="small" data-test-push="pushplus">测试 PushPlus</button>
+            </div>
+            <div class="field-grid">
+              <label class="check full"><input name="push.pushplus.enabled" type="checkbox" ${p.pushplus?.enabled ? 'checked' : ''}> 启用 PushPlus 微信推送</label>
+              <label class="full">Token（在 pushplus.plus 微信扫码获取）
+                <input name="push.pushplus.token" type="password" value="${esc(p.pushplus?.token || '')}" placeholder="填入 PushPlus Token">
+              </label>
+            </div>
+          </div>
+
+          <div class="push-block">
+            <div class="push-head">
+              <h3>4. Server酱（ServerChan 微信推送）</h3>
+              <button type="button" class="small" data-test-push="serverchan">测试 Server酱</button>
+            </div>
+            <div class="field-grid">
+              <label class="check full"><input name="push.serverchan.enabled" type="checkbox" ${p.serverchan?.enabled ? 'checked' : ''}> 启用 Server酱 微信推送</label>
+              <label class="full">SendKey（在 sct.ftqq.com 获取）
+                <input name="push.serverchan.sendKey" type="password" value="${esc(p.serverchan?.sendKey || '')}" placeholder="SCTxxxxxxxx">
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2>SMTP 邮件通知配置（可选备份通道）</h2>
+          <button type="button" class="small" id="btn-test-mail">发送测试邮件</button>
+        </div>
+        <div class="section-body">
+          <div class="preset-row">
+            <span class="hint">快捷填充：</span>
+            <button type="button" class="small" data-smtp-preset="qq">QQ邮箱 (465/SSL)</button>
+            <button type="button" class="small" data-smtp-preset="163">163邮箱 (465/SSL)</button>
+            <button type="button" class="small" data-smtp-preset="gmail">Gmail (465/SSL)</button>
+          </div>
+          <div class="field-grid">
+            <label class="check full"><input name="smtp.enabled" type="checkbox" ${s.smtp.enabled ? 'checked' : ''}> 启用邮件自动通知</label>
+            <label>SMTP 服务器<input name="smtp.host" value="${esc(s.smtp.host)}"></label>
+            <label>端口<input name="smtp.port" type="number" value="${s.smtp.port}"></label>
+            <label class="check full"><input name="smtp.secure" type="checkbox" ${s.smtp.secure ? 'checked' : ''}> 使用 SSL/TLS 加密连接（465 端口勾选）</label>
+            <label>发件邮箱账号<input name="smtp.user" value="${esc(s.smtp.user)}" placeholder="you@qq.com"></label>
+            <label>发件人名称或地址<input name="smtp.from" value="${esc(s.smtp.from)}"></label>
+            <label>邮箱授权码 / 密码<input name="smtp.pass" type="password" value="${esc(s.smtp.pass)}" placeholder="填入邮箱 SMTP 授权码"></label>
+            <label class="full">收件邮箱（多个用逗号分隔）<input name="smtp.to" value="${esc(s.smtp.to)}" placeholder="receiver@example.com"></label>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header"><h2>可选大模型（AI 二次复核）</h2></div>
+        <div class="section-body field-grid">
+          <label class="check full"><input name="llm.enabled" type="checkbox" ${s.llm.enabled ? 'checked' : ''}> 启用 OpenAI 兼容大模型二次复核</label>
+          <label class="check full"><input name="llm.triggerOnAlert" type="checkbox" ${s.llm.triggerOnAlert ? 'checked' : ''}> 触发买卖提醒推送前自动调用 AI 附带研判意见</label>
+          <label class="full">API Base URL
+            <input name="llm.baseUrl" value="${esc(s.llm.baseUrl)}" placeholder="https://api.deepseek.com/v1">
+          </label>
+          <label>模型名称<input name="llm.model" value="${esc(s.llm.model)}" placeholder="deepseek-chat"></label>
+          <label>超时（秒）<input name="llm.timeoutSeconds" type="number" min="5" max="120" value="${s.llm.timeoutSeconds}"></label>
+          <label class="full">API Key<input name="llm.apiKey" type="password" value="${esc(s.llm.apiKey)}" placeholder="sk-..."></label>
+        </div>
+      </section>
+    </form>
+  `;
+
+  const form = document.getElementById('settings-form');
+  const presets = {
+    qq: { host: 'smtp.qq.com', port: 465, secure: true },
+    163: { host: 'smtp.163.com', port: 465, secure: true },
+    gmail: { host: 'smtp.gmail.com', port: 465, secure: true }
+  };
+  workspace.querySelectorAll('[data-smtp-preset]').forEach(btn => {
+    btn.onclick = () => {
+      const p = presets[btn.dataset.smtpPreset];
+      form.elements['smtp.host'].value = p.host;
+      form.elements['smtp.port'].value = p.port;
+      form.elements['smtp.secure'].checked = p.secure;
+    };
+  });
+
+  const collectSettings = () => ({
+    strategyMode: form.elements.strategyMode.value,
+    scanIntervalSeconds: Number(form.elements.scanIntervalSeconds.value),
+    alertCooldownMinutes: Number(form.elements.alertCooldownMinutes.value),
+    scanOutsideTradingHours: form.elements.scanOutsideTradingHours.checked,
+    autoSleepSandbox: form.elements.autoSleepSandbox.checked,
+    hideAutomation: form.elements.hideAutomation.checked,
+    holidays: form.elements.holidays.value,
+    buyThreshold: Number(form.elements.buyThreshold.value),
+    strongBuyThreshold: Number(form.elements.strongBuyThreshold.value),
+    sellThreshold: Number(form.elements.sellThreshold.value),
+    strongSellThreshold: Number(form.elements.strongSellThreshold.value),
+    alertMinLevel: form.elements.alertMinLevel.value,
+    alertOnMarketSignal: form.elements.alertOnMarketSignal.checked,
+    alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked,
+    push: {
+      bark: {
+        enabled: form.elements['push.bark.enabled'].checked,
+        serverUrl: form.elements['push.bark.serverUrl'].value.trim(),
+        deviceKey: form.elements['push.bark.deviceKey'].value.trim(),
+        sound: form.elements['push.bark.sound'].value.trim(),
+        level: form.elements['push.bark.level'].value
+      },
+      wxpusher: {
+        enabled: form.elements['push.wxpusher.enabled'].checked,
+        appToken: form.elements['push.wxpusher.appToken'].value.trim(),
+        uids: form.elements['push.wxpusher.uids'].value.trim()
+      },
+      pushplus: {
+        enabled: form.elements['push.pushplus.enabled'].checked,
+        token: form.elements['push.pushplus.token'].value.trim()
+      },
+      serverchan: {
+        enabled: form.elements['push.serverchan.enabled'].checked,
+        sendKey: form.elements['push.serverchan.sendKey'].value.trim()
+      }
+    },
+    smtp: {
+      enabled: form.elements['smtp.enabled'].checked,
+      host: form.elements['smtp.host'].value.trim(),
+      port: Number(form.elements['smtp.port'].value),
+      secure: form.elements['smtp.secure'].checked,
+      user: form.elements['smtp.user'].value.trim(),
+      from: form.elements['smtp.from'].value.trim(),
+      pass: form.elements['smtp.pass'].value,
+      to: form.elements['smtp.to'].value.trim()
+    },
+    llm: {
+      enabled: form.elements['llm.enabled'].checked,
+      triggerOnAlert: form.elements['llm.triggerOnAlert'].checked,
+      baseUrl: form.elements['llm.baseUrl'].value.trim(),
+      model: form.elements['llm.model'].value.trim(),
+      timeoutSeconds: Number(form.elements['llm.timeoutSeconds'].value),
+      apiKey: form.elements['llm.apiKey'].value
+    }
+  });
+
+  document.getElementById('btn-save-settings').onclick = () => runAction('/api/settings/save', collectSettings(), '系统设置已保存');
+  document.getElementById('btn-test-mail').onclick = () => runAction('/api/mail/test', { smtp: collectSettings().smtp }, '测试邮件已发送，请查收收件箱', { refreshAfter: false });
+  workspace.querySelectorAll('[data-test-push]').forEach(btn => {
+    btn.onclick = () => {
+      const ch = btn.dataset.testPush;
+      const cfg = collectSettings().push[ch];
+      runAction('/api/push/test', { channel: ch, config: cfg }, `${channelLabel(ch)} 测试推送已发送，请查看手机通知`, { refreshAfter: false });
+    };
+  });
+}
