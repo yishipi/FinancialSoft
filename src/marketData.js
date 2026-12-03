@@ -1,9 +1,10 @@
-import { AppError, hasValidOhlc, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol, requireListedSymbolName } from './input.js';
+import { AppError, busyError, hasValidOhlc, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol, requireListedSymbolName } from './input.js';
 import { aggregateIntradayByDay, findDailyMismatchDates, intradayCloseTimes, isCompleteIntradayDay } from './intradayKlines.js';
 import { matchesFinalQuote, priceTick } from './priceBasis.js';
-import { filterCompletedIntradayBars, getShanghaiTime, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
-import { positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
-import { MarketHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
+import { filterCompletedIntradayBars, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { CHANDELIER_ATR_LOOKBACK, hasChandelierCheckpoint, holdingValuationStatus, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
+import { MarketHistory, extractSegmentedHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
+import { resolveStyleBenchmarkSpec } from './market/styleBenchmark.js';
 import { MINUTE_PRICES_ENABLED, requireMinutePrices } from './market/features.js';
 import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
 import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
@@ -13,7 +14,7 @@ import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuo
 
 export { parseIntradayBarRow } from './market/sources.js';
 
-const BENCHMARK = { secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
+const BENCHMARK = { code: '000001', market: 'SH', secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
 
 export const CORE_INDEX_SECIDS = Object.freeze([
   '1.000001', // 上证指数
@@ -256,7 +257,6 @@ export class SandboxMarketCollector {
   async collectTargetBundle(watchItem, prefetchedQuote = null) {
     return await this.#withPrimarySandbox(async ({ context }) => {
       const { secid, code, tencentCode, kind } = watchItem;
-      const positionTimestamp = positionBasisTimestamp(watchItem);
       const holidays = parseHolidays(this.store.settings().holidays);
       const compatible = kind === 'stock' ? quote => hasObservedName(quote, code) : undefined;
       const initialQuote = await this.fetchQuoteWithFallback(context, secid, tencentCode, compatible ? '' : watchItem.name, prefetchedQuote, compatible);
@@ -266,14 +266,27 @@ export class SandboxMarketCollector {
         this.#collectTargetHistory(context, watchItem, initialQuote, prefetchedQuote, holidays, { compatible }),
         this.minutePricesEnabled ? this.fetchTrends(context, tencentCode, kind) : null,
         kind === 'stock' ? this.fetchAnnouncementsCached(context, code, 1800_000, tencentCode) : [],
-        this.history.read(context, BENCHMARK, 260)
+        this.history.read(context, BENCHMARK, 260, { requireCurrent: true })
       ]);
       if (historyResult.status === 'rejected') throw historyResult.reason;
       const fflow = flowResult.value ?? null;
       const history = historyResult.value;
       const trends = trendsResult.value ?? null;
       const announcements = announcementsResult.value ?? [];
-      const benchmark = benchmarkResult.value?.raw ?? [];
+      const benchmarkSnapshot = benchmarkResult.value ?? null;
+      const benchmark = benchmarkSnapshot?.raw ?? [];
+      const styleBenchmark = watchItem.preferredStrategy === 'atr_vol_trend'
+        ? await this.#readStyleBenchmark(context, watchItem, watchItem.benchmarkCode ?? 'auto', 260, benchmarkSnapshot)
+        : null;
+      // 行情发布可能已在 SQLite 推进或撤销止损版本，使用同一账本决策版本下的提交结果。
+      if (watchItem.id) {
+        const savedItem = this.store.findWatchBySecid(secid);
+        if (savedItem?.id !== watchItem.id || savedItem.decisionRevision !== watchItem.decisionRevision) {
+          throw busyError('采集期间持仓或监控状态已变更，请再次扫描', 'watch_revision_changed');
+        }
+        watchItem = savedItem;
+      }
+      const positionTimestamp = positionBasisTimestamp(watchItem);
       const { snapshot, daily, dailyKlineError, minuteBars, verificationRequired } = history;
       const quote = { ...history.quote };
       const finalizedBar = snapshot.raw.at(-1);
@@ -295,16 +308,37 @@ export class SandboxMarketCollector {
       const continuous = continuousDailyWindow(daily.bars, benchmark, holidays);
       const strategyHistory = !quoteUnverified && daily.aligned
         ? latestStrategyWindow(snapshot.raw, continuous, quote, kind, benchmark, holidays) : { bars: [] };
+      // 量价策略与回放共用已定稿的时点复权窗口，盘中累计量不进入日线信号。
+      const finalizedReplay = snapshot.raw.length
+        ? prepareDailyReplay({ rawBars: snapshot.raw, adjustedBars: snapshot.adjusted,
+          marketDailyBars: benchmark, holidays, kind, allowCorporateActions: true })
+        : null;
+      const lastFinalizedIndex = snapshot.raw.length - 1;
+      const volumePriceHistory = !quoteUnverified && daily.aligned && finalizedBar?.date === quote.quoteDate
+        ? finalizedReplay?.windowAt(lastFinalizedIndex) ?? [] : [];
+      // 除权盘口已换口径而最后定稿柱仍是旧原价时，先等当日收盘，不以旧价锚定新持仓。
+      const adjustedFinal = snapshot.adjusted?.at(-1);
+      const chandelierBasisPending = finalizedBar && adjustedFinal?.date === finalizedBar.date &&
+        finalizedBar.date < quote.quoteDate && Math.abs(finalizedBar.close - adjustedFinal.close) > priceTick(kind) / 2 + 1e-8;
+      const chandelierDailyKline = watchItem.preferredStrategy === 'atr_vol_trend' && !chandelierBasisPending
+        ? finalizedReplay?.windowAt(lastFinalizedIndex, Infinity) ?? [] : [];
       const minuteAnchor = this.minutePricesEnabled && !quoteUnverified && requiredMinuteClose(quote.quoteDate, 'm30', observedAt);
       const minuteKlineError = minuteAnchor && !dailyKlineError && !minuteBars.some(bar => bar.ts === minuteAnchor)
         ? `30 分钟 K 缺少 ${minuteAnchor} 的已核验行情` : '';
       const positionSince = toShanghaiDateStr(positionTimestamp);
       const tracksPosition = watchItem.positionStatus === 'holding' || watchItem.positionStatus === 'sold_watch';
-      const positionBasisUnverified = tracksPosition && (!daily.aligned || !isPositionHistoryUsable(
-        snapshot, positionSince, quote, kind, benchmark, holidays
+      const historyRevision = (snapshot.sourceDomain ?? this.history.sourceDomain) + ':' + snapshot.priceRevision;
+      const canResumeChandelier = watchItem.positionStatus === 'holding' && watchItem.preferredStrategy === 'atr_vol_trend' &&
+        hasChandelierCheckpoint(watchItem, positionTimestamp, historyRevision) &&
+        watchItem.stopLastFinalizedDate >= snapshot.raw[0]?.date && positionSince < snapshot.raw[0]?.date &&
+        !(snapshot.lastStockRebaseDate > positionSince);
+      const verificationStart = canResumeChandelier ? watchItem.stopLastFinalizedDate : positionSince;
+      const { valuationBasisPending, valuationPauseReason } = holdingValuationStatus(watchItem, snapshot, quote.quoteDate);
+      const positionBasisUnverified = tracksPosition && (valuationBasisPending || !daily.aligned || !isPositionHistoryUsable(
+        snapshot, verificationStart, quote, kind, benchmark, holidays
       ));
       const holdingPeakEvidence = watchItem.positionStatus === 'holding' && !positionBasisUnverified && !quoteUnverified
-        ? checkedHoldingPeaks(snapshot, positionSince, quote, watchItem) : null;
+        ? checkedHoldingPeaks(snapshot, verificationStart, quote, watchItem, { complete: !canResumeChandelier }) : null;
       this.store.updateSandboxStatus('eastmoney', 'ok');
       const currentTrends = !quoteUnverified && !trends?.quoteUnverified && trends?.quoteDate === quote.quoteDate &&
         isMarketQuoteCurrent(trends, observedAt, holidays) ? trends : null;
@@ -317,9 +351,14 @@ export class SandboxMarketCollector {
           { date: snapshot.historicalExcludedThrough, type: 'unverified_ex_right' }),
         marketHistoryInvalidated: snapshot.invalidated,
         strategyDailyKline: strategyHistory.bars, strategyHistoryBreak: strategyHistory.break,
+        volumePriceDailyKline: volumePriceHistory,
+        chandelierDailyKline,
+        styleBenchmark,
         marketHistoryRevision: snapshot.priceRevision,
+        marketHistorySourceDomain: snapshot.sourceDomain ?? this.history.sourceDomain,
         marketHistoryLastDate: finalizedBar?.date,
         positionBasisUnverified,
+        valuationPauseReason,
         holdingPeakEvidence,
         min30Kline: quoteUnverified ? [] : minuteBars, trends: currentTrends, announcements
       };
@@ -330,6 +369,10 @@ export class SandboxMarketCollector {
   async #collectTargetHistory(context, symbol, first, prefetched, holidays, {
     limit = 260, withMinutes = this.minutePricesEnabled, quoteCandidates = [], compatible
   } = {}) {
+    const savedHistory = symbol.positionStatus === 'holding' && symbol.preferredStrategy === 'atr_vol_trend'
+      ? this.store.readMarketHistory(symbol.tencentCode, { sourceDomain: this.sourceDomain }) : null;
+    const currentRevision = savedHistory?.valid ? `${savedHistory.sourceDomain}:${savedHistory.priceRevision}` : null;
+    const volumeFrom = holdingVolumeStart(symbol, holidays, currentRevision);
     const read = async quote => {
       const now = this.now();
       const current = isMarketQuoteCurrent(quote, now, holidays);
@@ -338,7 +381,7 @@ export class SandboxMarketCollector {
           dailyKlineError: '标的已变为 ST 或退市股票，已暂停扫描与推送' };
       }
       return this.history.read(context, symbol, limit, {
-        quote: current ? quote : null, requireCurrent: current,
+        quote: current ? quote : null, requireCurrent: current, volumeFrom,
         useSnapshot: async snapshot => {
           const daily = alignLatestDailyBar(snapshot.adjusted, quote, symbol);
           if (current && daily.aligned !== true) {
@@ -402,18 +445,63 @@ export class SandboxMarketCollector {
     return { minuteBars, verificationRequired };
   }
 
-  /** 给历史回测一份成对的已收盘日 K，保留独立基准用于连续性核验。 */
-  async collectBacktestHistory(sym, barsLimit = 360) {
+  /** 按板块映射与双源核验读取第 9 套风格基准日 K，科创50 凑不足 2 源时自动回退中证1000。 */
+  async #readStyleBenchmark(context, symbol, rawBenchmarkConfig = 'auto', limit = 360, shSnapshot = null) {
+    const { benchmarkConfig, requestedCode, spec, fallbackSpec } = resolveStyleBenchmarkSpec(symbol, rawBenchmarkConfig);
+    const holidays = parseHolidays(this.store.settings().holidays);
+    const versionOf = snapshot => marketHistoryVersion(snapshot, latestCompletedTradingDate(this.now(), holidays), { requireDualSource: true });
+    for (const candidate of [spec, fallbackSpec].filter(Boolean)) {
+      const reusable = candidate.tencentCode === BENCHMARK.tencentCode && versionOf(shSnapshot);
+      const snapshot = reusable ? shSnapshot : await this.history.read(context, candidate, limit, {
+        requireCurrent: true, requireDualSource: true
+      }).catch(() => null);
+      const version = versionOf(snapshot);
+      if (version) return {
+        benchmarkConfig, requestedCode, effectiveCode: candidate.tencentCode, name: candidate.name, version,
+        priceRevision: snapshot.priceRevision, lastDate: snapshot.raw.at(-1).date,
+        available: true, fallbackUsed: candidate === fallbackSpec, bars: snapshot.raw
+      };
+    }
+    return {
+      benchmarkConfig, requestedCode, effectiveCode: null, name: spec.name, version: null,
+      priceRevision: null, lastDate: null, available: false, fallbackUsed: false, bars: null
+    };
+  }
+
+  /** 给历史回测一份成对的已收盘日 K，保留独立基准用于连续性核验，并按需附带第 9 套风格基准。 */
+  async collectBacktestHistory(sym, barsLimit = 360, { benchmarkConfig = 'auto' } = {}) {
     const limit = Math.max(120, Math.min(660, Number(barsLimit) || 360));
     return await this.#withPrimarySandbox(async ({ context }) => {
       const { quote, name } = await this.#fetchBacktestIdentity(context, sym);
       const [snapshot, benchmark] = await Promise.all([
         this.history.read(context, sym, limit, { quote, requireCurrent: true }),
-        this.history.read(context, BENCHMARK, limit).catch(() => null)
+        this.history.read(context, BENCHMARK, limit, { requireCurrent: true }).catch(() => null)
       ]);
-      return { symbol: sym, name, bars: snapshot.adjusted.slice(-limit), rawBars: snapshot.raw.slice(-limit),
-        historyEvidence: { marketDailyBars: benchmark?.raw ?? [], historicalExcludedThrough: snapshot.historicalExcludedThrough },
-        historyVersion: marketHistoryVersion(snapshot), benchmarkVersion: marketHistoryVersion(benchmark) };
+      const styleBench = await this.#readStyleBenchmark(context, sym, benchmarkConfig, limit, benchmark);
+      const finalizedBenchmark = styleBench.effectiveCode === BENCHMARK.tencentCode
+        ? this.store.readMarketHistory(BENCHMARK.tencentCode) : benchmark;
+      return {
+        symbol: sym,
+        name,
+        bars: snapshot.adjusted.slice(-limit),
+        rawBars: snapshot.raw.slice(-limit),
+        historyEvidence: {
+          marketDailyBars: finalizedBenchmark?.raw ?? [],
+          styleMarketDailyBars: styleBench.available ? styleBench.bars : null,
+          historicalExcludedThrough: snapshot.historicalExcludedThrough
+        },
+        historyVersion: marketHistoryVersion(snapshot),
+        benchmarkVersion: marketHistoryVersion(finalizedBenchmark),
+        styleBenchmark: {
+          benchmarkConfig: styleBench.benchmarkConfig,
+          requestedCode: styleBench.requestedCode,
+          effectiveCode: styleBench.effectiveCode,
+          name: styleBench.name,
+          version: styleBench.version,
+          available: styleBench.available,
+          fallbackUsed: styleBench.fallbackUsed
+        }
+      };
     });
   }
 
@@ -433,7 +521,7 @@ export class SandboxMarketCollector {
               archiveRevision: this.store.intradayArchiveRevision(sym.secid, validPeriod) };
           }
         }),
-        this.history.read(context, BENCHMARK, 300).catch(() => null)
+        this.history.read(context, BENCHMARK, 300, { requireCurrent: true }).catch(() => null)
       ]);
       const { daily, snapshot, archived, bars, archiveStats, archiveRevision, sourceError } = history;
       const marketDailyBars = benchmark?.raw ?? [];
@@ -499,7 +587,10 @@ export class SandboxMarketCollector {
     if (validPeriods.length) requireMinutePrices(this.minutePricesEnabled);
     return await this.#withPrimarySandbox(({ context }) => this.history.withSymbolWrite(sym, async () => {
       const quote = await this.#fetchCurrentQuote(context, sym);
-      const daily = await this.history.stage(context, sym, 360, { quote, requireCurrent: true, force: true });
+      const daily = await this.history.stage(context, sym, 360, {
+        quote, requireCurrent: true, force: true,
+        volumeFrom: holdingVolumeStart(this.store.findWatchBySecid(sym.secid), parseHolidays(this.store.settings().holidays), null)
+      });
       const archives = await Promise.all(validPeriods.map(async period => {
         const { finalized } = await this.#fetchIntradaySnapshot(context, sym, period, 320, this.now(), daily.raw, { rebuild: true });
         return [period, finalized];
@@ -525,17 +616,25 @@ export class SandboxMarketCollector {
     return count;
   }
 
+  /** 轮动回测专用：读取分段已核验历史与上市/停牌/断层证据（不破坏默认单标接口语义）。 */
+  async collectSegmentedBacktestHistory(sym, limit = 560, { listedDate = null } = {}) {
+    return await this.#withPrimarySandbox(async ({ context }) => {
+      const snapshot = await this.history.readRotation(context, sym, limit);
+      return extractSegmentedHistory(snapshot, { listedDate, requireDailyProof: true });
+    });
+  }
+
   /** Scorecard 和轮动使用与扫描、回测相同的有效版本。 */
   async collectDailyKline(sym, limit = 260, { adjust = 'qfq' } = {}) {
     const snapshot = await this.collectDailyHistory(sym, limit);
     return adjust === 'raw' ? snapshot.raw : snapshot.adjusted;
   }
 
-  async collectDailyHistory(sym, limit = 260) {
+  async collectDailyHistory(sym, limit = 260, { requireCurrent = false } = {}) {
     return await this.#withPrimarySandbox(async ({ context }) => {
       const quote = sym.kind === 'index' ? null
         : await this.#fetchCurrentQuote(context, sym);
-      const snapshot = await this.history.read(context, sym, limit, { quote });
+      const snapshot = await this.history.read(context, sym, limit, { quote, requireCurrent });
       return { raw: snapshot.raw.slice(-limit), adjusted: snapshot.adjusted.slice(-limit), historyVersion: marketHistoryVersion(snapshot) };
     });
   }
@@ -579,8 +678,8 @@ export class SandboxMarketCollector {
   }
 
   /** 评分卡使用与基准日期同时取得的历史版本。 */
-  async collectBenchmarkHistory(limit = 260) {
-    return this.collectDailyHistory(BENCHMARK, limit);
+  async collectBenchmarkHistory(limit = 260, options) {
+    return this.collectDailyHistory(BENCHMARK, limit, options);
   }
 
   /** 探测成功后保留用户主动启动的主沙盒。 */
@@ -1180,8 +1279,23 @@ function eastmoneyQuoteTime(seconds) {
   return timestamp > 0 && Number.isFinite(new Date(timestamp).getTime()) ? timestamp : null;
 }
 
+/** 首次锚定需补齐建仓前 ATR 窗口，已有检查点优先补齐持仓期。 */
+function holdingVolumeStart(item, holidays, historyRevision) {
+  if (item?.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend') return undefined;
+  const basis = positionBasisTimestamp(item);
+  const basisTime = Date.parse(basis);
+  if (!Number.isFinite(basisTime)) return undefined;
+  if (hasChandelierCheckpoint(item, basis, historyRevision)) return toShanghaiDateStr(basis);
+
+  let first = latestCompletedTradingDate(basisTime, holidays);
+  for (let i = 0; i < CHANDELIER_ATR_LOOKBACK; i++) {
+    first = latestCompletedTradingDate(Date.parse(`${first}T00:00:00+08:00`), holidays);
+  }
+  return first;
+}
+
 /** 只从同一价格口径的前收推导持仓日线限价。 */
-function checkedHoldingPeaks({ raw, adjusted }, since, quote, symbol) {
+function checkedHoldingPeaks({ raw, adjusted }, since, quote, symbol, { complete }) {
   let entryDayHigh;
   let highAfterEntry = 0;
   for (const [index, bar] of raw.entries()) {
@@ -1199,7 +1313,7 @@ function checkedHoldingPeaks({ raw, adjusted }, since, quote, symbol) {
     if (bar.date === since) entryDayHigh = bar.high;
     else highAfterEntry = Math.max(highAfterEntry, bar.high);
   }
-  return { entryDayHigh, highAfterEntry };
+  return { entryDayHigh, highAfterEntry, complete };
 }
 
 function invalidFinalBar(date) {

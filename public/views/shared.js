@@ -1,6 +1,116 @@
-import { esc } from '../format.js';
+import { esc, fmtPrice } from '../format.js';
+
+/** 自选、看板和持仓弹窗采用同一套吊灯状态与估算口径。 */
+export function renderChandelierRisk(item, signal) {
+  if (item?.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend') return '';
+  const stop = signal?.levels?.chandelierStop;
+  const stage = item.stopStage === 'needs_review' ? 'needs_review' : stop?.status ?? item.stopStage;
+  const hasActiveStop = stop?.status === 'active' || (!stop && ['init', 'breakeven', 'chandelier'].includes(stage));
+  if ((item.peakNeedsReview && !hasActiveStop) || stage === 'needs_review' || stage === 'paused_review') {
+    return '<div class="hint down"><strong>吊灯保护已暂停</strong> · 更新持仓时确认当前基准后恢复</div>';
+  }
+  const price = stop?.stopEffectivePrice ?? item.stopEffectivePrice;
+  if (stage === 'pending_init' || !(price > 0)) return '<div class="hint">吊灯保护待初始化 · 等待已核验定稿日 K</div>';
+  const label = { init: '初始止损', breakeven: '成本保护', chandelier: '吊灯止盈' }[stop?.stopStage ?? item.stopStage] ?? '吊灯保护';
+  const estimated = stop?.estimatedNote || (item.holdingShares > 0 ? '按默认费率估算' : '未填股数，暂未计入最低佣金');
+  return '<div class="hint"><strong>' + label + ' ' + fmtPrice(price) + '</strong> · ' + esc(estimated) +
+    (stop?.gapDetectedAt ? ' · ' + esc(stop.gapReason || '日 K 缺行') + '，暂不推进' : '') + '</div>';
+}
 
 export const OFFLINE_QUOTE_REASON = '本机服务离线，实时行情已暂停';
+
+/** 吊灯退出独立于大盘评分，仍服从离线和该标的自己的暂停状态。 */
+export function watchSignalPauseReason(item, signal, { scanner, offline, marketPause = scanner.marketDataError || scanner.marketDecisionError }) {
+  if (!item.enabled) return '标的已停用';
+  if (offline) return OFFLINE_QUOTE_REASON;
+  if (item.valuationBasisPending) return item.valuationPauseReason || '除权后待确认实际持仓股数与成本';
+  const independentExit = signal?.levels?.decisionBasis === 'chandelier_exit' &&
+    (signal.action === 'sell' || signal.action === 'strong_sell');
+  return scanner.targetDataErrors?.[item.secid] || signal?.levels?.dataPausedReason ||
+    (independentExit ? '' : marketPause);
+}
+
+/** 导航角标和自选筛选采用同一组仍可处理的标的。 */
+export function hasWatchIssue(item, signal, { scanner = {}, offline } = {}) {
+  return Boolean(item?.enabled && !offline && (watchSignalPauseReason(item, signal, { scanner, offline }) ||
+    (item.positionStatus === 'holding' && (item.stopStage === 'needs_review' || item.peakNeedsReview || item.valuationBasisPending))));
+}
+
+/** 面向普通投资者的专业术语通俗说明词典（鼠标悬停或键盘聚焦 ⓘ 时显示）。 */
+export const GLOSSARY = {
+  marketScore: '大盘多维评分（0~100）：把主要指数趋势、全市场涨跌家数、两市成交额与行业主力流向合并打分。分数越高代表大环境越健康，低于 40 分通常建议控仓或防守。',
+  breadth: '全市场涨跌广度：上涨股票数占全部可交易股票的比例。即使上证指数红盘，若广度偏低说明只是少数权重股护盘，多数个股赚钱效应弱。',
+  hmm: 'HMM 市场状态（隐马尔可夫状态机）：用概率模型自动识别当前处于「单边上涨」「横盘震荡」还是「弱势下跌」三种环境，并据此切换合适的买卖策略权重。',
+  rsrs: 'RSRS 阻力支撑强度：对比一段时间内最高价与最低价的斜率，用来衡量买方托底和卖方抛压哪边更强。右偏标准分 > 0.7 偏强（突破买），< -0.65 偏弱（离场）。',
+  rBreaker: 'R-Breaker 日内六价位：按昨日高低收算出的 6 条日内关键价位线（突破/观察/反转），用于在盘中判断追涨突破点或冲高回落的做T卖点。',
+  dualThrust: 'Dual Thrust 波动通道：根据前 5 个交易日振幅算出的上下轨区间。向上突破上轨代表动能走强，跌破下轨代表趋势转弱，本软件已加入均线过滤以减少假突破。',
+  vwapZ: 'VWAP 分时偏离 Z-Score：VWAP 是当日成交量加权平均价（全天资金的平均成本）。Z 值衡量现价偏离均价线的程度：负太多说明盘中超跌、正太多说明偏离过远。',
+  overnight: '隔夜 vs 日内拆分：把涨跌幅拆成「开盘跳空（隔夜）」和「盘中走势（日内）」。低开高走通常是承接强（弱转强），高开低走则警惕冲高回落风险。',
+  kalman: '卡尔曼滤波趋势：给带噪音的股价曲线做「平滑去噪」，算出更干净的每日趋势速度（%/日）。速度为正且加速说明趋势向上，转负说明上行动能衰减。',
+  dtw: 'DTW 历史相似形态：在历史 K 线里自动翻找与最近一段走势最像的几个片段，统计历史上相似走势出现后 1日/3日/5日 的上涨概率和平均收益。',
+  pairs: '协整配对价差（vs 上证）：比较该标的与上证指数的相对强弱偏离度。Z 值过低说明相对大盘超跌有补涨可能，过高说明短期涨太急有回调压力。',
+  radar: '行业 ETF 轮动雷达：同时扫描 18 只主流宽基与行业赛道 ETF，结合趋势状态、RSRS 与动量打分，帮你快速找到当前资金最强的领涨主线。',
+  trailingStop: '移动追踪止盈：持仓浮盈达到 +8% 后自动激活，系统会记住你建仓后的真实最高价；若从最高价回撤超过动态阈值（约 7.5%），就提示落袋保护利润。',
+  reentry: '卖后双路径回接雷达：你点击「标记卖出」后，系统会盯着两条接回机会——① 跌回比卖价更低且企稳时「折价低吸」；② 卖飞后若放量再走强则「右侧纠错接回」。',
+  fiveDim: '五维综合评分：从趋势均线、动量强弱、量价资金、短线数学因子、风控位置五个维度按权重加权打分（0~100）。',
+  tPlus1: '严格 T+1 与真实费用：模拟 A 股当天买入次日才能卖出（当日信号次日开盘成交），并扣减真实佣金、滑点及股票卖出印花税（ETF 免印花税）。',
+  alpha: '超额收益（Alpha）：策略总收益率减去买入持有基准的收益率。基准持有原始份额和送转份额，收到的派息留作现金。正值代表策略跑赢基准。',
+  oos: '近 30% 样本外（防过拟合）：把历史交易日切成前 70%（样本内，用于挑选最优算法）和后 30%（样本外，完全不参与选优），用来检验算法在「未知新行情」里是不是真的有效。',
+  maxDrawdown: '最大回撤：资金曲线从历史最高点跌到最低谷的最大跌幅百分比。数值越小说明拿在手里越稳、心理压力越小。',
+  sharpe: '夏普比率：每承担 1 份波动风险换来的超额收益。一般 > 1 算不错、> 1.5 很优秀，为负说明收益跑输无风险利率或亏损。',
+  winRate: '胜率：所有已平仓交易中赚钱的笔数占比。注意：趋势策略胜率常在 40%~55%，靠「赚大亏小（高盈亏比）」赚钱，不能只看胜率。',
+  plRatio: '盈亏比：平均每笔赚钱交易的收益率 ÷ 平均每笔亏钱交易的亏损幅度。比如 2.0 表示平均赢一次顶两次小亏，配合 45% 胜率也能长期稳定盈利。',
+  inSampleBest: '样本内最优：系统严格只用前 70% 历史数据（结合夏普、超额收益与回撤）选出的冠军算法，绝不偷看后 30% 行情，避免「事后诸葛亮」过拟合。',
+  scorecard: 'Signal Scorecard 事后验准：把过去发出过的买卖信号自动对照之后真实走出的 1/3/5 个交易日收盘价，统计买入后是否真涨、卖出后是否真避开了下跌。',
+  avgEdge: '平均正向有效幅度：买入信号取后续实际涨跌幅，卖出信号取反向幅度（跌越多代表避坑越成功），汇总衡量历史信号平均每条带来的正向价值。',
+  // 8 套日线策略通俗说明（用于对比矩阵表头与悬停提示）
+  'strat:market_vp_trend': '大盘量价闸门 + 个股量价共振：等日 K 定稿后，判断大盘和个股量价。大盘空头暂停开新仓，震荡时新仓最多使用六成可用资金。',
+  'strat:vp_mean_reversion': '量价确认均值回归：大盘未放量破位时，专等个股超跌后出现「缩量地量企稳」「放量长下影探底」或「资金 OBV 底背离」才低吸，并配 7 天时间止损防接飞刀。',
+  'strat:asymmetric_reentry': '宽卖严买 + 卖后回接 V3：针对 A 股高波动设计——买点严格筛选，涨多了果断先卖一半落袋防坐过山车；卖出后自动盯着低位折价接回或突破纠错买回。',
+  'strat:adaptive_short': 'HMM 自适应短线组合 V2：自动识别上涨/震荡/下跌三种市况：上涨期顺势追强，震荡期只在年线/60日线上低吸，下跌期严格空仓，配移动止盈与止损冷却。',
+  'strat:rsrs': 'RSRS 右偏修正斜率：经典量化择时模型，用每日高低价回归斜率衡量市场承接力度；阻力弱、支撑强时买入，承接转弱时果断离场。',
+  'strat:dual_thrust': 'Dual Thrust T+1 改良版：根据前 5 天波动区间画出上下突破轨道，叠加 20 日均线过滤假突破并屏蔽单日暴涨追高，专门为 A 股 T+1 降低无效换手。',
+  'strat:kalman_dtw': '卡尔曼滤波 + DTW 形态：先用卡尔曼滤波滤掉价格毛刺确认上升斜率，再比对历史最相似的 K 线形态，只有未来 3 日历史胜率占优时才出手。',
+  'strat:mean_reversion': '布林/RSI 短线均值回归：经典的「跌过头就反弹」策略——股价跌破布林带下轨且 RSI 严重超卖时分批抢反弹，回到中上轨或触及止损线离场。',
+  'strat:atr_vol_trend': 'ATR 波动率定仓 + 吊灯止盈：按标的板块自动匹配风格基准大盘闸门（叠加沪指暴跌兜底），用 20 日实现波动率动态控制仓位，入场后以精准含费成本保护线与单调吊灯追踪止盈护航。',
+  minCommission: '最低佣金（元）：券商单笔成交佣金下限，A股出厂默认 5 元；若您的账户开通了「免五」可设为 0 元。小资金交易时，最低佣金会显著抬高保本线。',
+  volTargeting: '波动率目标定仓（Volatility Targeting）：近 20 日年化波动率越高、单笔建仓比例越低，反过来低波标的仓位更高，防止高波动品种单次大幅回撤。',
+  breakevenStop: '成本保护线：按当前实际持仓股数、含买费总成本及双边佣金/最低佣金/印花税反推的保本卖出价（向上取整到分），浮盈脱离成本区后自动激活。',
+  chandelierExit: '吊灯移动止盈（Chandelier Exit）：浮盈充分展开后，以建仓后真实最高价减去 2.2 倍当前 ATR 作为追踪保护线，且在同一核验历史内只上移不下移。',
+  styleBenchmark: '风格分基准大盘闸门（专供第 9 套）：沪深主板看沪深300、创业板看创业板指、科创板看科创50（不可用时自动回退中证1000）、中小盘看中证1000，并保留沪指放量暴跌熔断兜底。',
+  etfRotation: '18 只 ETF 极简轮动（Top 1 · 5 日调仓）：每 5 个交易日从 18 只主线 ETF 中按 20 日平滑动量（斜率×R²）选出最强 1 只持有；上证大盘转空或全池走势不达标时清仓转现金，数据缺失时暂停选优不误平已有持仓。',
+  'strat:mtf_asymmetric_reentry': '多周期宽卖严买：用日线筛选方向，在分钟线上寻找离场和卖后重新买入的位置。',
+  'strat:mtf_tail_momentum': '尾盘动量：关注临近收盘时仍有量价支持的强势走势，在趋势转弱时退出。',
+  'strat:mtf_vwap_t0': '分时均价回归：比较价格和当日成交均价，寻找偏离后的回归机会。成交遵守标的回转交易规则。',
+  'strat:mtf_breakout': '多周期突破：先看日线趋势，再用分钟 K 线的突破和成交量确认进场。'
+};
+
+/** 9 套日K策略在横向矩阵表头中的紧凑简称（按后端 BACKTEST_STRATEGIES 顺序）。 */
+export const STRATEGY_SHORT_NAMES = {
+  market_vp_trend: '大盘量价共振',
+  vp_mean_reversion: '量价均值回归',
+  asymmetric_reentry: '宽卖严买 V3',
+  adaptive_short: 'HMM 短线 V2',
+  rsrs: 'RSRS 斜率',
+  dual_thrust: 'Dual Thrust',
+  kalman_dtw: '卡尔曼 + DTW',
+  mean_reversion: '布林/RSI 回归',
+  atr_vol_trend: 'ATR 波动吊灯'
+};
+
+/** 渲染可悬停/聚焦的 ⓘ 术语说明小图标（零内联 style，严格符合 CSP）。 */
+export function infoTip(keyOrText, customLabel = '') {
+  const tip = Object.hasOwn(GLOSSARY, keyOrText) ? GLOSSARY[keyOrText]
+    : keyOrText?.startsWith('strat:') ? '' : keyOrText;
+  if (!tip) return '';
+  const label = customLabel ? `${customLabel}说明：${tip}` : tip;
+  return `<span class="info-tip" tabindex="0" role="note" data-tip="${esc(tip)}" aria-label="${esc(label)}">i</span>`;
+}
+
+/** 未收录的新策略用自身描述提供说明。 */
+export function strategyTip(id, name, description = '') {
+  return infoTip(GLOSSARY[`strat:${id}`] || description, name);
+}
 
 /** 首次建仓入口只显示给从未建仓的空仓股票。 */
 export function canOpenInitialPosition(item) {
@@ -11,7 +121,7 @@ export function canOpenInitialPosition(item) {
 export function currentWatchSignal(item, signal) {
   const levels = signal?.levels;
   return item?.enabled && levels?.watchId === item.id && levels.decisionRevision === item.decisionRevision &&
-    levels.quoteObservedAt > 0 && !levels.quoteUnverified && !levels.quoteTradePending &&
+    signal.quoteCurrent !== false && levels.quoteObservedAt > 0 && !levels.quoteUnverified && !levels.quoteTradePending &&
     !levels.positionQuotePending && !levels.dataPausedReason ? signal : null;
 }
 
@@ -30,4 +140,220 @@ export function renderPositionBadge(item) {
   }
   if (item.positionStatus === 'sold_watch') return '<span class="badge warn">已卖待接回</span>';
   return '<span class="badge">空仓观察</span>';
+}
+
+/**
+ * Q5 安全底线：决策暂停时仅展示当日已观测到的参考价，跨日/离线一律返回 null，且严禁用于交易弹窗预填。
+ */
+export function referenceQuoteForDisplay(item, signal, { scanner, offline } = {}) {
+  if (!item?.enabled || offline || !signal || !(signal.price > 0)) return null;
+  const paused = watchSignalPauseReason(item, signal, { scanner: scanner || {}, offline });
+  const live = paused ? null : currentWatchSignal(item, signal);
+  const observedPrevClose = signal.levels?.quotePrevClose;
+  const prevClose = signal.referenceQuoteCurrent && Number.isFinite(observedPrevClose) && observedPrevClose > 0
+    ? observedPrevClose : null;
+  if (live) {
+    return {
+      price: live.price,
+      pctChange: live.pctChange ?? null,
+      prevClose,
+      unverified: false
+    };
+  }
+  const levels = signal.levels || {};
+  if (levels.watchId !== item.id || levels.decisionRevision !== item.decisionRevision || !signal.referenceQuoteCurrent) return null;
+  return {
+    price: signal.price,
+    pctChange: signal.pctChange ?? null,
+    prevClose,
+    unverified: true
+  };
+}
+
+/** 汇总账户持仓总市值、今日盈亏、累计浮盈亏与单票集中度。 */
+export function summarizePortfolio(watchlist = [], resolveQuote = () => null) {
+  let holdingCount = 0;
+  let valuedCount = 0;
+  let totalMarketValue = 0;
+  let totalCost = 0;
+  let todayPnlYuan = 0;
+  let dailyPnlCount = 0;
+  let hasMissingCost = false;
+  let hasUnverifiedPrice = false;
+  let pendingBasisCount = 0;
+  const values = [];
+
+  for (const item of watchlist) {
+    if (item.positionStatus !== 'holding' || item.holdingShares === 0) continue;
+    holdingCount++;
+    const shares = Number(item.holdingShares) || 0;
+    const q = resolveQuote(item);
+    if (item.valuationBasisPending) pendingBasisCount++;
+    const mv = !item.valuationBasisPending && q?.price > 0 && shares > 0 ? q.price * shares : null;
+    if (mv != null) {
+      if (q.unverified) hasUnverifiedPrice = true;
+      valuedCount++;
+      totalMarketValue += mv;
+      values.push({ item, mv });
+    }
+    if (!item.valuationBasisPending && item.costPrice > 0 && shares > 0) {
+      totalCost += item.costPrice * shares;
+    } else {
+      hasMissingCost = true;
+    }
+    if (mv != null && q.prevClose > 0) {
+      todayPnlYuan += (q.price - q.prevClose) * shares;
+      dailyPnlCount++;
+    }
+  }
+
+  const weightsById = new Map();
+  const completeValuation = holdingCount > 0 && valuedCount === holdingCount;
+  let maxWeightPct = null;
+  let maxWeightName = '';
+  for (const { item, mv } of values) {
+    const w = completeValuation ? +((mv / totalMarketValue) * 100).toFixed(1) : null;
+    weightsById.set(item.id, { marketValue: Math.round(mv), weightPct: w });
+    if (w != null && (maxWeightPct == null || w > maxWeightPct)) {
+      maxWeightPct = w;
+      maxWeightName = item.name;
+    }
+  }
+
+  const canPnl = !hasMissingCost && totalCost > 0 && completeValuation;
+  const totalPnlYuan = canPnl ? Math.round(totalMarketValue - totalCost) : null;
+  const totalPnlPct = canPnl ? +(((totalMarketValue - totalCost) / totalCost) * 100).toFixed(2) : null;
+
+  return {
+    holdingCount,
+    valuedCount,
+    totalMarketValue: Math.round(totalMarketValue),
+    totalCost: !hasMissingCost && totalCost > 0 ? Math.round(totalCost) : null,
+    totalPnlYuan,
+    totalPnlPct,
+    todayPnlYuan: holdingCount > 0 && dailyPnlCount === holdingCount ? Math.round(todayPnlYuan) : null,
+    hasMissingCost,
+    hasUnverifiedPrice,
+    pendingBasisCount,
+    maxWeightPct,
+    maxWeightName,
+    weightsById
+  };
+}
+
+/** 根据真实暂停/异常根因映射精准快捷处理动作（不放无效万能按钮）。 */
+export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offline, minutePricesEnabled = false } = {}) {
+  if (!item?.enabled || offline || pausedReason === OFFLINE_QUOTE_REASON) return null;
+  const reason = String(pausedReason || '');
+  if (item.positionStatus === 'holding' && (item.stopStage === 'needs_review' || item.peakNeedsReview || item.valuationBasisPending)) {
+    return { type: 'confirm_basis', label: '确认持仓基准' };
+  }
+  if (!reason) return null;
+  if (scanner?.verificationRequired && /验证|风控页/.test(reason)) {
+    return { type: 'verify', label: '打开行情验证' };
+  }
+  if (reason === scanner?.marketDataError || reason === scanner?.marketDecisionError ||
+      /^(?:大盘|无法核验当日大盘)|请重新扫盘/.test(reason)) {
+    return { type: 'scan_market', label: '重新扫盘' };
+  }
+  if (/分钟.*(?:归档|口径|缺少|缺行)|分钟.*K.*未核验/.test(reason)) {
+    return minutePricesEnabled ? { type: 'rebuild', label: '去重建K线' } : { type: 'inspect', label: '查看回测诊断' };
+  }
+  if (/两家独立行情源|双源核验|定稿日\s*K|报价已过期|请重新扫描|尚未采集|无法核验当日|成交证据冲突|日\s*K\s*缺行/.test(reason)) {
+    return { type: 'rescan', label: '重新核验' };
+  }
+  if (/无法核验成交量|参考前收|断点|口径/.test(reason)) {
+    return { type: 'inspect', label: '查看回测诊断' };
+  }
+  return null;
+}
+
+/** 看板和自选页共用同一套暂停处理入口。 */
+export function runPauseQuickAction(type, item, button, { openPositionDialog, openBacktest, promptMarketVerification, runAction }) {
+  if (type === 'confirm_basis') return openPositionDialog(item, 'holding', null, { focusBasis: true });
+  if (type === 'verify') return promptMarketVerification();
+  if (type === 'scan_market') return runAction('/api/scan/now', {}, '全量扫盘完成', { button, busyText: '扫盘中…' });
+  if (type === 'rescan') return runAction('/api/scan/target', { id: item.id }, '单标重新核验完成', { button, busyText: '核验中…' });
+  if (type === 'rebuild' || type === 'inspect') return openBacktest(item, { autoRun: false, focusRebuild: type === 'rebuild' });
+}
+
+/** 零依赖、100% XSS 免疫的安全 Markdown 渲染器（零原始 HTML、零内联样式）。 */
+export function renderSafeMarkdown(markdown = '') {
+  const inline = text => esc(text)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+  const isTableStart = index => {
+    const separator = lines[index + 1]?.trim() ?? '';
+    return lines[index].trim().startsWith('|') && separator.includes('-') && /^\|[\s:|-]+\|?$/.test(separator);
+  };
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) { i++; continue; }
+    if (/^---+$/.test(trimmed)) {
+      out.push('<hr>');
+      i++;
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (h) {
+      const level = Math.min(4, h[1].length + 2);
+      out.push(`<h${level}>${inline(h[2])}</h${level}>`);
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('> ')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('> ')) {
+        quoteLines.push(inline(lines[i].trim().slice(2)));
+        i++;
+      }
+      out.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
+      continue;
+    }
+    if (isTableStart(i)) {
+      const parseCells = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => inline(c.trim()));
+      const headers = parseCells(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        bodyRows.push(parseCells(lines[i]));
+        i++;
+      }
+      out.push(`<div class="table-scroll"><table><thead><tr>${headers.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${bodyRows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+      continue;
+    }
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${inline(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        items.push(`<li>${inline(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+    const para = [inline(trimmed)];
+    i++;
+    while (i < lines.length) {
+      const t = lines[i].trim();
+      if (!t || /^(#{1,3})\s+/.test(t) || t.startsWith('> ') || /^[-*•]\s+/.test(t) || /^\d+\.\s+/.test(t) || /^---+$/.test(t) || isTableStart(i)) break;
+      para.push(inline(t));
+      i++;
+    }
+    out.push(`<p>${para.join('<br>')}</p>`);
+  }
+  return out.join('');
 }

@@ -1,6 +1,7 @@
 import { AppError } from './input.js';
 import { esc as escapeHtml } from './mailer.js';
 import { enabledNotificationChannels, notificationConfig } from './notificationChannels.js';
+import { isChandelierExitSignal } from './signalActions.js';
 
 /**
  * 多通道实时通知分发器：
@@ -18,10 +19,10 @@ export class NotificationService {
     return enabledNotificationChannels(settings);
   }
 
-  /** 分发实时买卖信号到所有已启用通道。 */
-  async sendSignal(signal, marketSignal, reasonNote = '') {
+  /** 正常通知发送到全部已启用通道，简报补发可指定尚未覆盖的通道。 */
+  async sendSignal(signal, marketSignal, reasonNote = '', { channels: requestedChannels } = {}) {
     const settings = this.store.settings();
-    const channels = this.enabledChannels(settings);
+    const channels = this.enabledChannels(settings).filter(channel => !requestedChannels || requestedChannels.includes(channel));
     if (!channels.length) return { sent: false, error: '未启用任何推送通道', channels: [] };
 
     const pctText = signal.pctChange != null ? `${signal.pctChange >= 0 ? '+' : ''}${signal.pctChange.toFixed(2)}%` : '--';
@@ -63,7 +64,7 @@ export class NotificationService {
     };
   }
 
-  /** 分发午盘/收盘汇总简报（含主线 ETF 轮动雷达 Top 3）。 */
+  /** 分发午盘/收盘简报，优先展示吊灯退出，并返回各通道成功发送的信号。 */
   async sendSummary(marketSnapshot, signals, label = 'A股盘面汇总简报', radar = null) {
     const settings = this.store.settings();
     const channels = this.enabledChannels(settings);
@@ -71,7 +72,9 @@ export class NotificationService {
 
     const title = `【A股脉搏】${label} · 大盘 ${marketSnapshot?.score ?? '--'}分`;
     const lines = [marketSnapshot?.summary || '暂无大盘快照'];
-    for (const s of signals.slice(0, 8)) {
+    const rankedSignals = signals.toSorted((a, b) => Number(isChandelierExitSignal(b)) - Number(isChandelierExitSignal(a)));
+    const shortSignals = rankedSignals.slice(0, 8);
+    for (const s of shortSignals) {
       const pct = s.pctChange != null ? `${s.pctChange >= 0 ? '+' : ''}${s.pctChange.toFixed(2)}%` : '--';
       lines.push(`• ${s.targetName}: ${s.price ?? '--'} (${pct}) ${s.score}分 [${s.actionLabel}]`);
     }
@@ -87,7 +90,7 @@ export class NotificationService {
       title,
       shortBody,
       marketSnapshot,
-      signals,
+      signals: rankedSignals,
       label,
       radar,
       settings
@@ -97,7 +100,40 @@ export class NotificationService {
     if (!okList.length) {
       throw new AppError(`汇总推送失败：${failList.join('；')}`, { code: 'notify_failed', status: 502 });
     }
-    return { sent: true, channels: okList, failed: failList };
+    const signalIdsByChannel = Object.fromEntries(settled.map(({ channel, ok }) => {
+      const included = channel === 'smtp' ? rankedSignals : shortSignals;
+      return [channel, ok ? included.map(signal => signal.id) : []];
+    }));
+    return { sent: true, channels: okList, failed: failList, signalIdsByChannel };
+  }
+
+  /** 推送本地盘后复盘完毕通知与核心简报（全通道统一短简报 + 本地归档路径）。 */
+  async sendDailyReview({ reviewDate, title, brief, reviewPath = '' }) {
+    const settings = this.store.settings();
+    const channels = this.enabledChannels(settings);
+    if (!channels.length) return { sent: false, channels: [], failed: [], error: '未启用任何推送通道' };
+
+    const pushTitle = `【复盘完毕】${title || `${reviewDate} A股盘后复盘`}`;
+    const body = reviewPath ? `${brief}\n\n完整复盘已保存：${reviewPath}` : String(brief || '');
+    const settled = await Promise.all(channels.map(async ch => {
+      if (ch === 'smtp') {
+        try {
+          await this.mailService.sendDailyReviewDigest({ reviewDate, title, brief, reviewPath });
+          return { channel: 'smtp', ok: true, error: '' };
+        } catch (err) {
+          return { channel: 'smtp', ok: false, error: err?.message || String(err) };
+        }
+      }
+      return await this.sendPushChannel(ch, settings.push[ch], pushTitle, body, 'daily_review', reviewDate);
+    }));
+    const okList = settled.filter(r => r.ok).map(r => r.channel);
+    const failList = settled.filter(r => !r.ok).map(r => `${r.channel}:${r.error}`);
+    return {
+      sent: okList.length > 0,
+      channels: okList,
+      failed: failList,
+      error: failList.join('；')
+    };
   }
 
   /** 单通道一键测试推送（Bark / WxPusher / PushPlus / Server酱 / SMTP）。 */

@@ -88,6 +88,9 @@ function parseDailyRow([date, open, close, high, low, volume, event], scale, kee
   if (volume != null && String(volume).trim() !== '' && bar.volume == null) return null;
   if (keepExRightDate && event?.cqr === date && isBarDate(event.djr) && event.djr < date) {
     bar.exRightPreviousDate = event.djr;
+    if (typeof event.FHcontent === 'string' && event.FHcontent.length <= 120) {
+      bar.exRightDistribution = event.FHcontent.trim();
+    }
   }
   return hasValidOhlc(bar) ? bar : null;
 }

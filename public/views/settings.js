@@ -4,13 +4,16 @@ import { channelLabel, esc } from '../format.js';
 export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   const s = state.data.settings;
   const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
+  const dr = s.dailyReview || { enabled: false, scheduleTime: '15:30', cliPath: 'agy', model: '', effort: 'medium', allowWebSearch: true, timeoutSeconds: 180, autoPush: true };
+  state.settingsDirty = false;
   workspace.innerHTML = `
-    <div class="page-heading">
+    <div class="page-heading sticky-heading">
       <div>
         <h1>系统与通知设置</h1>
-        <p>配置全局决策算法（保留全部历史算法随时切换）、iPhone Bark 秒推、个人微信推送（WxPusher/PushPlus/Server酱）、SMTP 邮件与可选大模型${s.configFile ? ` · 明文配置：<code>${esc(s.configFile)}</code>` : ''}</p>
+        <p>配置全局决策算法（保留全部历史算法随时切换）、iPhone Bark 秒推、个人微信推送、SMTP 邮件、可选大模型与本地盘后复盘${s.configFile ? ` · 明文配置：<code>${esc(s.configFile)}</code>` : ''}</p>
       </div>
       <div class="actions">
+        <span id="settings-dirty-tag" class="dirty-tag" hidden>有未保存更改</span>
         <button class="primary" id="btn-save-settings">保存全部设置</button>
       </div>
     </div>
@@ -55,6 +58,26 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
           </label>
           <label class="check full"><input name="alertOnMarketSignal" type="checkbox" ${s.alertOnMarketSignal ? 'checked' : ''}> 大盘触发买卖信号时自动推送</label>
           <label class="check full"><input name="alertOnWatchlistSignal" type="checkbox" ${s.alertOnWatchlistSignal ? 'checked' : ''}> 自选标的触发买卖信号/移动止盈/卖后回接时自动推送</label>
+        </div>
+      </section>
+
+      <section class="section col-span-all">
+        <div class="section-header">
+          <div>
+            <h2>默认交易费用配置（写入 config.json，支持免五）</h2>
+            <p>单标的回测、全算法矩阵、第 9 套成本保护线与 ETF 轮动默认继承此处配置；单次请求显式填写 0 或其他数值时优先生效</p>
+          </div>
+        </div>
+        <div class="section-body field-grid">
+          <label>默认单边佣金费率（万分之，出厂 2.5）
+            <input name="tradingCosts.commissionWan" type="number" required min="0" max="100" step="any" value="${+((s.tradingCosts?.commissionRate ?? 0.00025) * 10000).toFixed(4)}">
+          </label>
+          <label>默认最低佣金（元，出厂 5；填 0 表示免五）
+            <input name="tradingCosts.minCommission" type="number" required min="0" max="50" step="any" value="${s.tradingCosts?.minCommission ?? 5}">
+          </label>
+          <label>默认单边滑点（%，出厂 0.1）
+            <input name="tradingCosts.slippagePct" type="number" required min="0" max="3" step="any" value="${+((s.tradingCosts?.slippageRate ?? 0.001) * 100).toFixed(4)}">
+          </label>
         </div>
       </section>
 
@@ -172,6 +195,41 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
           <label class="full">API Key<input name="llm.apiKey" type="password" value="${esc(s.llm.apiKey)}" placeholder="sk-..."></label>
         </div>
       </section>
+
+      <section class="section col-span-all">
+        <div class="section-header">
+          <div>
+            <h2>本地 AI 盘后复盘（独立调用本机 <code>agy</code> CLI）</h2>
+            <p>交易日定时先全量扫盘，再按日期目录导出 <code>snapshot.json</code> 并独立调用本地 <code>agy</code> CLI（允许联网消息面），复盘落盘至本地并推送简报，与主程序及盘中 API 完全隔离</p>
+          </div>
+          <button type="button" class="small" id="btn-test-daily-cli">测试 agy 环境</button>
+        </div>
+        <div class="section-body field-grid">
+          <label class="check full"><input name="dailyReview.enabled" type="checkbox" ${dr.enabled ? 'checked' : ''}> 启用交易日定时自动复盘（错过定时窗口不自动补跑，可随时手动触发）</label>
+          <label>每日触发时间（北京时间 HH:MM）
+            <input name="dailyReview.scheduleTime" value="${esc(dr.scheduleTime || '15:30')}" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" placeholder="15:30">
+          </label>
+          <label>本地 CLI 命令或路径
+            <input name="dailyReview.cliPath" value="${esc(dr.cliPath || 'agy')}" placeholder="agy">
+            ${dr.cliPathError ? `<span class="hint down">${esc(dr.cliPathError)}</span>` : ''}
+          </label>
+          <label>推理强度
+            <select name="dailyReview.effort">
+              <option value="low" ${dr.effort === 'low' ? 'selected' : ''}>低（最快）</option>
+              <option value="medium" ${(dr.effort || 'medium') === 'medium' ? 'selected' : ''}>中（推荐）</option>
+              <option value="high" ${dr.effort === 'high' ? 'selected' : ''}>高（更深入，耗时较长）</option>
+            </select>
+          </label>
+          <label>超时秒数（30~600）
+            <input name="dailyReview.timeoutSeconds" type="number" min="30" max="600" value="${dr.timeoutSeconds ?? 180}">
+          </label>
+          <label class="full">可选模型名称（留空使用 agy 默认模型）
+            <input name="dailyReview.model" value="${esc(dr.model || '')}" placeholder="留空走 CLI 默认模型">
+          </label>
+          <label class="check full"><input name="dailyReview.allowWebSearch" type="checkbox" ${dr.allowWebSearch !== false ? 'checked' : ''}> 允许 agy 联网检索当日板块催化与新闻（所有价格与持仓仍以本地 snapshot.json 为准）</label>
+          <label class="check full"><input name="dailyReview.autoPush" type="checkbox" ${dr.autoPush !== false ? 'checked' : ''}> 复盘完毕后自动向已启用通道推送简报与归档路径</label>
+        </div>
+      </section>
     </form>
   `;
 
@@ -187,6 +245,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       form.elements['smtp.host'].value = p.host;
       form.elements['smtp.port'].value = p.port;
       form.elements['smtp.secure'].checked = p.secure;
+      markDirty();
     };
   });
 
@@ -205,6 +264,11 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
     alertMinLevel: form.elements.alertMinLevel.value,
     alertOnMarketSignal: form.elements.alertOnMarketSignal.checked,
     alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked,
+    tradingCosts: {
+      commissionRate: Number(form.elements['tradingCosts.commissionWan'].value) / 10000,
+      minCommission: Number(form.elements['tradingCosts.minCommission'].value),
+      slippageRate: Number(form.elements['tradingCosts.slippagePct'].value) / 100
+    },
     push: {
       bark: {
         enabled: form.elements['push.bark.enabled'].checked,
@@ -244,16 +308,49 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       model: form.elements['llm.model'].value.trim(),
       timeoutSeconds: Number(form.elements['llm.timeoutSeconds'].value),
       apiKey: form.elements['llm.apiKey'].value
+    },
+    dailyReview: {
+      enabled: form.elements['dailyReview.enabled'].checked,
+      scheduleTime: form.elements['dailyReview.scheduleTime'].value.trim() || '15:30',
+      cliPath: form.elements['dailyReview.cliPath'].value.trim() || 'agy',
+      model: form.elements['dailyReview.model'].value.trim(),
+      effort: form.elements['dailyReview.effort'].value,
+      timeoutSeconds: Number(form.elements['dailyReview.timeoutSeconds'].value),
+      allowWebSearch: form.elements['dailyReview.allowWebSearch'].checked,
+      autoPush: form.elements['dailyReview.autoPush'].checked
     }
   });
 
-  document.getElementById('btn-save-settings').onclick = () => runAction('/api/settings/save', collectSettings(), '系统设置已保存');
-  document.getElementById('btn-test-mail').onclick = () => runAction('/api/mail/test', { smtp: collectSettings().smtp }, '测试邮件已发送，请查收收件箱', { refreshAfter: false });
+  const dirtyTag = document.getElementById('settings-dirty-tag');
+  const markDirty = () => {
+    state.settingsEditRevision++;
+    state.settingsDirty = true;
+    if (dirtyTag) dirtyTag.hidden = false;
+  };
+  form.addEventListener('input', markDirty);
+  form.addEventListener('change', markDirty);
+
+  const saveBtn = document.getElementById('btn-save-settings');
+  saveBtn.onclick = async () => {
+    if (!form.reportValidity()) return;
+    const submittedRevision = state.settingsEditRevision;
+    const ok = await runAction('/api/settings/save', collectSettings(), '系统设置已保存', { button: saveBtn, busyText: '保存中…' });
+    if (ok && form.isConnected && submittedRevision === state.settingsEditRevision) {
+      state.settingsDirty = false;
+      if (dirtyTag) dirtyTag.hidden = true;
+    }
+  };
+  const testCliBtn = document.getElementById('btn-test-daily-cli');
+  if (testCliBtn) {
+    testCliBtn.onclick = () => runAction('/api/review/daily/test', { cliPath: form.elements['dailyReview.cliPath'].value.trim() || 'agy' }, res => `本机 CLI 可用：${res?.cliPath || 'agy'}（支持结构化 JSON 输出）`, { refreshAfter: false, button: testCliBtn, busyText: '检测中…' });
+  }
+  const testMailBtn = document.getElementById('btn-test-mail');
+  testMailBtn.onclick = () => runAction('/api/mail/test', { smtp: collectSettings().smtp }, '测试邮件已发送，请查收收件箱', { refreshAfter: false, button: testMailBtn, busyText: '发送中…' });
   workspace.querySelectorAll('[data-test-push]').forEach(btn => {
     btn.onclick = () => {
       const ch = btn.dataset.testPush;
       const cfg = collectSettings().push[ch];
-      runAction('/api/push/test', { channel: ch, config: cfg }, `${channelLabel(ch)} 测试推送已发送，请查看手机通知`, { refreshAfter: false });
+      runAction('/api/push/test', { channel: ch, config: cfg }, `${channelLabel(ch)} 测试推送已发送，请查看手机通知`, { refreshAfter: false, button: btn, busyText: '发送中…' });
     };
   });
 }

@@ -204,6 +204,15 @@ test('Scorecard 支持窄幅仿射，跨价格口径断点或缺行的期限停�
   const dividend = [daily(a, 10), daily(b, 8), daily(c, 8.09), daily(d, 8.18)];
   const qfq = [daily(a, 8), dividend[1], ...dividend.slice(2)];
   assert.equal((await scorecardResult(dividend, qfq, 10.21)).evalRet3d, null);
+  const smallDividend = [daily(a, 10), daily(b, 9.99)];
+  const smallDividendQfq = [daily(a, 9.99), {
+    ...smallDividend[1], exRightPreviousDate: a, exRightDistribution: '10派0.1元'
+  }];
+  const rechecked = await scorecardResult(smallDividend, smallDividendQfq, 10, {
+    evalRet1d: -0.1, evaluationEvidence: { evalRet1d: { baseDate: a, endDate: b } }
+  });
+  assert.equal(rechecked.evalRet1d, null);
+  assert.equal(rechecked.evaluationEvidence.evalRet1d.pending, true);
   const complete = [daily(a, 10), daily(b, 10.2), daily(c, 9)];
   assert.equal((await scorecardResult(complete, complete, 10)).evalRet1d, 2);
   assert.equal((await scorecardResult(complete, null, 10, 2)).evalRet1d, 2);
@@ -233,6 +242,39 @@ test('Scorecard 遇到显式信号日缺行会清除错评，补齐后按除权�
   const restored = await scorecardResult(raw, qfq, 5, null, quoteDate);
   assert.equal(restored.evalRet1d, 2);
   assert.equal(restored.evalRet3d, 6);
+});
+
+test('定时评分卡自动重核已评满的旧口径结果，重核前隐藏旧值', async () => {
+  const dates = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-30'];
+  const raw = dates.map((date, index) => daily(date, index ? 9.99 : 10));
+  const adjusted = dates.map(date => daily(date, 9.99));
+  adjusted[1] = { ...adjusted[1], exRightPreviousDate: dates[0], exRightDistribution: '10派0.1元' };
+  const store = new FinancialStore(':memory:');
+  try {
+    const save = (date, price) => store.saveSignalHistory({
+      targetKey: '1.510300', targetName: '评分卡测试ETF', targetKind: 'etf', action: 'buy', actionLabel: '买入',
+      capturedAt: date + 'T14:00:00+08:00', price, score: 78, confidence: 80,
+      dimensions: [], reasons: [], risks: [], levels: { quoteDate: date }
+    });
+    const crossed = save(dates[0], 10);
+    const eligible = save(dates[1], 9.99);
+    const writeOld = store.db.prepare('UPDATE signals SET evalRet1d=?, evalRet3d=?, evalRet5d=? WHERE id=?');
+    writeOld.run(-0.1, -0.1, -0.1, crossed.id);
+    writeOld.run(-1, -1, -1, eligible.id);
+    assert.equal(store.getSignalForEvaluation(crossed.id).evalRet1d, null);
+    assert.deepEqual(store.listEvaluatedSignals(), []);
+
+    const result = await evaluateSignalScorecard(store, {
+      async collectBenchmarkKline() { return raw; },
+      async collectDailyKline(_symbol, _limit, { adjust }) { return adjust === 'raw' ? raw : adjusted; }
+    }, { nowMs: Date.parse('2026-12-02T16:00:00+08:00') });
+    assert.equal(result.updatedCount, 2);
+    const rechecked = store.getSignalForEvaluation(crossed.id);
+    assert.equal(rechecked.evalRet1d, null);
+    assert.equal(rechecked.evaluationEvidence.evalRet1d.pending, true);
+    assert.deepEqual(store.listEvaluatedSignals().map(signal => [signal.id, signal.evalRet1d, signal.evalRet3d, signal.evalRet5d]),
+      [[eligible.id, 0, 0, 0]]);
+  } finally { store.close(); }
 });
 
 test('基准确认个股两路同时缺少 T+1 时，Scorecard 不顺移评估日期', async () => {
@@ -1040,12 +1082,17 @@ test('网络分钟刷新失败后，正常采集入口可读取并回测已核�
       { minutePricesEnabled: true, now: () => Date.parse(`${days.at(-1).date}T16:00:00+08:00`) });
     const archive = days.slice(-20).flatMap(bar => slots.map((_, i) => minute(bar, i)));
     store.upsertIntradayBars(symbol.secid, 'm60', archive);
-    collector.history.sources = [{ id: 'fixture', bars: async () => days }];
+    collector.history.sources = [
+      { id: 'primary', bars: async (_, symbol) => symbol.kind === 'index' ? days.slice(0, -1) : days },
+      { id: 'backup', bars: async (_, symbol) => symbol.kind === 'index' ? days : [] }
+    ];
     Object.assign(collector, { fetchQuoteWithFallback: async () => ({ name: '归档标的' }),
       fetchIntradaySnapshotCached: async () => { throw new Error('离线'); } });
     const history = await collector.collectIntradayBacktestHistory(symbol, 'm60');
     assert.equal(history.fetchedCount, 0);
     assert.equal(history.intradayBars.length, 80);
+    assert.equal(history.marketDailyBars.at(-1).date, days.at(-1).date);
+    assert.equal(store.readMarketHistory('sh000001').sources[0], 'backup');
     assert.match(compareIntradayStrategies({ ...history, timeframe: 'm60' }).diagnosis, /使用本地至/);
   } finally { store.close(); }
 });
@@ -1169,6 +1216,39 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   assert.equal(bullSignal.action, 'buy');
   assert.equal(bullSignal.positionScale, 1);
   assert.equal(bearSignal.action, 'hold');
+  for (const market of [[], bullMarket.slice(0, 89), bullMarket.map(bar => ({ ...bar, volume: null }))]) {
+    const factors = prepareDailyStrategyFactors(sub90, market);
+    assert.equal(factors.marketGate.available, false);
+    assert.equal(evaluateStrategySignal('market_vp_trend', factors.subBars, factors.subCloses, false, factors.rsrs, 0, {
+      preparedFactors: factors
+    }).action, 'hold');
+  }
+  const oversold = dates.slice(0, 85).map((d, i) => {
+    const close = i < 79 ? 10 : 10 - 0.05 * (i - 78);
+    return makeBar(d, close, i === 84 ? 650 : 1000, { high: close + 0.02, low: close - 0.05 });
+  });
+  for (const [market, expected] of [[[], 'hold'], [bullMarket, 'buy']]) {
+    const factors = prepareDailyStrategyFactors(oversold, market);
+    assert.equal(evaluateStrategySignal('vp_mean_reversion', factors.subBars, factors.subCloses, false, factors.rsrs, 0, {
+      preparedFactors: factors
+    }).action, expected);
+  }
+  const comparison = compareAllStrategies({ bars: stock, symbol });
+  for (const id of ['market_vp_trend', 'vp_mean_reversion']) {
+    const result = comparison.results.find(result => result.strategyId === id);
+    assert.ok(result.comparisonUnavailableReason);
+    assert.ok(result.inSampleUnavailableReason);
+    assert.notEqual(comparison.bestStrategyId, id);
+  }
+
+  const complete = compareAllStrategies({ bars: stock, symbol, historyEvidence: { marketDailyBars: bullMarket } });
+  const splitDate = complete.results[0].inSampleEnd;
+  const outOfSampleGap = bullMarket.map(bar => bar.date >= splitDate ? { ...bar, volume: null } : bar);
+  const degraded = compareAllStrategies({ bars: stock, symbol, historyEvidence: { marketDailyBars: outOfSampleGap } });
+  assert.equal(degraded.bestStrategyId, complete.bestStrategyId);
+  const rankingInputs = report => report.results.map(r => [r.strategyId, r.inSampleUnavailableReason, r.isSharpe, r.isExcessReturnPct, r.isMaxDrawdownPct]);
+  assert.deepEqual(rankingInputs(degraded), rankingInputs(complete));
+  assert.ok(degraded.results.find(r => r.strategyId === 'market_vp_trend').comparisonUnavailableReason);
 
   // 2) 零前视校验：向大盘追加未来暴跌日（date > signalDate），当日状态与决策必须完全一致
   const bullWithFutureCrash = [
@@ -1187,6 +1267,12 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   });
   assert.equal(timeStop.action, 'sell');
   assert.match(timeStop.reason, /时间止损/);
+  const noVolume = flatBars.with(-1, { ...flatBars.at(-1), volume: null });
+  const noVolumeFactors = prepareDailyStrategyFactors(noVolume, []);
+  const noVolumeStop = evaluateStrategySignal('vp_mean_reversion', noVolume, noVolumeFactors.subCloses, true,
+    noVolumeFactors.rsrs, 7, { preparedFactors: noVolumeFactors, unrealized: 0.004 });
+  assert.equal(noVolumeStop.action, 'sell');
+  assert.match(noVolumeStop.reason, /时间止损/);
 
   // 4) 实盘 analyzeTarget 绑定 market_vp_trend 同步读取 marketOverview.shKline
   const watchItem = { ...symbol, name: '量价共振', preferredStrategy: 'market_vp_trend', positionStatus: 'flat' };
@@ -1194,12 +1280,17 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   const bundle = {
     capturedAt: `${last.date}T15:00:00+08:00`, watchItem,
     quote: { price: last.close, prevClose: sub90.at(-2).close, pctChange: 4.5, quoteDate: last.date, quoteObservedAt: Date.parse(`${last.date}T15:00:00+08:00`) },
-    dailyKline: sub90, strategyDailyKline: sub90, dailyKlineAligned: true
+    dailyKline: sub90, strategyDailyKline: sub90, volumePriceDailyKline: sub90,
+    marketHistoryLastDate: last.date, dailyKlineAligned: true
   };
-  const liveBull = analyzeTarget(bundle, { score: 72, pctChange: 0.8 }, {}, { shKline: bullMarket.slice(0, 90) });
-  const liveBear = analyzeTarget(bundle, { score: 45, pctChange: -1.8 }, {}, { shKline: bearMarket.slice(0, 90) });
+  const liveBull = analyzeTarget(bundle, { score: 72, pctChange: 0.8 }, {}, { finalizedDailyBars: bullMarket.slice(0, 90) });
+  const liveBear = analyzeTarget(bundle, { score: 45, pctChange: -1.8 }, {}, { finalizedDailyBars: bearMarket.slice(0, 90) });
   assert.equal(liveBull.action, 'buy');
   assert.equal(liveBear.action, 'hold');
+  const intraday = analyzeTarget({ ...bundle, volumePriceDailyKline: [], marketHistoryLastDate: sub90.at(-2).date },
+    { score: 72, pctChange: 0.8 }, {}, { shKline: bullMarket.slice(0, 90) });
+  assert.equal(intraday.action, 'hold');
+  assert.ok(intraday.risks.some(risk => risk.includes('等待当日定稿')));
 });
 
 test('已核验的现金分红与送转除权复原连续回测，保持零前视与财富守恒，未标注断点仍硬切段', () => {
@@ -1212,7 +1303,7 @@ test('已核验的现金分红与送转除权复原连续回测，保持零前�
   // 构造真实价格轨迹：0..89 恒定 10.00；第 90 日纯现金分红 0.50 -> 9.50；第 120 日 10送10 -> 4.75
   const raw = dates.map((date, i) => {
     const close = i < exDivIdx ? 10 : i < exSplitIdx ? 9.5 : 4.75;
-    return { date, open: close, high: close + 0.05, low: close - 0.05, close, volume: 10000 };
+    return { date, open: close, high: close * 1.09, low: close * 0.91, close, volume: 10000 };
   });
   const adjusted = dates.map((date, i) => {
     const bar = { ...raw[i] };
@@ -1221,8 +1312,8 @@ test('已核验的现金分红与送转除权复原连续回测，保持零前�
     } else if (i < exSplitIdx) {
       for (const k of ['open', 'high', 'low', 'close']) bar[k] = +(bar[k] / splitRatio).toFixed(4);
     }
-    if (i === exDivIdx) bar.exRightPreviousDate = dates[exDivIdx - 1];
-    if (i === exSplitIdx) bar.exRightPreviousDate = dates[exSplitIdx - 1];
+    if (i === exDivIdx) Object.assign(bar, { exRightPreviousDate: dates[exDivIdx - 1], exRightDistribution: '10派5元' });
+    if (i === exSplitIdx) Object.assign(bar, { exRightPreviousDate: dates[exSplitIdx - 1], exRightDistribution: '10送10股' });
     return bar;
   });
 
@@ -1255,11 +1346,58 @@ test('已核验的现金分红与送转除权复原连续回测，保持零前�
   const winAfterDiv = pointInTimeAdjustedWindow(raw, exDivIdx, corpReplay.corporateActions, 120);
   assert.equal(winAfterDiv.at(-1).close, 9.5);
   assert.equal(winAfterDiv.at(-2).close, 9.5);
+  const winAfterSplit = pointInTimeAdjustedWindow(raw, exSplitIdx, corpReplay.corporateActions, 120);
+  assert.equal(winAfterSplit.at(-2).volume, 20_000);
+  assert.equal(winAfterSplit.at(-1).volume, 10_000);
+  assert.equal(raw[exSplitIdx - 1].volume, 10_000);
 
   // 4) 完整 150 日回测不断链，覆盖至最后一天且包含除权复原说明
   const bt = compareAllStrategies({ bars: adjusted, rawBars: raw, historyEvidence: { marketDailyBars: raw }, symbol });
   assert.equal(bt.historyCoverage.selectedBars, 150);
   assert.equal(bt.period.endDate, dates.at(-1));
   assert.equal(bt.results[0].benchmarkReturnPct, 0);
-  assert.match(bt.sizingNote, /已按核验除权记录复原 2 次分红\/送转现金流/);
+  assert.match(bt.sizingNote, /已按权益明细复原 2 次分红\/送转/);
+});
+
+test('窄幅除权同时符合派现和送转时保留价格口径断点', () => {
+  const before = { date: '2026-06-01', open: 10, close: 10, high: 10.01, low: 9.99, volume: 1000 };
+  const after = { date: '2026-06-02', open: 8.33, close: 8.33, high: 8.34, low: 8.32, volume: 1200, referencePrevClose: 8.33 };
+  const replay = prepareDailyReplay({ rawBars: [before, after], adjustedBars: [
+    { ...before, open: 8.33, close: 8.33, high: 8.34, low: 8.33 },
+    { ...after, exRightPreviousDate: before.date }
+  ], kind: 'stock', allowCorporateActions: true });
+  assert.equal(replay.corporateActions.size, 0);
+  assert.equal(replay.days.get(after.date).unexplained, true);
+  assert.deepEqual(replay.windowAt(1), [after]);
+});
+
+test('送转按披露权益入账，买入成交价不随除权改写，派息留作现金', () => {
+  const dates = tradingDates(5);
+  const series = [
+    daily(dates[0], 10.01),
+    daily(dates[1], 10.01),
+    daily(dates[2], 10.01, 9.99, 10.99, 8.99),
+    { ...daily(dates[3], 5.01), referencePrevClose: 5.01 },
+    daily(dates[4], 5.01)
+  ];
+  const prior = { ...daily(dates[2], 5.01, 5, 5.5, 4.5) };
+  const onDay = { ...series[3], exRightPreviousDate: dates[2], exRightDistribution: '10送10股' };
+  const event = detectVerifiedExRightEvent(series[2], prior, series[3], onDay, 'stock');
+  assert.equal(event.splitRatio, 2);
+  assert.equal(detectVerifiedExRightEvent(series[2], prior, series[3], { ...onDay, exRightDistribution: '10送9股' }, 'stock'), null);
+  assert.equal(detectVerifiedExRightEvent(series[2], prior, series[3], { ...onDay, exRightDistribution: undefined }, 'stock'), null);
+
+  const factors = series.map((bar, i) => ({
+    subBars: series.slice(0, i + 1), subCloses: [], rsrs: { rightSkewScore: i === 1 ? 1 : i === 3 ? -1 : 0 },
+    ma20: bar.close - 0.01, atr: 0
+  }));
+  const result = runBacktest({ symbol, strategyId: 'rsrs', initialCapital: 1100, commissionRate: 0, slippageRate: 0,
+    preparedMarket: { series, factors, warmup: 1, benchmark: [1, 1, 1, 1], corporateActions: new Map([[event.date, event]]) }
+  });
+  assert.deepEqual(result.trades.map(trade => [trade.entryDate, trade.entryPrice, trade.shares]), [[dates[2], 9.99, 200]]);
+
+  const cashDividend = new Map([[dates[1], { dividend: 0.5, splitRatio: 1 }]]);
+  const bars = [daily(dates[0], 10), daily(dates[1], 9.5), daily(dates[2], 19)];
+  assert.deepEqual(buyAndHoldSeries(bars, cashDividend), [1, 1, 1.95]);
+  assert.deepEqual(buyAndHoldSeries(bars.slice(1), cashDividend), [1, 2]);
 });

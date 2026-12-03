@@ -6,14 +6,16 @@ import { marketDecisionDependencies, marketSnapshotDependencies, quoteDependenci
 import { reviewSignalWithLLM } from './llm.js';
 import { shouldSendSignalAlert } from './mailer.js';
 import { alignLatestDailyBar } from './marketData.js';
-import { evaluateHoldingRisk, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
+import { enabledNotificationChannels } from './notificationChannels.js';
+import { evaluateHoldingRisk, evaluateLiveChandelierState, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { evaluateSignalScorecard } from './scorecard.js';
 import { scanSectorRotationRadar } from './sectorRadar.js';
-import { decisionSettingsKey } from './signalActions.js';
+import { decisionSettingsKey, isChandelierExitSignal } from './signalActions.js';
 import { getMarketSession, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence } from './tradingClock.js';
 export { parseHolidays } from './tradingClock.js';
 export { computeHoldingPeakCandidate } from './positionRisk.js';
 const ADMITTED_CRON = Symbol('admitted cron');
+const NO_ALERT_DELIVERY = { delivered: [], failed: [], deferred: [] };
 
 /**
  * 实时扫描与定时调度引擎：
@@ -282,6 +284,7 @@ export class MarketScanner {
     return run;
   }
 
+  /** 简报未覆盖的独立吊灯退出由逐条推送补齐。 */
   async #executeCronPlan(plan, nowMs) {
     const nextAt = plan.enabled ? nextCronTime(plan.cronExpression, nowMs) : null;
     if (!this.store.startPlanRun(plan, nextAt)) return this.store.plan(plan.id, { optional: true });
@@ -301,24 +304,89 @@ export class MarketScanner {
         });
       if (scorecard?.errors.length) issues.push(planDataIssues('复盘', scorecard.errors));
       if (!this.store.plan(plan.id, { optional: true })) return null;
-      const settings = this.store.settings();
-      const channels = this.notifier.enabledChannels(settings);
-      const summary = channels.length ? this.summarySnapshots({ scanned: scan?.targets ?? [], radar }) : null;
-      if (radar) {
-        const rankedCount = summary ? summary.radar?.rankedCount ?? 0 : radar.rankedCount;
-        if (rankedCount < radar.poolSize) issues.push(`轮动雷达仅核验 ${rankedCount}/${radar.poolSize} 只 ETF`);
-      }
-      if (summary) {
-        const sent = await this.notifier.sendSummary(summary.market, summary.signals, plan.label, summary.radar);
-        if (sent.failed?.length) issues.push(`部分通道推送失败（${sent.failed.join('；')}）`);
-        finish(issues.length ? 'partial' : 'succeeded', `已推送至 ${sent.channels.join('/')}`);
+      const channels = this.notifier.enabledChannels(this.store.settings());
+      if (channels.length) {
+        const { summary, sent, fallback, summaryError } = await this.#deliverPlanSummary(plan.label, scan?.targets ?? [], radar);
+        if (fallback.failed.length) issues.push(`吊灯退出补发失败（${fallback.failed.join('；')}）`);
+        if (fallback.deferred.length) issues.push(`吊灯退出补发等待重试（${fallback.deferred.join('；')}）`);
+        if (summaryError) {
+          finish(fallback.count ? 'partial' : 'failed', fallback.count
+            ? `${summaryError}；已单独推送 ${fallback.count} 条吊灯退出` : summaryError);
+        } else {
+          if (radar && (summary.radar?.rankedCount ?? 0) < radar.poolSize) {
+            issues.push(`轮动雷达仅核验 ${summary.radar?.rankedCount ?? 0}/${radar.poolSize} 只 ETF`);
+          }
+          if (sent.failed?.length) issues.push(`部分通道推送失败（${sent.failed.join('；')}）`);
+          const recovery = fallback.count ? `；已单独推送 ${fallback.count} 条吊灯退出` : '';
+          finish(issues.length ? 'partial' : 'succeeded', `已推送至 ${sent.channels.join('/')}${recovery}`);
+        }
       } else {
+        if (radar && radar.rankedCount < radar.poolSize) issues.push(`轮动雷达仅核验 ${radar.rankedCount}/${radar.poolSize} 只 ETF`);
         finish(issues.length ? 'partial' : 'skipped', '未启用任何推送通道');
       }
     } catch (error) {
       finish('failed', error.message);
     }
     return this.store.plan(plan.id, { optional: true });
+  }
+
+  /** 按通道实际发送的简报内容补发，仍经逐条信号的时效、版本及去重校验。 */
+  async #deliverPlanSummary(label, scanned, radar) {
+    let summary, sent;
+    try {
+      summary = this.summarySnapshots({ scanned, radar });
+      sent = await this.#sendTrackedSummary(summary, label);
+    } catch (error) {
+      if (error.code !== 'summary_market_unavailable' && error.code !== 'notify_failed') throw error;
+      const fallback = await this.#sendUncoveredExits(scanned, summary);
+      return { fallback, summaryError: error.message };
+    }
+    return { summary, sent, fallback: await this.#fillSummaryCoverage(sent, summary, scanned) };
+  }
+
+  /** 即时简报和定时计划共用按实际送达内容补发的规则。 */
+  async sendCurrentSummary(label) {
+    const summary = this.summarySnapshots();
+    const sent = await this.#sendTrackedSummary(summary, label);
+    const { count, failed, deferred } = await this.#fillSummaryCoverage(sent, summary, []);
+    return { ...sent, fallbackCount: count, fallbackFailed: failed, fallbackDeferred: deferred };
+  }
+
+  /** 发出简报前固化吊灯退出，避免在渠道回执返回前复用实时快照 ID。 */
+  #sendTrackedSummary(summary, label) {
+    for (const signal of summary.signals.filter(isChandelierExitSignal)) this.store.pinSignalToHistory(signal);
+    return this.notifier.sendSummary(summary.market, summary.signals, label, summary.radar);
+  }
+
+  async #fillSummaryCoverage(sent, summary, scanned) {
+    if (!sent.signalIdsByChannel) return { count: 0, failed: [], deferred: [] };
+    const coverage = Object.entries(sent.signalIdsByChannel);
+    const deliveredAt = Date.now();
+    for (const signal of summary.signals.filter(isChandelierExitSignal)) {
+      const deliveredChannels = coverage.filter(([, ids]) => ids.includes(signal.id)).map(([channel]) => channel);
+      if (!deliveredChannels.length) continue;
+      this.store.updateSignalEmail(signal.id, { emailed: true, deliveredChannels, deliveredAt,
+        emailStatus: `已通过简报推送(${deliveredChannels.join('/')})` });
+      if (!this.#isCurrentAutomaticSignal(signal)) continue;
+      const positionKey = this.#alertPositionKey(signal.targetKey);
+      for (const channel of deliveredChannels) this.#saveAlertDelivery(signal, channel, positionKey, deliveredAt);
+    }
+    return await this.#sendUncoveredExits(scanned, summary, coverage);
+  }
+
+  /** 同一标的优先用简报生成时重新核验的信号，补发只走尚未覆盖的通道。 */
+  async #sendUncoveredExits(scanned, summary, coverage) {
+    const latest = new Map([...scanned, ...(summary?.signals ?? [])].filter(Boolean).map(signal => [signal.targetKey, signal]));
+    const fallback = { count: 0, failed: [], deferred: [] };
+    for (const signal of [...latest.values()].filter(isChandelierExitSignal)) {
+      const channels = coverage?.filter(([, ids]) => !ids.includes(signal.id)).map(([channel]) => channel);
+      if (channels?.length === 0) continue;
+      const delivery = await this.#queueAlert(signal, null, { channels });
+      if (delivery.delivered.length) fallback.count++;
+      fallback.failed.push(...delivery.failed.map(error => `${signal.targetName} ${error}`));
+      fallback.deferred.push(...delivery.deferred.map(channel => `${signal.targetName} ${channel}`));
+    }
+    return fallback;
   }
 
   /** 执行完整扫描：大盘全景 + 所有启用的自选标的。 */
@@ -353,148 +421,175 @@ export class MarketScanner {
     return this.store.summarySnapshots({ now, ...options, requireMarket: true, pausedTargets: this.targetDataErrors });
   }
 
+  /** 大盘和个股分别处理采集失败，个股保护线仍按自身的已核验行情运行。 */
   async _executeScan({ trigger, suppressPerSignalAlert }) {
-    const now = Date.now();
     const scanStartedAt = performance.timeOrigin + performance.now();
     const settings = this.store.settings();
-    const session = getMarketSession(now, this.effectiveHolidays(settings, now));
     const forceHistory = trigger === 'manual' || trigger === 'tray';
     const results = { market: null, targets: [], alertsSent: 0, errors: [] };
-    let marketChecked = false;
+    let marketFailure = null;
+    let staleMarketDate;
 
     try {
-      const overview = await this.collector.collectMarketOverview();
-      if (overview.marketDateSource === 'live_quote' && overview.marketDate === session.time.dateStr && !overview.quoteUnverified) {
-        this.staleDateStreak = 0;
-        this.staleDateDay = session.time.dateStr;
-        if (this.detectedHolidayDate && this.nextScanAt === this.holidayProbeUntil) this.nextScanAt = Date.now();
-        this.detectedHolidayDate = '';
-        this.holidayProbeUntil = 0;
-      }
-
-      // 工作日 09:36 之后仅当「连续 3 次」实时报价源均明确返回早于今日的日期，才进入 15 分钟休市探活退避；
-      // 15 分钟后自动再探活一次，只要上游恢复今日日期立即清除休市状态并恢复正常盘中扫盘
-      if (
-        trigger === 'scheduled' &&
-        session.isTrading &&
-        !session.isPreOpen &&
-        session.time.minutesOfDay >= 576 &&
-        overview.marketDateSource === 'live_quote' &&
-        overview.marketDate
-      ) {
-        if (overview.marketDate < session.time.dateStr) {
-          if (this.staleDateDay !== session.time.dateStr) {
-            this.staleDateDay = session.time.dateStr;
-            this.staleDateStreak = 1;
-          } else {
-            this.staleDateStreak++;
-          }
-          this.lastScanAt = new Date().toISOString();
-          this.#setScanPause('MARKET', '大盘报价日期落后，已暂停实时决策', scanStartedAt);
-          if (this.staleDateStreak >= 3) {
-            this.detectedHolidayDate = session.time.dateStr;
-            this.holidayProbeUntil = Date.now() + 15 * 60_000;
-            this.nextScanAt = this.holidayProbeUntil;
-            this.lastError = `连续 ${this.staleDateStreak} 次检测到实时行情日期为 ${overview.marketDate}（早于今日 ${session.time.dateStr}），疑似休市，将于 15 分钟后自动探活复核`;
-            const isBusy = typeof this.sandboxRuntime.isBusy === 'function' && this.sandboxRuntime.isBusy('eastmoney');
-            if (settings.autoSleepSandbox && !this.sandboxRuntime.isManualOpen('eastmoney') && !isBusy) {
-              await this.sandboxRuntime.sleepResident('eastmoney', { automatic: true });
-            }
-          } else {
-            this.lastError = `第 ${this.staleDateStreak}/3 次检测到陈旧行情日期 (${overview.marketDate})，等待下次扫盘复核`;
-          }
-          results.errors.push({ target: '大盘', error: this.marketDataError });
-          return results;
-        }
-        this.staleDateStreak = 0;
-        this.staleDateDay = session.time.dateStr;
-        this.detectedHolidayDate = '';
-        this.holidayProbeUntil = 0;
-      }
-
-      const now = this.collector.now?.() ?? Date.now();
-      const holidays = parseHolidays(settings.holidays);
-      if (!overview.marketDataError && !this.store.acceptsMarketHistoryRevision('sh000001', overview.marketHistoryRevision,
-        overview.marketHistoryLastDate, now, holidays)) {
-        overview.marketDataError = '大盘日 K 已更新或失效，请重新扫盘';
-      }
-      const dependencies = marketDecisionDependencies(overview);
-      if (!overview.marketDataError && !quoteDependenciesCurrent(dependencies, now, holidays)) {
-        overview.marketDataError = '大盘评分依赖的行情已过期或未核验，请重新扫盘';
-      }
-      const candidate = analyzeMarket(overview, settings);
-      candidate.levels.scanSession = this.#scanSession;
-      candidate.levels.scanStartedAt = scanStartedAt;
-      candidate.levels.quoteDependencies = dependencies;
-      candidate.levels.decisionSettingsKey = this.#currentDecisionKey(settings);
-      const { accepted, signal: marketSignal } = this.store.recordMarketObservation({
-        capturedAt: overview.capturedAt,
-        sessionPhase: session.phase,
-        score: candidate.score,
-        action: candidate.action,
-        summary: candidate.summary,
-        payload: {
-          marketDate: overview.marketDate,
-          quoteUnverified: Boolean(overview.quoteUnverified),
-          indices: overview.indices,
-          breadth: overview.breadth,
-          totalAmount: overview.totalAmount,
-          sectorQuoteVerified: overview.sectorQuoteVerified === true,
-          topSectors: overview.topSectors,
-          bottomSectors: overview.bottomSectors,
-          signal: candidate
-        }
-      }, { forceHistory, now, holidays });
-
-      const marketPause = candidate.levels.dataPausedReason ||
-        this.#marketSnapshotPauseReason(settings, this.collector.now?.() ?? Date.now()) || (marketSignal ? '' : '暂无可核验的大盘快照');
-      this.#setScanPause('MARKET', marketPause, scanStartedAt);
-      marketChecked = true;
-      if (this.marketDataError) results.errors.push({ target: '大盘', error: this.marketDataError });
-      results.market = marketSignal;
-      if (accepted && await this.maybeAlert(marketSignal, marketSignal, { suppressPerSignalAlert })) results.alertsSent++;
-
-      const activeTargets = this.store.listWatchlist().filter(w => w.enabled && isSupportedTradingCode(w));
-      const batchStartedAt = performance.timeOrigin + performance.now();
-      const quoteMap = typeof this.collector.collectBatchQuotes === 'function'
-        ? await this.collector.collectBatchQuotes(activeTargets).catch(() => new Map())
-        : new Map();
-
-      for (const target of activeTargets) {
-        const prefetchedQuote = quoteMap.get(target.tencentCode) || null;
-        const scanStartedAt = prefetchedQuote ? batchStartedAt : performance.timeOrigin + performance.now();
-        try {
-          const item = isTradableSymbol(target) ? target : await this.#refreshTargetEligibility(target, prefetchedQuote, settings);
-          const bundle = await this.collector.collectTargetBundle(item, prefetchedQuote);
-          const { signal, sent, pausedReason } = await this.#evaluateAndRecordTarget(item, { ...bundle, scanStartedAt }, marketSignal, settings, {
-            forceHistory, suppressPerSignalAlert
-          });
-          if (pausedReason) results.errors.push({ target: `${item.name}(${item.code})`,
-            error: bundle.dailyKlineError ? `日K采集失败：${bundle.dailyKlineError}` : pausedReason,
-            verificationRequired: Boolean(bundle.verificationRequired) });
-          if (sent) results.alertsSent++;
-          results.targets.push(signal);
-        } catch (err) {
-          const verificationRequired = err.code === MARKET_VERIFICATION_REQUIRED;
-          if (err.code === 'data_unavailable' || verificationRequired) {
-            this.#setScanPause(target.secid, err.message, scanStartedAt, { item: target, verificationRequired });
-          }
-          results.errors.push({ target: `${target.name}(${target.code})`, error: err.message, verificationRequired });
-        }
-      }
-
-      this.lastScanAt = new Date().toISOString();
-      this.lastError = results.errors.length ? results.errors.map(e => `${e.target}: ${e.error}`).join('；') : '';
-      return results;
+      staleMarketDate = await this.#scanMarket(results, settings, { trigger, scanStartedAt, forceHistory, suppressPerSignalAlert });
     } catch (error) {
-      if (!marketChecked) {
-        this.#setScanPause('MARKET', `大盘行情不可用：${error.message}`, scanStartedAt,
-          { verificationRequired: error.code === MARKET_VERIFICATION_REQUIRED });
+      marketFailure = error;
+      const verificationRequired = error.code === MARKET_VERIFICATION_REQUIRED;
+      if (!results.market) {
+        this.#setScanPause('MARKET', `大盘行情不可用：${error.message}`, scanStartedAt, { verificationRequired });
       }
-      this.lastError = error.message;
+      results.errors.push({ target: '大盘', error: error.message, verificationRequired });
       this.store.updateSandboxStatus('eastmoney', `error: ${error.message.slice(0, 60)}`);
-      throw error;
     }
+
+    const usableTargets = await this.#scanTargets(results, settings, {
+      forceHistory, suppressPerSignalAlert, independentOnly: Boolean(marketFailure && !results.market)
+    });
+    if (staleMarketDate) await this.#checkSuspectedHoliday(staleMarketDate, results, settings);
+    this.lastScanAt = new Date().toISOString();
+    this.lastError = results.errors.map(({ target, error }) => `${target}: ${error}`).join('；');
+    // 两个采集阶段都没有可用决策时，交回调度器按整轮失败退避。
+    if (marketFailure && !usableTargets) throw marketFailure;
+    return results;
+  }
+
+  /** 发布通过核验的大盘观测，维护陈旧数据退避和看板暂停状态。 */
+  async #scanMarket(results, settings, { trigger, scanStartedAt, forceHistory, suppressPerSignalAlert }) {
+    const started = this.collector.now?.() ?? Date.now();
+    const session = getMarketSession(started, this.effectiveHolidays(settings, started));
+    const overview = await this.collector.collectMarketOverview();
+    if (overview.marketDateSource === 'live_quote' && overview.marketDate === session.time.dateStr && !overview.quoteUnverified) {
+      this.staleDateStreak = 0;
+      this.staleDateDay = session.time.dateStr;
+      if (this.detectedHolidayDate && this.nextScanAt === this.holidayProbeUntil) this.nextScanAt = Date.now();
+      this.detectedHolidayDate = '';
+      this.holidayProbeUntil = 0;
+    }
+
+    // 记录大盘日期落后，是否进入疑似休市探活由本轮个股结果共同决定。
+    if (
+      trigger === 'scheduled' &&
+      session.isTrading &&
+      !session.isPreOpen &&
+      session.time.minutesOfDay >= 576 &&
+      overview.marketDateSource === 'live_quote' &&
+      overview.marketDate
+    ) {
+      if (overview.marketDate < session.time.dateStr) {
+        if (this.staleDateDay !== session.time.dateStr) {
+          this.staleDateDay = session.time.dateStr;
+          this.staleDateStreak = 1;
+        } else {
+          this.staleDateStreak++;
+        }
+        this.#setScanPause('MARKET', '大盘报价日期落后，已暂停实时决策', scanStartedAt);
+        results.errors.push({ target: '大盘', error: this.marketDataError });
+        return session.time.dateStr;
+      }
+      this.staleDateStreak = 0;
+      this.staleDateDay = session.time.dateStr;
+      this.detectedHolidayDate = '';
+      this.holidayProbeUntil = 0;
+    }
+
+    const now = this.collector.now?.() ?? Date.now();
+    const holidays = parseHolidays(settings.holidays);
+    if (!overview.marketDataError && !this.store.acceptsMarketHistoryRevision('sh000001', overview.marketHistoryRevision,
+      overview.marketHistoryLastDate, now, holidays)) {
+      overview.marketDataError = '大盘日 K 已更新或失效，请重新扫盘';
+    }
+    const dependencies = marketDecisionDependencies(overview);
+    if (!overview.marketDataError && !quoteDependenciesCurrent(dependencies, now, holidays)) {
+      overview.marketDataError = '大盘评分依赖的行情已过期或未核验，请重新扫盘';
+    }
+    const candidate = analyzeMarket(overview, settings);
+    candidate.levels.scanSession = this.#scanSession;
+    candidate.levels.scanStartedAt = scanStartedAt;
+    candidate.levels.quoteDependencies = dependencies;
+    candidate.levels.decisionSettingsKey = this.#currentDecisionKey(settings);
+    const { accepted, signal: marketSignal } = this.store.recordMarketObservation({
+      capturedAt: overview.capturedAt,
+      sessionPhase: session.phase,
+      score: candidate.score,
+      action: candidate.action,
+      summary: candidate.summary,
+      payload: {
+        marketDate: overview.marketDate,
+        quoteUnverified: Boolean(overview.quoteUnverified),
+        indices: overview.indices,
+        breadth: overview.breadth,
+        totalAmount: overview.totalAmount,
+        sectorQuoteVerified: overview.sectorQuoteVerified === true,
+        topSectors: overview.topSectors,
+        bottomSectors: overview.bottomSectors,
+        signal: candidate
+      }
+    }, { forceHistory, now, holidays });
+
+    const marketPause = candidate.levels.dataPausedReason ||
+      this.#marketSnapshotPauseReason(settings, this.collector.now?.() ?? Date.now()) || (marketSignal ? '' : '暂无可核验的大盘快照');
+    this.#setScanPause('MARKET', marketPause, scanStartedAt);
+    if (this.marketDataError) results.errors.push({ target: '大盘', error: this.marketDataError });
+    results.market = marketSignal;
+    if (accepted && await this.maybeAlert(marketSignal, marketSignal, { suppressPerSignalAlert })) results.alertsSent++;
+  }
+
+  /** 连续大盘报价落后且个股也没有当日成交证据时，才进入疑似休市退避。 */
+  async #checkSuspectedHoliday(date, results, settings) {
+    const now = this.collector.now?.() ?? Date.now();
+    const holidays = parseHolidays(settings.holidays);
+    if (results.targets.some(({ levels, price }) => levels.quoteDate === date &&
+        !levels.quoteTradePending && isMarketQuoteCurrent({ ...levels, price }, now, holidays))) {
+      this.staleDateStreak = 0;
+      this.detectedHolidayDate = '';
+      this.holidayProbeUntil = 0;
+      return;
+    }
+    if (this.staleDateStreak < 3) return;
+    this.detectedHolidayDate = date;
+    this.holidayProbeUntil = Date.now() + 15 * 60_000;
+    this.nextScanAt = this.holidayProbeUntil;
+    results.errors[0].error += '，连续 3 次未核验到当日成交，疑似休市，将于 15 分钟后复核';
+    if (settings.autoSleepSandbox && !this.sandboxRuntime.isManualOpen('eastmoney') && !this.sandboxRuntime.isBusy?.('eastmoney')) {
+      await this.sandboxRuntime.sleepResident('eastmoney', { automatic: true });
+    }
+  }
+
+  /** 大盘采集整体失败时只执行能独立工作的持仓风控。 */
+  async #scanTargets(results, settings, { forceHistory, suppressPerSignalAlert, independentOnly }) {
+    const activeTargets = this.store.listWatchlist().filter(w => w.enabled && isSupportedTradingCode(w) &&
+      (!independentOnly || (w.positionStatus === 'holding' && w.preferredStrategy === 'atr_vol_trend')));
+    if (!activeTargets.length) return 0;
+    let usableTargets = 0;
+    const batchStartedAt = performance.timeOrigin + performance.now();
+    const quoteMap = typeof this.collector.collectBatchQuotes === 'function'
+      ? await this.collector.collectBatchQuotes(activeTargets).catch(() => new Map())
+      : new Map();
+
+    for (const target of activeTargets) {
+      const prefetchedQuote = quoteMap.get(target.tencentCode) || null;
+      const scanStartedAt = prefetchedQuote ? batchStartedAt : performance.timeOrigin + performance.now();
+      try {
+        const item = isTradableSymbol(target) ? target : await this.#refreshTargetEligibility(target, prefetchedQuote, settings);
+        const bundle = await this.collector.collectTargetBundle(item, prefetchedQuote);
+        const { signal, sent, pausedReason } = await this.#evaluateAndRecordTarget(item, { ...bundle, scanStartedAt }, results.market, settings, {
+          forceHistory, suppressPerSignalAlert
+        });
+        if (pausedReason) results.errors.push({ target: `${item.name}(${item.code})`,
+          error: bundle.dailyKlineError ? `日K采集失败：${bundle.dailyKlineError}` : pausedReason,
+          verificationRequired: Boolean(bundle.verificationRequired) });
+        else usableTargets++;
+        if (sent) results.alertsSent++;
+        results.targets.push(signal);
+      } catch (err) {
+        const verificationRequired = err.code === MARKET_VERIFICATION_REQUIRED;
+        if (err.code === 'data_unavailable' || verificationRequired) {
+          this.#setScanPause(target.secid, err.message, scanStartedAt, { item: target, verificationRequired });
+        }
+        results.errors.push({ target: `${target.name}(${target.code})`, error: err.message, verificationRequired });
+      }
+    }
+    return usableTargets;
   }
 
   /** 单独扫描指定自选标的。 */
@@ -552,16 +647,13 @@ export class MarketScanner {
     const marketSignal = market?.signal && {
       ...market.signal, levels: { ...market.signal.levels, quoteDependencies: marketSnapshotDependencies(market) }
     };
-    const { signal, pausedReason } = await this.#evaluateAndRecordTarget(item, { ...bundle, scanStartedAt }, marketSignal, settings, {
+    const { signal } = await this.#evaluateAndRecordTarget(item, { ...bundle, scanStartedAt }, marketSignal, settings, {
       forceHistory: true
     });
-    return pausedReason && (!signal.levels.dataPausedReason || bundle.verificationRequired)
-      ? { ...signal, action: 'hold', actionLabel: '行情判断已暂停', shortTerm: null,
-        levels: { ...signal.levels, dataPausedReason: pausedReason, verificationRequired: Boolean(bundle.verificationRequired) } }
-      : signal;
+    return signal;
   }
 
-  /** 共享自选标的的状态刷新、分析、归档与通知流程。 */
+  /** 共享自选扫描流程。个股保护线和综合评分分别使用各自已核验的行情。 */
   async #evaluateAndRecordTarget(item, bundle, marketSignal, settings, {
     forceHistory, suppressPerSignalAlert
   }) {
@@ -587,12 +679,24 @@ export class MarketScanner {
     const checkedBundle = { ...bundle, quoteUnverified, quoteTradePending, positionQuotePending };
     const auxiliaryQuotes = bundle.quoteDependencies ?? [];
     const auxiliaryPause = quoteDependenciesCurrent(auxiliaryQuotes, now, holidays) ? '' : '个股评分依赖的行情已过期，请重新扫描';
-    const localPause = targetDataPauseReason(checkedBundle) || auxiliaryPause;
+    const isAtrStyle = current.preferredStrategy === 'atr_vol_trend';
+    const style = bundle.styleBenchmark;
+    const styleLevels = {
+      effectiveStyleBenchmarkCode: style?.effectiveCode, styleBenchmarkHistoryRevision: style?.priceRevision,
+      styleBenchmarkLastDate: style?.lastDate
+    };
+    if (isAtrStyle && (!style?.available || !this.store.acceptsStyleSignalHistory(current.secid, styleLevels, now, holidays))) {
+      checkedBundle.styleBenchmark = null;
+      checkedBundle.styleDataError = '风格基准日 K 未通过双源核验，已暂停依赖风格的决策';
+    }
+    const localPause = targetDataPauseReason(checkedBundle);
+    // 最近定稿柱的成交事实是所有当下策略的共同输入，价格通过核验也不能越过未决成交冲突。
+    const finalized = this.store.readMarketHistory(current.tencentCode)?.raw.at(-1);
+    const tradeConflictDate = finalized?.volumeConflict && finalized.date === bundle.marketHistoryLastDate ? finalized.date : null;
     checkedBundle.marketDataError = this.#marketPauseReason(settings, now) || auxiliaryPause;
-    const pausedReason = localPause || checkedBundle.marketDataError;
     const observation = { targetKey: current.secid, price: quote?.price, capturedAt: bundle.capturedAt,
       levels: { quoteDate: quote?.quoteDate, quoteObservedAt: quote?.quoteObservedAt, scanStartedAt: bundle.scanStartedAt,
-        scanSession: this.#scanSession, quoteUnverified, dataPausedReason: pausedReason, quoteDependencies: auxiliaryQuotes,
+        scanSession: this.#scanSession, quoteUnverified, dataPausedReason: localPause,
         marketHistoryRevision: bundle.marketHistoryRevision, marketHistoryLastDate: bundle.marketHistoryLastDate } };
     const pause = this.scanPauses.get(item.secid);
     if (pause?.watchId === item.id && pause.startedAt > bundle.scanStartedAt) {
@@ -602,8 +706,10 @@ export class MarketScanner {
       if (localPause) {
         this.#setScanPause(item.secid, localPause, bundle.scanStartedAt, { item, verificationRequired: bundle.verificationRequired });
       }
-      return { signal: latest, sent: false, pausedReason: this.targetDataErrors.get(item.secid) || checkedBundle.marketDataError ||
-        this.#signalPauseReason(latest, settings, now, holidays) };
+      const pausedReason = localPause || this.#targetSignalPauseReason(latest, settings, now, holidays);
+      const diagnostic = { ...observation, targetName: item.name, targetKind: item.kind };
+      return { signal: pausedReason ? pausedTargetSignal(diagnostic, pausedReason, bundle.verificationRequired) : latest,
+        sent: false, pausedReason };
     }
     // 已被采集层暂停的快照可记录诊断。拟用于决策的报价必须在每个写入点仍有效。
     const requireCurrentQuote = () => {
@@ -626,10 +732,31 @@ export class MarketScanner {
     }
     let riskItem = watchItem;
     let holdingRisk = null;
-    if (watchItem.positionStatus === 'holding' && !pausedReason) {
+    let chandelierState = null;
+    if (watchItem.positionStatus === 'holding' && !localPause && (isAtrStyle || !checkedBundle.marketDataError)) {
       requireCurrentQuote();
-      riskItem = this.store.restoreWatchPeakPrice(watchItem, bundle.holdingPeakEvidence);
-      holdingRisk = evaluateHoldingRisk(riskItem, quote);
+      if (!tradeConflictDate) {
+        riskItem = this.store.restoreWatchPeakPrice(watchItem, bundle.holdingPeakEvidence);
+        holdingRisk = evaluateHoldingRisk(riskItem, quote);
+      }
+      if (isAtrStyle) {
+        const isEntryDay = toShanghaiDateStr(positionStartedAt) === quote.quoteDate && !positionQuotePending;
+        const chandelierItem = isEntryDay
+          ? { ...riskItem, entryDayPeak: Math.max(riskItem.entryDayPeak ?? 0, holdingRisk?.peakAtEntryBasis ?? 0) }
+          : riskItem;
+        const currentHistoryRevision = bundle.marketHistoryRevision != null
+          ? `${bundle.marketHistorySourceDomain ?? 'sandbox'}:${bundle.marketHistoryRevision}`
+          : null;
+        chandelierState = evaluateLiveChandelierState({
+          item: chandelierItem,
+          verifiedBars: bundle.chandelierDailyKline ?? [],
+          calendarDates: (benchmark?.valid ? benchmark.raw : []).map(bar => bar.date),
+          holidays,
+          tradingCosts: settings.tradingCosts,
+          currentHistoryRevision,
+          nowMs: now
+        });
+      }
     }
     const currentMarket = !checkedBundle.marketDataError && marketSignal &&
       this.store.acceptsSignalQuote(marketSignal, now, holidays) &&
@@ -637,31 +764,48 @@ export class MarketScanner {
       ? marketSignalForTarget(marketSignal, bundle, settings, holidays) : null;
     const benchmarkQuote = this.store.latestMarketSnapshot()?.payload.indices?.find(index => index.secid === '1.000001');
     const benchmarkView = currentMarket && benchmarkQuote && alignLatestDailyBar(benchmark.raw, benchmarkQuote, { kind: 'index' });
-    const signal = analyzeTarget({ ...checkedBundle, watchItem: riskItem, holdingRisk, positionCalendar: calendar },
-      currentMarket, settings, benchmarkView?.aligned ? { shKline: benchmarkView.bars } : null);
+    const signal = analyzeTarget({ ...checkedBundle, tradeConflictDate, watchItem: riskItem, holdingRisk, chandelierState, positionCalendar: calendar },
+      currentMarket, settings, benchmarkView?.aligned ? {
+        shKline: benchmarkView.bars,
+        finalizedDailyBars: benchmark.raw.at(-1)?.date === benchmarkQuote.quoteDate ? benchmark.raw : []
+      } : null);
+    const independentExit = isChandelierExitSignal(signal);
+    const decisionMarket = independentExit ? null : currentMarket;
     signal.levels.watchId = watchItem.id;
     signal.levels.scanSession = this.#scanSession;
     signal.levels.decisionRevision = watchItem.decisionRevision;
     signal.levels.marketHistoryRevision = bundle.marketHistoryRevision;
     signal.levels.marketHistoryLastDate = bundle.marketHistoryLastDate;
-    signal.levels.quoteDependencies = auxiliaryQuotes.concat(currentMarket?.levels.quoteDependencies ?? []);
-    if (currentMarket) {
-      signal.levels.benchmarkHistoryRevision = currentMarket.levels.marketHistoryRevision;
-      signal.levels.benchmarkHistoryLastDate = currentMarket.levels.marketHistoryLastDate;
+    signal.levels.quoteDependencies = independentExit ? [] : auxiliaryQuotes.concat(decisionMarket?.levels.quoteDependencies ?? []);
+    if (decisionMarket) {
+      signal.levels.benchmarkHistoryRevision = decisionMarket.levels.marketHistoryRevision;
+      signal.levels.benchmarkHistoryLastDate = decisionMarket.levels.marketHistoryLastDate;
     }
     signal.levels.verificationRequired = Boolean(bundle.verificationRequired);
     signal.levels.quoteUnverified = quoteUnverified;
     signal.levels.quoteTradePending = quoteTradePending;
     signal.levels.positionQuotePending = positionQuotePending;
     signal.levels.decisionSettingsKey = settingsKey;
-    if (holdingRisk) {
-      requireCurrentQuote();
+    const recordedAt = requireCurrentQuote();
+    const decisionPause = signal.levels.dataPausedReason;
+    if (!decisionPause && !this.store.acceptsSignalHistory(signal, current.tencentCode, recordedAt, holidays)) {
+      throw busyError('落库前历史行情已更新，请再次扫描');
+    }
+    if (chandelierState?.persist) this.store.updateWatchChandelierState(current.id, chandelierState.persist);
+    if (holdingRisk && !positionQuotePending) {
       this.store.updateWatchPeakPrice(current.id, holdingRisk.peakAtEntryBasis, toShanghaiDateStr(positionStartedAt) === quote.quoteDate);
     }
-    const saved = this.store.recordSignal(signal, { forceHistory, now: requireCurrentQuote(), holidays });
-    this.#setScanPause(item.secid, localPause, bundle.scanStartedAt, { item, verificationRequired: bundle.verificationRequired });
-    const sent = !pausedReason && await this.maybeAlert(saved, currentMarket, { suppressPerSignalAlert });
-    return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason };
+    const saved = this.store.recordSignal(signal, { forceHistory, now: recordedAt, holidays });
+    const targetPause = localPause || ((tradeConflictDate || chandelierState?.gapReason) ? decisionPause : '') || (!independentExit &&
+      (auxiliaryPause || (decisionPause === checkedBundle.styleDataError ? decisionPause : '')));
+    this.#setScanPause(item.secid, targetPause, bundle.scanStartedAt, { item, verificationRequired: bundle.verificationRequired });
+    if (decisionPause) {
+      const recorded = saved?.levels?.scanSession === this.#scanSession && saved.levels.scanStartedAt === bundle.scanStartedAt;
+      return { signal: pausedTargetSignal(recorded ? saved : signal, decisionPause, bundle.verificationRequired),
+        sent: false, pausedReason: decisionPause };
+    }
+    const sent = await this.maybeAlert(saved, decisionMarket, { suppressPerSignalAlert });
+    return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason: '' };
   }
 
   /** 行情等待期间配置变更时，本轮旧判断不落库。 */
@@ -684,7 +828,7 @@ export class MarketScanner {
     const settings = this.store.settings();
     if (!settings.llm?.enabled || !settings.llm.apiKey) throw new AppError('请先在系统设置中启用并配置大模型 API Key');
     this.store.pinSignalToHistory(signal);
-    const { currentMarketSignal: latestMarket } = this.marketDecision();
+    const latestMarket = isChandelierExitSignal(signal) ? null : this.marketDecision().currentMarketSignal;
     const review = await this.llmReviewer(signal, latestMarket, settings.llm);
     if (!review) throw new AppError('请先在系统设置中配置大模型接口及模型');
     if (review.failed) throw new AppError(review.summary, { status: 502, code: 'llm_review_failed' });
@@ -693,15 +837,23 @@ export class MarketScanner {
     return updated;
   }
 
+  /** 普通扫盘只统计送达，简报补发使用同一队列的逐通道结果。 */
+  async maybeAlert(signal, marketSignal, options) {
+    return (await this.#queueAlert(signal, marketSignal, options)).delivered.length > 0;
+  }
+
   /** 同一标的按到达顺序观察信号并提交推送结果。 */
-  async maybeAlert(signal, marketSignal, { suppressPerSignalAlert = false } = {}) {
+  async #queueAlert(signal, marketSignal, { suppressPerSignalAlert = false, channels } = {}) {
     const key = signal.targetKey;
     const previous = this.#alertRuns.get(key);
     const execute = () => {
-      if (!this.#isCurrentAutomaticSignal(signal)) return false;
-      if (!suppressPerSignalAlert) return this.#sendAlert(signal, marketSignal);
-      this.store.recordObservedAction(key, signal.action, signal.score);
-      return false;
+      if (!this.#isCurrentAutomaticSignal(signal)) return NO_ALERT_DELIVERY;
+      const positionKey = this.#alertPositionKey(key);
+      if (!suppressPerSignalAlert) return this.#sendAlert(signal, marketSignal, channels, positionKey);
+      for (const channel of enabledNotificationChannels(this.store.settings())) {
+        this.store.recordObservedAction(key, signal.action, signal.score, channel, positionKey);
+      }
+      return NO_ALERT_DELIVERY;
     };
     const run = previous ? previous.catch(() => {}).then(execute) : Promise.resolve(execute());
     this.#alertRuns.set(key, run);
@@ -717,8 +869,7 @@ export class MarketScanner {
     const now = this.collector.now?.() ?? Date.now();
     const settings = this.store.settings();
     const holidays = parseHolidays(settings.holidays);
-    const reason = this.#marketPauseReason(settings, now) || this.targetDataErrors.get(signal.targetKey) ||
-      this.#signalPauseReason(signal, settings, now, holidays) ||
+    const reason = this.#targetSignalPauseReason(signal, settings, now, holidays) ||
       (signal.levels?.quoteObservedAt == null ? '信号缺少可核验的报价时间，请重新扫描' : '') ||
       (!this.store.isCurrentSignal(signal) ? '已有更新的信号，请重新扫描' : '');
     if (reason) throw new AppError(`行情判断已暂停推送。${reason}`, { status: 409, code: 'data_unavailable' });
@@ -751,7 +902,21 @@ export class MarketScanner {
     if (item?.id !== levels.watchId || !item.enabled || !isTradableSymbol(item) || item.decisionRevision !== levels.decisionRevision) {
       return '持仓或监控状态已变更，请重新扫描';
     }
-    return this.store.acceptsSignalHistory(signal, item.tencentCode, now, holidays) ? '' : '历史行情已更新或失效，请重新扫描';
+    if (!this.store.acceptsSignalHistory(signal, item.tencentCode, now, holidays)) {
+      return '历史行情已更新或失效，请重新扫描';
+    }
+    if (!isChandelierExitSignal(signal) && item.preferredStrategy === 'atr_vol_trend' &&
+        (levels.styleBenchmarkConfig ?? 'auto') !== (item.benchmarkCode ?? 'auto')) {
+      return '风格基准配置已变更，请重新扫描';
+    }
+    return '';
+  }
+
+  /** 大盘暂停只影响依赖大盘评分的信号，个股报价、持仓和日线版本仍对所有退出生效。 */
+  #targetSignalPauseReason(signal, settings, now, holidays) {
+    return this.targetDataErrors.get(signal.targetKey) ||
+      (!isChandelierExitSignal(signal) && this.#marketPauseReason(settings, now)) ||
+      this.#signalPauseReason(signal, settings, now, holidays);
   }
 
   /** 排队及 AI 复核期间，旧观察也不能覆盖更新的信号。 */
@@ -759,23 +924,24 @@ export class MarketScanner {
     const now = this.collector.now?.() ?? Date.now();
     const settings = this.store.settings();
     const holidays = parseHolidays(settings.holidays);
-    return !(this.#marketPauseReason(settings, now) || this.targetDataErrors.has(signal.targetKey) ||
-      this.#signalPauseReason(signal, settings, now, holidays)) &&
+    return !this.#targetSignalPauseReason(signal, settings, now, holidays) &&
       this.store.isCurrentSignal(signal);
   }
 
-  async #sendAlert(signal, marketSignal) {
-    const now = Date.now();
-    const prevState = this.store.getAlertState(signal.targetKey);
+  /** 建仓时间在同一持仓内保持稳定，自选 ID 区分删除后重新添加的标的。 */
+  #alertPositionKey(targetKey) {
+    const item = this.store.findWatchBySecid(targetKey);
+    if (!item) return '';
+    return item.positionStatus === 'holding' ? `${item.id}:holding:${item.positionOpenedAt ?? ''}` : item.id;
+  }
+
+  /** 资格、冷却和退避按持仓及实际通道计算，迟到回执只更新原信号的历史。 */
+  async #sendAlert(signal, marketSignal, requestedChannels, positionKey) {
     const failureRevision = this.store.alertFailureRevision;
     const settings = this.store.settings();
     const settingsKey = decisionSettingsKey(settings);
-    const decision = shouldSendSignalAlert(signal, prevState, settings, now);
-    if (!decision.send) {
-      // 始终记录本次观测到的 action（包括回落至 hold），使「买→观望→再买」跃迁能被正确感知
-      this.store.recordObservedAction(signal.targetKey, signal.action, signal.score);
-      return false;
-    }
+    const { eligible: initial, deferred: initialDeferred } = this.#eligibleAlertChannels(signal, requestedChannels, settings, positionKey);
+    if (!initial.length) return { ...NO_ALERT_DELIVERY, deferred: initialDeferred };
 
     // 推送与 AI 复核前先将当前信号版本固化写入不可变历史表 signals，
     // 确保即便发送期间实时快照被后续新信号（如 11 元买 → 9 元卖）替换，原信号的复核意见与推送状态仍能准确落盘且不污染新快照！
@@ -790,50 +956,107 @@ export class MarketScanner {
       }
     }
 
-    if (!this.#isCurrentAutomaticSignal(signal)) return false;
+    if (!this.#isCurrentAutomaticSignal(signal)) return NO_ALERT_DELIVERY;
     const latestSettings = this.store.settings();
-    if (!settingsKey || settingsKey !== decisionSettingsKey(latestSettings)) return false;
-    const latestDecision = shouldSendSignalAlert(signal, this.store.getAlertState(signal.targetKey), latestSettings);
-    if (!latestDecision.send) return false;
-    const sent = await this.notifier.sendSignal(enriched, marketSignal, latestDecision.reason);
-    if (sent.sent) {
-      this.store.updateSignalEmail(enriched.id, { emailed: true, emailStatus: sent.summary || '已推送' });
-      this.store.saveAlertState({
-        targetKey: enriched.targetKey,
-        lastAction: enriched.action,
-        lastScore: enriched.score,
-        lastSeenScore: enriched.score,
-        lastAlertedAt: Date.now(),
-        lastAlertAction: enriched.action,
-        failCount: 0,
-        retryAfter: 0,
-        seenHoldSinceAlert: 0
-      });
-      return true;
+    if (!settingsKey || settingsKey !== decisionSettingsKey(latestSettings)) return NO_ALERT_DELIVERY;
+    const { eligible, deferred } = this.#eligibleAlertChannels(signal, requestedChannels, latestSettings, positionKey);
+    if (!eligible.length) return { ...NO_ALERT_DELIVERY, deferred };
+    const channels = eligible.map(entry => entry.channel);
+    const reasons = new Set(eligible.map(entry => entry.reason));
+    const reason = reasons.size === 1 ? eligible[0].reason : '当前信号符合推送条件';
+    const sent = await this.notifier.sendSignal(enriched, marketSignal, reason, { channels });
+    const delivered = new Set(sent.channels ?? (sent.sent ? channels : []));
+    const confirmed = this.store.signalDeliveryChannels(signal.id);
+    const previouslyDelivered = new Set(channels.filter(channel => !delivered.has(channel) && confirmed.includes(channel)));
+    const attemptedAt = Date.now();
+    const backoffs = [];
+    const stillCurrent = this.store.isCurrentSignal(signal);
+    if (positionKey === this.#alertPositionKey(signal.targetKey)) {
+      for (const { channel, state } of eligible) {
+        const current = this.store.getAlertState(signal.targetKey, channel, positionKey);
+        // 简报可与逐条通知并发。迟到的回执不能覆盖等待期间已提交的送达记录。
+        if (current?.lastAlertSignalId === signal.id) {
+          if (!delivered.has(channel)) previouslyDelivered.add(channel);
+          continue;
+        }
+        if (current?.lastAlertSignalId !== state?.lastAlertSignalId || current?.lastAlertedAt !== state?.lastAlertedAt) continue;
+        if (delivered.has(channel)) {
+          this.#saveAlertDelivery(enriched, channel, positionKey, attemptedAt);
+        } else if (stillCurrent && !previouslyDelivered.has(channel) && failureRevision === this.store.alertFailureRevision) {
+          backoffs.push(this.#saveAlertFailure(enriched, channel, positionKey, current, attemptedAt));
+        }
+      }
     }
+    const failed = channels.filter(channel => !delivered.has(channel) && !previouslyDelivered.has(channel))
+      .map(channel => sent.failed?.find(message => message.startsWith(`${channel}:`)) ||
+        `${channel}:${sent.failed?.length ? '推送未送达' : sent.error || '推送未送达'}`);
+    if (delivered.size || previouslyDelivered.size) {
+      const summary = delivered.size ? sent.summary || '已推送' : this.store.getSignal(enriched.id)?.emailStatus || '已推送';
+      if (delivered.size || failed.length) this.store.updateSignalEmail(enriched.id, { emailed: true,
+        deliveredAt: attemptedAt, deliveredChannels: [...delivered], emailStatus: failed.length
+          ? `${summary}，部分通道失败：${failed.join('；')}` : summary });
+    } else if (failed.length) {
+      const emailed = Boolean(this.store.getSignal(enriched.id)?.emailed);
+      const retry = backoffs.length ? `(${Math.min(...backoffs)}分钟后重试)` : '';
+      this.store.updateSignalEmail(enriched.id, {
+        emailed,
+        emailStatus: `${emailed ? '补发失败' : '推送失败'}${retry}: ${failed.join('；')}`
+      });
+    }
+    return { delivered: [...delivered], failed, deferred };
+  }
 
-    // 推送失败写入指数退避（5m -> 10m -> 20m -> 40m -> 60m），避免每 30 秒重试和重复消耗 LLM Token
-    if (failureRevision !== this.store.alertFailureRevision) return false;
-    const failCount = (prevState?.failCount || 0) + 1;
-    const backoffMinutes = Math.min(60, 5 * (2 ** (failCount - 1)));
-    const retryAfter = Date.now() + backoffMinutes * 60_000;
-    this.store.updateSignalEmail(enriched.id, {
-      emailed: false,
-      emailStatus: `推送失败(${backoffMinutes}分钟后重试): ${sent.error}`
-    });
+  /** 记录本次观察，以便各通道分别识别回落至观望后重新触发的动作。 */
+  #eligibleAlertChannels(signal, requested, settings, positionKey) {
+    const now = Date.now();
+    const eligible = [];
+    const deferred = [];
+    for (const channel of enabledNotificationChannels(settings)) {
+      if (requested && !requested.includes(channel)) continue;
+      const state = this.store.getAlertState(signal.targetKey, channel, positionKey);
+      const decision = shouldSendSignalAlert(signal, state, settings, now);
+      if (decision.send) eligible.push({ channel, state, reason: decision.reason });
+      else {
+        if (decision.retryPending) deferred.push(channel);
+        this.store.recordObservedAction(signal.targetKey, signal.action, signal.score, channel, positionKey);
+      }
+    }
+    return { eligible, deferred };
+  }
+
+  #saveAlertDelivery(signal, channel, positionKey, deliveredAt) {
     this.store.saveAlertState({
-      targetKey: enriched.targetKey,
-      lastAction: enriched.action,
-      lastScore: prevState ? prevState.lastScore : enriched.score,
-      lastSeenScore: enriched.score,
-      lastAlertedAt: prevState ? prevState.lastAlertedAt : 0,
-      lastAlertAction: prevState ? prevState.lastAlertAction : '',
+      targetKey: signal.targetKey, channel, positionKey, lastAction: signal.action, lastScore: signal.score,
+      lastAlertedAt: deliveredAt, lastAlertAction: signal.action, lastAlertSignalId: signal.id
+    });
+  }
+
+  /** 失败只延后该通道的重试，其他已经送达的通道保有各自的去重时间。 */
+  #saveAlertFailure(signal, channel, positionKey, prevState, attemptedAt) {
+    const failCount = (prevState?.failCount ?? 0) + 1;
+    const backoffMinutes = Math.min(60, 5 * (2 ** Math.min(failCount - 1, 4)));
+    this.store.saveAlertState({
+      targetKey: signal.targetKey,
+      channel,
+      positionKey,
+      lastAction: signal.action,
+      lastScore: prevState?.lastScore ?? signal.score,
+      lastSeenScore: signal.score,
+      lastAlertedAt: prevState?.lastAlertedAt ?? 0,
+      lastAlertAction: prevState?.lastAlertAction ?? '',
+      lastAlertSignalId: prevState?.lastAlertSignalId ?? '',
       failCount,
-      retryAfter,
+      retryAfter: attemptedAt + backoffMinutes * 60_000,
       seenHoldSinceAlert: prevState?.seenHoldSinceAlert ? 1 : 0
     });
-    return false;
+    return backoffMinutes;
   }
+}
+
+/** 单标和全量扫描返回本轮暂停诊断，即使存储为防回退而保留了旧快照。 */
+function pausedTargetSignal(signal, reason, verificationRequired) {
+  return { ...signal, id: signal.id ?? null, action: 'hold', actionLabel: '行情判断已暂停', shortTerm: null,
+    levels: { ...signal.levels, dataPausedReason: reason, verificationRequired: Boolean(verificationRequired) } };
 }
 
 /** 大盘因子须与标的报价同日，并在该次采集完成时仍有效。 */

@@ -2,6 +2,9 @@ import { calcATR, calcBollinger, calcRSI, sma } from './indicators.js';
 import { calcKalmanTrend, calcRSRS, detectMarketRegimeHMM } from './shortTermMath.js';
 
 const hasPositiveVolume = bar => Number.isFinite(bar?.volume) && bar.volume > 0;
+const hasKnownVolume = bar => Number.isFinite(bar?.volume) && bar.volume >= 0;
+export const VOLUME_PRICE_STRATEGIES = new Set(['market_vp_trend', 'vp_mean_reversion']);
+export const ATR_STYLE_STRATEGIES = new Set(['atr_vol_trend']);
 
 function mean(values) {
   return values.length ? values.reduce((acc, v) => acc + v, 0) / values.length : null;
@@ -25,16 +28,35 @@ function rollingVwap(bars) {
   return vol > 0 ? pv / vol : null;
 }
 
+/** 计算 20 日年化对数收益率波动率（样本标准差 × sqrt(242)），严格仅使用截至当前信号日窗口。 */
+export function calcRealizedVol20(subBars = []) {
+  if (!Array.isArray(subBars) || subBars.length < 21) return null;
+  const tail = subBars.slice(-21);
+  const rets = [];
+  for (let i = 1; i < tail.length; i++) {
+    if (!(tail[i].close > 0 && tail[i - 1].close > 0)) return null;
+    rets.push(Math.log(tail[i].close / tail[i - 1].close));
+  }
+  const avg = mean(rets);
+  if (avg == null || rets.length < 2) return null;
+  const variance = rets.reduce((acc, r) => acc + (r - avg) ** 2, 0) / (rets.length - 1);
+  return +Math.sqrt(Math.max(0, variance) * 242).toFixed(6);
+}
+
 /** 计算个股/ETF 量价微结构因子（量比、收盘位 CLV、OBV 趋势与底背离、20 日滚动量价成本线 VWAP）。 */
-export function calcVolumePriceFactors(subBars = []) {
+export function calcVolumePriceFactors(subBars = [], { strict = false } = {}) {
   const n = subBars.length;
   if (n < 2) return { volReady: false, clv: 0.5 };
   const last = subBars[n - 1];
   const prev20 = subBars.slice(Math.max(0, n - 21), n - 1);
-  const prev20Vols = prev20.filter(hasPositiveVolume).map(b => b.volume);
-  const last5Vols = subBars.slice(Math.max(0, n - 5)).filter(hasPositiveVolume).map(b => b.volume);
-  const volMa20 = prev20Vols.length >= 10 ? mean(prev20Vols) : null;
-  const volMa5 = last5Vols.length >= 3 ? mean(last5Vols) : null;
+  const last5 = subBars.slice(-5);
+  const volumeAverage = (bars, required, legacyMinimum) => {
+    if (strict) return bars.length === required && bars.every(hasKnownVolume) ? mean(bars.map(bar => bar.volume)) : null;
+    const volumes = bars.filter(hasPositiveVolume).map(bar => bar.volume);
+    return volumes.length >= legacyMinimum ? mean(volumes) : null;
+  };
+  const volMa20 = volumeAverage(prev20, 20, 10);
+  const volMa5 = volumeAverage(last5, 5, 3);
   const volReady = Boolean(hasPositiveVolume(last) && volMa20 > 0);
   const volRatio20 = volReady ? +(last.volume / volMa20).toFixed(3) : null;
   const volRatio5 = volMa5 > 0 && volMa20 > 0 ? +(volMa5 / volMa20).toFixed(3) : null;
@@ -56,7 +78,7 @@ export function calcVolumePriceFactors(subBars = []) {
     }
     obvSeries.push(obvSeries[i - 1] + delta);
   }
-  const obvReady = obvValidCount >= 10 && hasPositiveVolume(last);
+  const obvReady = obvValidCount >= 10 && (strict ? volReady : hasPositiveVolume(last));
   const obvNow = obvSeries[n - 1];
   const obvMa10 = obvReady ? mean(obvSeries.slice(Math.max(0, n - 10))) : null;
   const prev20Obv = obvSeries.slice(Math.max(0, n - 21), n - 1);
@@ -99,16 +121,16 @@ export function calcVolumePriceFactors(subBars = []) {
   };
 }
 
-/** 结合大盘日 K 量价状态与个股相对大盘强弱（RS），严格只使用截至当前信号日的大盘数据。 */
-export function calcMarketVolumePriceRegime(marketBars = [], targetBars = []) {
-  const neutral = { available: false, state: 'neutral', positionScale: 1, rs20: null, rs5: null, rsRising: false, mktVolRatio5: null };
+/** 只读取截至信号日的大盘。原量价策略按共同日期算 RS，风格策略与轮动要求完整输入。 */
+export function calcMarketVolumePriceRegime(marketBars = [], targetBars = [], { strict = false } = {}) {
+  const neutral = { available: false, state: 'unavailable', positionScale: 0, rs20: null, rs5: null, rsRising: false, mktVolRatio5: null };
   if (!Array.isArray(marketBars) || !marketBars.length || !Array.isArray(targetBars) || !targetBars.length) {
     return neutral;
   }
   const signalDate = targetBars[targetBars.length - 1].date;
   let end = marketBars.length - 1;
   while (end >= 0 && marketBars[end].date > signalDate) end--;
-  if (end < 24) return neutral;
+  if (end < 24 || marketBars[end].date !== signalDate) return neutral;
   const mktSub = marketBars.slice(Math.max(0, end - 119), end + 1);
   const mktCloses = mktSub.map(b => b.close);
   const mktLast = mktSub[mktSub.length - 1];
@@ -117,7 +139,21 @@ export function calcMarketVolumePriceRegime(marketBars = [], targetBars = []) {
   const mktMa20Prev = sma(mktCloses.slice(0, -5), 20);
   const mktMa60 = sma(mktCloses, 60);
   const mktRsrs = mktSub.length >= 30 ? calcRSRS(mktSub, 18, 60) : null;
-  const mktVp = calcVolumePriceFactors(mktSub);
+  const mktVp = calcVolumePriceFactors(mktSub, { strict });
+  if (!mktVp.volReady || mktVp.volRatio5 == null) return neutral;
+  const mktByDate = new Map(mktSub.map(bar => [bar.date, bar.close]));
+  const aligned = targetBars.slice(strict ? -25 : -35).flatMap(bar => {
+    const benchmark = mktByDate.get(bar.date);
+    return bar.close > 0 && benchmark > 0 ? [[bar.close, benchmark]] : [];
+  });
+  if (strict && aligned.length < 25) return neutral;
+  const [targetClose, marketClose] = aligned.at(-1) ?? [];
+  const relativeReturn = days => {
+    const prior = aligned.at(-days - 1);
+    return prior ? +((targetClose / prior[0] - 1) - (marketClose / prior[1] - 1)).toFixed(4) : null;
+  };
+  const rs20 = relativeReturn(20);
+  const rs5 = relativeReturn(5);
   const mktDayRet = mktPrev?.close > 0 ? mktLast.close / mktPrev.close - 1 : 0;
 
   const heavyDistribution = mktDayRet <= -0.015 && mktVp.volRatio20 != null && mktVp.volRatio20 >= 1.25 && mktVp.clv <= 0.35;
@@ -132,49 +168,65 @@ export function calcMarketVolumePriceRegime(marketBars = [], targetBars = []) {
     positionScale = 0;
   } else if (mktMa20 != null && mktLast.close >= mktMa20 &&
       (mktMa20Prev == null || mktMa20 >= mktMa20Prev * 0.998) &&
-      (mktVp.volRatio5 == null || mktVp.volRatio5 >= 1.0) &&
+      mktVp.volRatio5 >= 1.0 &&
       (mktRsrs == null || mktRsrs.rightSkewScore >= -0.15)) {
     state = 'bull_expand';
     positionScale = 1;
-  }
-
-  // 计算个股相对上证的 5 日 / 20 日超额收益（按共同交易日对齐）
-  const mktByDate = new Map(mktSub.map(b => [b.date, b.close]));
-  const aligned = [];
-  for (let i = Math.max(0, targetBars.length - 35); i < targetBars.length; i++) {
-    const bar = targetBars[i];
-    const mc = mktByDate.get(bar.date);
-    if (mc > 0 && bar.close > 0) aligned.push([bar.close, mc]);
-  }
-  let rs20 = null;
-  let rs5 = null;
-  if (aligned.length >= 21) {
-    const [tc, mc] = aligned[aligned.length - 1];
-    const [tc20, mc20] = aligned[aligned.length - 21];
-    rs20 = +((tc / tc20 - 1) - (mc / mc20 - 1)).toFixed(4);
-  }
-  if (aligned.length >= 6) {
-    const [tc, mc] = aligned[aligned.length - 1];
-    const [tc5, mc5] = aligned[aligned.length - 6];
-    rs5 = +((tc / tc5 - 1) - (mc / mc5 - 1)).toFixed(4);
   }
 
   return {
     available: true,
     state,
     positionScale,
+    heavyDistribution,
     mktDayRet: +mktDayRet.toFixed(4),
     mktVolRatio20: mktVp.volRatio20,
     mktVolRatio5: mktVp.volRatio5,
     mktRsrs: mktRsrs?.rightSkewScore ?? null,
     rs20,
     rs5,
-    rsRising: Boolean((rs5 != null && rs5 > 0) && (rs20 == null || rs20 > -0.02))
+    rsRising: rs5 > 0 && (rs20 == null || rs20 > -0.02)
   };
 }
 
+/** 上证 sh000001 系统性放量暴跌兜底检测（单日跌幅 <= -2.0% && 量比 >= 1.3 && CLV <= 0.35）。 */
+export function detectShanghaiSystemicCrash(shBars = [], signalDate = '') {
+  if (!Array.isArray(shBars) || !shBars.length || !signalDate) return { available: false, crash: false };
+  let end = shBars.length - 1;
+  while (end >= 0 && shBars[end].date > signalDate) end--;
+  if (end < 20 || shBars[end].date !== signalDate) return { available: false, crash: false };
+  const sub = shBars.slice(Math.max(0, end - 30), end + 1);
+  const last = sub[sub.length - 1];
+  const prev = sub[sub.length - 2];
+  const vp = calcVolumePriceFactors(sub, { strict: true });
+  if (!vp.volReady || !(prev?.close > 0)) return { available: false, crash: false };
+  const dayRet = last.close / prev.close - 1;
+  const crash = dayRet <= -0.02 && vp.volRatio20 >= 1.3 && vp.clv <= 0.35;
+  return { available: true, crash, dayRet: +dayRet.toFixed(4), volRatio20: vp.volRatio20, clv: vp.clv };
+}
+
+/**
+ * 专供第 9 套 atr_vol_trend 使用的风格基准闸门：
+ * 1) 主判据与 RS 使用对应风格基准日 K；
+ * 2) 叠加 sh000001 系统性放量暴跌熔断兜底。
+ */
+export function calcStyleMarketGate(styleBars = [], shBars = [], targetBars = []) {
+  const gate = calcMarketVolumePriceRegime(styleBars, targetBars, { strict: true });
+  const shGate = calcMarketVolumePriceRegime(shBars, targetBars, { strict: true });
+  if (!gate.available || !shGate.available) {
+    return { ...gate, available: false, state: 'unavailable', positionScale: 0, shSystemicCrash: false };
+  }
+  const shCheck = detectShanghaiSystemicCrash(shBars, targetBars.at(-1).date);
+  if (shCheck.crash) return { ...gate, state: 'bear_weak', positionScale: 0, shSystemicCrash: true };
+  if ((shGate.heavyDistribution || (shGate.mktRsrs != null && shGate.mktRsrs <= -0.75)) && gate.state !== 'bear_weak') {
+    if (gate.state === 'bull_expand') return { ...gate, state: 'range_shrink', positionScale: 0.6, shSystemicCrash: false };
+    if (gate.mktDayRet < -0.01) return { ...gate, state: 'bear_weak', positionScale: 0, shSystemicCrash: false };
+  }
+  return { ...gate, shSystemicCrash: false };
+}
+
 /** 实盘绑定和历史回放共享同一窗口及指标输入。 */
-export function prepareDailyStrategyFactors(history, marketDailyBars = []) {
+export function prepareDailyStrategyFactors(history, marketDailyBars = [], styleMarketBars = null) {
   const subBars = history.slice(-120);
   const subCloses = subBars.map(bar => bar.close);
   return {
@@ -184,6 +236,9 @@ export function prepareDailyStrategyFactors(history, marketDailyBars = []) {
     boll: calcBollinger(subCloses, 20, 2), rsi6: calcRSI(subCloses, 6), atr: calcATR(subBars, 14),
     rsrs: calcRSRS(subBars, 18, 60),
     vp: calcVolumePriceFactors(subBars),
-    marketGate: calcMarketVolumePriceRegime(marketDailyBars, subBars)
+    styleVp: Array.isArray(styleMarketBars) ? calcVolumePriceFactors(subBars, { strict: true }) : null,
+    marketGate: calcMarketVolumePriceRegime(marketDailyBars, subBars),
+    realizedVol20: calcRealizedVol20(subBars),
+    styleGate: Array.isArray(styleMarketBars) ? calcStyleMarketGate(styleMarketBars, marketDailyBars, subBars) : null
   };
 }

@@ -561,7 +561,7 @@ test('平盘回测无唯一最优，短区间年化和不足窗口按真实天�
   assert.equal(result.bestStrategyId, null);
   assert.equal(result.historyCoverage.canCompare, true);
   assert.equal(result.historyCoverage.canRank, false);
-  assert.equal(result.results.length, 8);
+  assert.equal(result.results.length, 9);
   assert.ok(result.results.every(r => r.tradeCount === 0 && r.excessReturnPct === 0));
   assert.match(result.diagnosis, /无差异/);
   assert.match(result.diagnosis, /持平/);
@@ -2073,7 +2073,7 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
   const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: (_sandbox, dataStore) => {
     store = dataStore;
     market = marketFor(store, () => now);
-    market.fetchQuoteWithFallback = async () => ({ name: observedName });
+    market.fetchQuoteWithFallback = async () => ({ ...quote(prior, '15:00'), name: observedName });
     market.history.sources = [{ id: 'fixture', bars: async (_context, sym, { limit }) => sym.tencentCode === symbol.tencentCode ? raw.slice(-limit) : [] }];
     return market;
   } });
@@ -2091,7 +2091,8 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
     const run = timeframe => post('/api/backtest/run', { code: '600000', days: 90, timeframe });
     const dailyResult = await run('day');
     assert.equal(dailyResult.status, 200);
-    const dailyVersion = (await dailyResult.json()).historyVersion;
+    const report = await dailyResult.json();
+    const dailyVersion = report.historyVersion;
     assert.ok(dailyVersion);
     assert.equal(await version('day'), dailyVersion);
     observedName = '*ST回测标的';
@@ -2100,6 +2101,30 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
     assert.equal(refusedBind.status, 400);
     assert.match((await refusedBind.json()).error, /ST/);
     observedName = '回测标的';
+    const secondReport = await (await run('day')).json();
+    assert.equal(secondReport.historyVersion, dailyVersion);
+    assert.notEqual(secondReport.bindingRunId, report.bindingRunId);
+    const backtestBinding = { code: '600000', historyVersion: dailyVersion, bindingRunId: report.bindingRunId };
+    const ready = report.results.find(result => result.strategyId === 'rsrs');
+    const unavailable = report.results.find(result => result.strategyId === 'market_vp_trend');
+    assert.ok(ready.bindingToken);
+    assert.ok(unavailable.comparisonUnavailableReason);
+    assert.equal(unavailable.bindingToken, undefined);
+    for (const payload of [
+      { strategy: 'market_vp_trend' },
+      { strategy: 'market_vp_trend', bindingToken: ready.bindingToken },
+      { strategy: 'rsrs' },
+      { strategy: 'rsrs', bindingRunId: secondReport.bindingRunId, bindingToken: ready.bindingToken }
+    ]) {
+      const denied = await post('/api/watchlist/strategy', { ...backtestBinding, ...payload });
+      assert.equal(denied.status, 409);
+      assert.equal((await denied.json()).code, 'backtest_strategy_unavailable');
+    }
+    const acceptedBind = await post('/api/watchlist/strategy', {
+      ...backtestBinding, strategy: 'rsrs', bindingToken: ready.bindingToken
+    });
+    assert.equal(acceptedBind.status, 200);
+    assert.equal((await acceptedBind.json()).preferredStrategy, 'rsrs');
 
     const minuteRows = raw.slice(-21).flatMap(bar => intradayCloseTimes('m60')
       .map(time => ({ ...bar, time, ts: `${bar.date} ${time}`, volume: 25 })));
@@ -2274,6 +2299,19 @@ test('分钟回测零交易不选冠军，预热后仅一个交易日无法比�
     intradayBars: minutesFor(days.slice(-3), 'm15', 3) }), { code: 'insufficient_history' });
 });
 
+test('分钟回测遇到小额派现标记也分段，持仓与净值不跨除权拼接', () => {
+  const days = weekdays(65).map(date => closedBar(date, 10, 400));
+  const ex = 44;
+  const intradayBars = days.flatMap(bar => intradayCloseTimes('m60').map(time => ({ ...bar,
+    time, ts: `${bar.date} ${time}`, volume: 100 })));
+  const adjusted = days.with(ex, { ...days[ex], exRightPreviousDate: days[ex - 1].date, exRightDistribution: '10派0.1元' });
+  const result = compareIntradayStrategies({ symbol, intradayBars, rawDailyBars: days, marketDailyBars: days, dailyBars: adjusted });
+  assert.equal(result.period.endDate.slice(0, 10), days.at(-1).date);
+  assert.equal(result.historyCoverage.selectedBars, (days.length - ex) * 4);
+  assert.ok(result.period.startDate >= days[ex].date);
+  assert.ok(result.diagnosis.includes(`价格口径断点：${days[ex].date}`));
+});
+
 test('回测采集期间休市日或已发布行情改变时拒绝交付旧结果', async () => {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-backtest-input-'));
   const raw = weekdays(161).map(date => closedBar(date));
@@ -2440,6 +2478,13 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.getByText(marker, { exact: false }).first().waitFor();
     assert.equal(await page.locator('[data-radar-fixture]').count(), 0);
     for (const view of ['watchlist', 'signals', 'sandboxes', 'settings', 'backtest']) {
+      if (view === 'backtest') {
+        const decline = page.waitForEvent('dialog').then(dialog => dialog.dismiss());
+        await page.locator('nav [data-view="backtest"]').click();
+        await decline;
+        assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), 'settings');
+        page.once('dialog', dialog => dialog.accept());
+      }
       await page.locator(`nav [data-view="${view}"]`).click();
       assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), view);
       if (view === 'settings') {
@@ -2462,6 +2507,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.deepEqual(await page.locator('#bt-timeframe-select option').evaluateAll(options => options.map(option => option.value)), ['day']);
     await page.locator('#bt-form [name=code]').fill('600123');
     await page.locator('#bt-form [name=initialCapital]').fill('230000');
+    await page.locator('#bt-form .cost-fold summary').click();
     await page.locator('#bt-form [name=commissionWan]').fill('9.5');
     await page.locator('nav [data-view=watchlist]').click();
     await page.locator('nav [data-view=backtest]').click();
@@ -2473,7 +2519,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.locator('nav [data-view=watchlist]').click();
     await page.locator('nav [data-view=backtest]').click();
     for (const name of draftFields) assert.equal(await page.locator(`#bt-form [name=${name}]`).inputValue(), '');
+    await page.locator('[data-bt-tab=factors]').click();
     await page.getByText(advice, { exact: true }).waitFor();
+    const originalBuyThreshold = app.store.settings().buyThreshold;
     app.store.saveSettings({ buyThreshold: 72 });
     await page.getByText(advice, { exact: true }).waitFor({ state: 'detached', timeout: 12_000 });
     await page.locator('nav [data-view=dashboard]').click();
@@ -2481,7 +2529,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.equal(await page.getByText('3300.31', { exact: true }).count(), 0);
     assert.equal(await page.getByText('90%', { exact: true }).count(), 0);
     assert.equal(await page.getByText('8000 亿', { exact: true }).count(), 0);
+    app.store.saveSettings({ buyThreshold: originalBuyThreshold });
     await page.locator('nav [data-view=backtest]').click();
+    await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
     const defaultRun = page.waitForResponse(response => new URL(response.url()).pathname === '/api/backtest/run');
     await page.locator('#bt-form button[type=submit]').click();
@@ -2659,7 +2709,13 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await stale.getByText('本机服务离线，实时行情已暂停', { exact: true }).waitFor();
     await page.unroute(statePath);
     await stale.getByText('8.500', { exact: true }).waitFor({ timeout: 12_000 });
-    await stale.getByRole('button', { name: '清空仓位' }).click();
+    await stale.locator('details.action-menu summary').click();
+    const clearPosition = stale.getByRole('button', { name: '清空仓位' });
+    page.once('dialog', dialog => dialog.dismiss());
+    await clearPosition.click();
+    assert.equal(app.store.watchItem(watch.id).positionStatus, 'holding');
+    page.once('dialog', dialog => dialog.accept());
+    await clearPosition.click();
     await stale.getByRole('button', { name: '标记买入' }).waitFor();
     assert.equal(await stale.getByRole('button', { name: '建仓', exact: true }).count(), 0);
     await page.locator('nav [data-view="dashboard"]').click();
@@ -2673,6 +2729,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.getByText(/请在 Chrome 窗口完成验证/).waitFor();
     assert.equal(verificationOpened, 1);
     await page.locator('#btn-go-radar').click();
+    assert.equal(await page.locator('[data-bt-tab=rotation]').getAttribute('aria-selected'), 'true');
+    await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
     await page.locator('#bt-form button[type=submit]').click();
     await page.getByText(/回测完成：回测验证/).waitFor();

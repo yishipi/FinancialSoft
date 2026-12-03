@@ -28,9 +28,10 @@ export function computePerformanceStats(curve, trades, initialCapital) {
   const inSampleEnd = split.day ?? split.date;
   const end = daily.at(-1);
   const totalReturnPct = returnPct(end.equity, initialCapital);
-  const benchmarkReturnPct = returnPct(end.benchmark, initialCapital);
+  const validBench = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  const benchmarkReturnPct = validBench(end.benchmark) ? returnPct(end.benchmark, initialCapital) : null;
   const isReturnPct = returnPct(split.equity, initialCapital);
-  const isBenchmarkPct = returnPct(split.benchmark, initialCapital);
+  const isBenchmarkPct = validBench(split.benchmark) ? returnPct(split.benchmark, initialCapital) : null;
 
   let peak = initialCapital;
   let maxDrawdown = 0;
@@ -56,15 +57,16 @@ export function computePerformanceStats(curve, trades, initialCapital) {
     finalEquity: +end.equity.toFixed(2),
     totalReturnPct: +totalReturnPct.toFixed(2),
     annualReturnPct: annualizedReturn(end.equity, initialCapital, daily.length),
-    benchmarkReturnPct: +benchmarkReturnPct.toFixed(2),
-    excessReturnPct: +(totalReturnPct - benchmarkReturnPct).toFixed(2),
+    benchmarkReturnPct: benchmarkReturnPct == null ? null : +benchmarkReturnPct.toFixed(2),
+    excessReturnPct: benchmarkReturnPct == null ? null : +(totalReturnPct - benchmarkReturnPct).toFixed(2),
     isReturnPct: +isReturnPct.toFixed(2),
-    isBenchmarkPct: +isBenchmarkPct.toFixed(2),
-    isExcessReturnPct: +(isReturnPct - isBenchmarkPct).toFixed(2),
+    isBenchmarkPct: isBenchmarkPct == null ? null : +isBenchmarkPct.toFixed(2),
+    isExcessReturnPct: isBenchmarkPct == null ? null : +(isReturnPct - isBenchmarkPct).toFixed(2),
     isMaxDrawdownPct: +(isMaxDrawdown * 100).toFixed(2),
     isSharpe: annualSharpe(dailyReturns.slice(0, inSampleDays)),
     oosReturnPct: +returnPct(end.equity, split.equity).toFixed(2),
-    oosBenchmarkPct: +returnPct(end.benchmark, split.benchmark).toFixed(2),
+    oosBenchmarkPct: validBench(end.benchmark) && validBench(split.benchmark)
+      ? +returnPct(end.benchmark, split.benchmark).toFixed(2) : null,
     maxDrawdownPct: +(maxDrawdown * 100).toFixed(2),
     sharpe: annualSharpe(dailyReturns),
     tradeCount: trades.length,
@@ -98,23 +100,34 @@ function annualSharpe(returns) {
 }
 
 /** 保留曲线首尾，输出时统一将货币值保留两位小数。 */
-export function downsampleCurve(curve, maxPoints = 120) {
+export function downsampleCurve(curve, maxPoints = 120, keepDate = '') {
   const points = curve.length <= maxPoints ? curve : Array.from({ length: maxPoints }, (_, i) =>
     curve[Math.round(i * (curve.length - 1) / (maxPoints - 1))]
   );
-  return points.map(point => ({ ...point, equity: +point.equity.toFixed(2), benchmark: +point.benchmark.toFixed(2) }));
+  const boundary = keepDate && !points.some(point => point.date === keepDate)
+    ? curve.find(point => point.date === keepDate) : null;
+  if (boundary && points.length > 2) {
+    const next = points.findIndex(point => point.date > boundary.date);
+    points[next === points.length - 1 ? next - 1 : next] = boundary;
+  }
+  return points.map(point => ({
+    ...point,
+    equity: +point.equity.toFixed(2),
+    benchmark: point.benchmark == null ? null : +point.benchmark.toFixed(2),
+    ...(Object.hasOwn(point, 'equalWeight') ? { equalWeight: point.equalWeight == null ? null : +point.equalWeight.toFixed(2) } : {})
+  }));
 }
-/** 连续原始价格区间的全收益买入持有基准，初值为 1（支持按核验除权事件计入现金分红与送转）。 */
+/** 买入后持有份额及收到的现金，按收盘价计值，分红留作现金。 */
 export function buyAndHoldSeries(bars, corporateActions = null) {
   if (!corporateActions?.size) return bars.map(bar => bar.close / bars[0].close);
-  const nav = [1];
-  for (let i = 1; i < bars.length; i++) {
-    const prevClose = bars[i - 1].close;
-    const event = corporateActions.get(bars[i].date);
-    const factor = prevClose > 0
-      ? (event ? (bars[i].close * event.splitRatio + event.dividend) / prevClose : bars[i].close / prevClose)
-      : 1;
-    nav.push(nav[i - 1] * factor);
-  }
-  return nav;
+  let shares = 1;
+  let cash = 0;
+  return bars.map((bar, index) => {
+    const event = index > 0 ? corporateActions.get(bar.date) : null;
+    if (event) {
+      cash += shares * event.dividend;
+      shares *= event.splitRatio;
+    }
+    return (bar.close * shares + cash) / bars[0].close;
+  });
 }

@@ -1,5 +1,6 @@
 from datetime import date, datetime
 import asyncio
+import json
 from urllib.parse import parse_qs
 
 import httpx
@@ -150,6 +151,23 @@ def test_short_or_invalid_raw_history_switches_to_an_independent_vendor():
         assert seen == ["proxy.finance.qq.com", "ifzq.gtimg.cn", "quotes.sina.cn"]
         assert result["upstreamVendor"] == result["data"]["upstreamVendor"] == "sina"
         assert result["data"]["bars"][0]["volume"] == 120
+
+
+@pytest.mark.parametrize("vendor", ["sina", "auto"])
+def test_sina_daily_pads_for_later_sessions_and_returns_only_through(vendor):
+    def upstream(request):
+        if request.url.host != "quotes.sina.cn":
+            return httpx.Response(502)
+        assert request.url.params["datalen"] == "3"
+        return sina_bars([[day, *BAR[1:]] for day in ("2026-11-27", "2026-11-30", "2026-12-01")])
+
+    with client(upstream, now="2026-12-01T16:00:00+08:00") as api:
+        response = api.get(f"/v1/kline/daily?symbol=sh000001&provider={vendor}&limit=2&through=2026-11-30")
+        assert response.status_code == 200
+        result = response.json()["data"]
+        assert result["upstreamVendor"] == "sina"
+        assert result["lastBarDate"] == "2026-11-30"
+        assert [bar["date"] for bar in result["bars"]] == ["2026-11-27", "2026-11-30"]
 
 
 def test_beijing_unadjusted_history_keeps_market_and_empty_adjustment_parameter():
@@ -581,10 +599,15 @@ def test_sohu_daily_anchors_the_window_to_historical_through():
     def upstream(request):
         assert request.url.params["end"] == "20250630"
         assert request.url.params["start"] == "20250302"
-        return httpx.Response(200, json=[{
-            "code": "cn_600519", "status": 0,
+        assert {key: request.url.params[key] for key in ("stat", "order", "period", "rt")} == {
+            "stat": "0", "order": "A", "period": "d", "rt": "json",
+        }
+        payload = [{
+            "code": "cn_600519", "status": 0, "stat": ["股价统计"],
             "hq": [[day, "10", "10.1", "0.1", "1%", "9.9", "10.2", "1000"] for day in ("2025-06-27", "2025-06-30")],
-        }])
+        }]
+        return httpx.Response(200, headers={"Content-Type": "application/json; charset=GBK"},
+                              content=json.dumps(payload, ensure_ascii=False).encode("gbk"))
 
     with client(upstream) as api:
         response = api.get("/v1/kline/daily?symbol=sh600519&provider=sohu&limit=10&through=2025-06-30")
@@ -603,6 +626,21 @@ def test_tencent_daily_sends_the_historical_cutoff(mode):
         response = api.get(f"/v1/kline/daily?symbol=sh600519&provider=tencent&mode={mode}&limit=10&through=2025-06-30")
         assert response.status_code == 200
         assert response.json()["data"]["lastBarDate"] == "2025-06-30"
+
+
+def test_eastmoney_daily_rejects_data_after_requested_through():
+    def upstream(request):
+        assert request.url.params["end"] == "20250630"
+        assert request.url.params["lmt"] == "2"
+        return httpx.Response(200, json={"data": {"code": "600519", "market": 1,
+            "klines": ["2025-06-27,10,10,10,10,1000", "2025-06-30,10,10,10,10,1000",
+                       "2025-07-01,10,10,10,10,1000"]}})
+
+    with client(upstream) as api:
+        response = api.get("/v1/kline/daily?symbol=sh600519&provider=eastmoney&limit=2&through=2025-06-30")
+        assert response.status_code == 502
+        health = api.get("/v1/health").json()["data"]["providers"]["eastmoney"]["capabilities"]["daily:raw"]
+        assert health["ready"] is False
 
 
 def test_intraday_kline_validates_session_and_falls_back_to_sina():
@@ -920,12 +958,15 @@ def test_beijing_announcements_never_query_cninfo_and_exright_marker_is_kept():
         if request.url.host == "np-anotice-stock.eastmoney.com":
             return httpx.Response(200, json={"data": {"list": None}})
         assert request.url.host != "www.cninfo.com.cn"
-        return tencent_bars("sh689009", qfqday=[[*BAR, {"cqr": BAR[0], "djr": "2026-11-27"}]])
+        return tencent_bars("sh689009", qfqday=[[*BAR, {
+            "cqr": BAR[0], "djr": "2026-11-27", "FHcontent": "10派2.5元送1股转2股",
+        }]])
 
     with client(upstream) as api:
         assert api.get("/v1/announcements?symbol=bj920002").status_code == 502
         bars = api.get("/v1/kline/daily?symbol=sh689009&mode=qfq&provider=tencent").json()["data"]["bars"]
         assert bars[0]["exRightPreviousDate"] == "2026-11-27"
+        assert bars[0]["exRightDistribution"] == "10派2.5元送1股转2股"
 
 
 def test_overview_does_not_aggregate_single_stale_market_or_cache_stale_result():

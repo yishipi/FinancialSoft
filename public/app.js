@@ -2,8 +2,10 @@ import { api as request, bootstrapSession } from './api.js';
 import { createDialogs } from './dialogs.js';
 import { esc } from './format.js';
 import { renderDashboard } from './views/dashboard.js';
+import { currentWatchSignal, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
 import { renderWatchlist } from './views/watchlist.js';
-import { readBacktestParams, renderBacktest } from './views/backtest.js';
+import { backtestBusy, invalidateAtrBacktest, readBacktestParams, renderBacktest, renderBacktestMatrix } from './views/backtest.js';
+import { destroyActiveCharts } from './components/klineChart.js';
 import { renderSignals } from './views/signals.js';
 import { renderSandboxes } from './views/sandboxes.js';
 import { renderSettings } from './views/settings.js';
@@ -12,6 +14,11 @@ const workspace = document.getElementById('workspace');
 const connection = document.querySelector('.connection');
 const connectionText = document.getElementById('connection-text');
 const notice = document.getElementById('notice');
+const noticeClose = document.createElement('button');
+noticeClose.type = 'button';
+noticeClose.className = 'notice-close';
+noticeClose.setAttribute('aria-label', '关闭提示');
+const floatingTip = document.getElementById('floating-tip');
 const editor = document.getElementById('editor');
 const editorForm = document.getElementById('editor-form');
 const editorTitle = document.getElementById('editor-title');
@@ -21,6 +28,13 @@ const editorError = document.getElementById('editor-error');
 const state = {
   view: 'dashboard',
   signalFilter: 'all',
+  watchFilter: 'all',
+  watchSort: 'default',
+  backtestTab: 'single',
+  settingsDirty: false,
+  settingsEditRevision: 0,
+  dailyReviewDate: '',
+  dailyReviewDetail: null,
   data: null,
   offline: false,
   sessionExpired: false,
@@ -31,22 +45,114 @@ const state = {
   backtestResult: null,
   selectedBacktestStrategy: '',
   backtestRunning: false,
+  rotationResult: null,
+  rotationRunning: false,
+  rotationDays: 300,
+  rotationParams: { days: 300, initialCapital: '', commissionWan: '', minCommission: '', slippagePct: '' },
+  pendingAutoBacktest: false,
+  pendingBacktestFocus: false,
+  backtestSort: { key: 'default', dir: 'desc' },
+  batchBacktest: {
+    batchId: 0,
+    running: false,
+    cancelled: false,
+    total: 0,
+    done: 0,
+    currentName: '',
+    params: null,
+    highlightMode: 'best',
+    updatedAt: null,
+    rows: []
+  },
+  matrixParams: { days: 300, initialCapital: '', commissionWan: '', minCommission: '', slippagePct: '' },
+  backtestVersionsUnavailable: false,
   backtestParams: {
     code: null,
     timeframe: 'day',
     days: 300,
     initialCapital: 100000,
-    commissionWan: 2.5,
-    slippagePct: 0.1
+    commissionWan: '',
+    minCommission: '',
+    slippagePct: ''
   }
 };
 
 let noticeTimer;
+let noticeDuration = 4200;
 let refreshSequence = 0;
 let dialogHealthSequence = 0;
 let renderedView;
 let lastRenderedBacktestHealth = null;
+let activeTipTarget = null;
+let pinnedTip = false;
+let backtestVersionSequence = 0;
+const pendingActions = new Map();
 const expandedDetails = new Set();
+
+function hideFloatingTip() {
+  activeTipTarget = null;
+  pinnedTip = false;
+  if (floatingTip) floatingTip.hidden = true;
+}
+
+function showFloatingTip(target) {
+  if (!floatingTip || !target?.dataset?.tip) return;
+  activeTipTarget = target;
+  floatingTip.textContent = target.dataset.tip;
+  floatingTip.hidden = false;
+  const rect = target.getBoundingClientRect();
+  const tipRect = floatingTip.getBoundingClientRect();
+  const margin = 10;
+  let left = rect.left + rect.width / 2 - tipRect.width / 2;
+  left = Math.max(margin, Math.min(window.innerWidth - tipRect.width - margin, left));
+  let top = rect.top - tipRect.height - 8;
+  if (top < margin) top = rect.bottom + 8;
+  if (top + tipRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - tipRect.height - margin);
+  }
+  floatingTip.style.left = `${Math.round(left)}px`;
+  floatingTip.style.top = `${Math.round(top)}px`;
+}
+
+document.addEventListener('mouseover', event => {
+  const tip = event.target?.closest?.('[data-tip]');
+  if (tip && !pinnedTip) showFloatingTip(tip);
+});
+document.addEventListener('mouseout', event => {
+  if (!activeTipTarget || pinnedTip || activeTipTarget === document.activeElement) return;
+  const related = event.relatedTarget?.closest?.('[data-tip]');
+  if (related !== activeTipTarget) hideFloatingTip();
+});
+document.addEventListener('focusin', event => {
+  const tip = event.target?.closest?.('[data-tip]');
+  if (tip && !pinnedTip) showFloatingTip(tip);
+});
+document.addEventListener('focusout', event => {
+  if (!pinnedTip && activeTipTarget && event.target?.closest?.('[data-tip]') === activeTipTarget) hideFloatingTip();
+});
+document.addEventListener('click', event => {
+  const tip = event.target?.closest?.('.info-tip');
+  if (!tip) {
+    if (pinnedTip) hideFloatingTip();
+    return;
+  }
+  event.stopPropagation();
+  event.preventDefault();
+  if (pinnedTip && activeTipTarget === tip) hideFloatingTip();
+  else {
+    showFloatingTip(tip);
+    pinnedTip = true;
+  }
+}, true);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') hideFloatingTip();
+  if ((event.key === 'Enter' || event.key === ' ') && event.target?.matches?.('.info-tip')) {
+    event.preventDefault();
+    event.target.click();
+  }
+});
+window.addEventListener('scroll', hideFloatingTip, true);
+window.addEventListener('resize', hideFloatingTip);
 
 function updateConnectionText(data) {
   const sc = data.scanner;
@@ -57,11 +163,17 @@ function updateConnectionText(data) {
     : `${sc.enabled ? '自动扫描已开启' : '自动扫描已暂停'} · ${sc.session.label}${modeTag}`;
 }
 
-function backtestHealthKey(data) {
+const isBacktestView = view => view === 'backtest' || view === 'matrix';
+
+/** 两个回测视图只在影响各自内容的状态变化时响应后台轮询。 */
+function backtestHealthKey(data, view) {
+  const watchlist = data?.watchlist?.map(item =>
+    [item.secid, item.id, item.name, item.enabled, item.decisionRevision, item.preferredStrategy, item.benchmarkCode, item.positionStatus, item.stopStage]);
+  if (view === 'matrix') return JSON.stringify([watchlist, state.backtestRunning, data?.settings?.tradingCosts]);
   return JSON.stringify([data?.scanner.marketDataError, data?.scanner.marketDecisionError, data?.scanner.targetDataErrors,
     data?.scanner.radarError, data?.currentMarketSignal?.capturedAt, data?.radar?.capturedAt, data?.radar?.rankedCount,
     data?.latestSignals?.[state.shortTermTargetKey]?.capturedAt,
-    data?.watchlist?.map(item => [item.secid, item.id, item.name, item.enabled, item.decisionRevision, item.preferredStrategy])]);
+    watchlist, data?.settings?.tradingCosts]);
 }
 
 /** 所有视图和弹窗共享授权失效处理。 */
@@ -81,34 +193,128 @@ async function api(...args) {
 function notify(message, isError = false) {
   clearTimeout(noticeTimer);
   notice.textContent = message;
+  if (isError) notice.append(noticeClose);
   notice.className = `notice${isError ? ' error' : ''}`;
   notice.hidden = false;
-  noticeTimer = setTimeout(() => { notice.hidden = true; }, 4200);
+  noticeDuration = isError ? 10_000 : 4200;
+  if (!notice.matches(':hover, :focus-within')) noticeTimer = setTimeout(() => { notice.hidden = true; }, noticeDuration);
+}
+notice.onclick = () => {
+  clearTimeout(noticeTimer);
+  notice.hidden = true;
+};
+const suspendNoticeTimer = () => clearTimeout(noticeTimer);
+const resumeNoticeTimer = () => {
+  if (!notice.hidden && !notice.matches(':hover, :focus-within')) {
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { notice.hidden = true; }, Math.min(noticeDuration, 3500));
+  }
+};
+notice.addEventListener('mouseenter', suspendNoticeTimer);
+notice.addEventListener('focusin', suspendNoticeTimer);
+notice.addEventListener('mouseleave', resumeNoticeTimer);
+notice.addEventListener('focusout', () => queueMicrotask(resumeNoticeTimer));
+
+/** 更新侧边栏状态角标（复用现有 /api/state，零额外请求）。 */
+function updateNavBadges(data) {
+  const setBadge = (key, text, cls = '') => {
+    const el = document.querySelector(`[data-nav-badge="${key}"]`);
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = String(text);
+    el.className = `nav-badge${cls ? ` ${cls}` : ''}`;
+  };
+  if (!data || state.offline) {
+    setBadge('watchlist', '');
+    setBadge('signals', '');
+    setBadge('sandboxes', '');
+    return;
+  }
+  const options = { scanner: data.scanner ?? {} };
+  const items = data.watchlist ?? [];
+  const issues = items.filter(item => hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
+  setBadge('watchlist', issues > 0 ? issues : '', 'warn');
+
+  const today = data.scanner?.session?.time?.dateStr ?? data.dailyReview?.today;
+  const targets = items.map(item => {
+    const signal = data.latestSignals?.[item.secid];
+    return watchSignalPauseReason(item, signal, options) ? null : currentWatchSignal(item, signal);
+  });
+  const actionableToday = new Set([...targets, data.currentMarketSignal].filter(s => {
+    const capturedAt = Date.parse(s?.capturedAt);
+    return Number.isFinite(capturedAt) && s.levels?.quoteDate === today &&
+      new Date(capturedAt + 8 * 3600_000).toISOString().slice(0, 10) === today &&
+      ['buy', 'strong_buy', 'sell', 'strong_sell'].includes(s.action);
+  }).map(s => s.targetKey)).size;
+  setBadge('signals', actionableToday > 0 ? actionableToday : '', 'info');
+
+  const sandboxWarn = Boolean(data.scanner?.verificationRequired || data.marketGateway?.circuitOpen ||
+    (data.marketGateway && data.marketGateway.mode !== 'sandbox' && !data.marketGateway.ready) ||
+    data.sandboxStates?.some(s => s.lastError) || data.sandboxes?.some(s => s.lastStatus === 'error'));
+  setBadge('sandboxes', sandboxWarn ? '!' : '', sandboxWarn ? '' : '');
+}
+
+/** 跨页面一键跳转到回测页并自动回测指定标的。 */
+function openBacktest(item, { autoRun = true, focusRebuild = false } = {}) {
+  if (!item) return;
+  const code = item.market && item.code ? `${item.market}${item.code}` : String(item.code || '').trim();
+  if (!code) return;
+  saveBacktestDraft();
+  if (item.secid) state.shortTermTargetKey = item.secid;
+  state.backtestTab = 'single';
+  state.backtestParams = { ...state.backtestParams, code, timeframe: 'day' };
+  const blocked = backtestBusy(state) || state.offline;
+  state.pendingAutoBacktest = Boolean(autoRun && !blocked);
+  state.pendingBacktestFocus = focusRebuild;
+  if (autoRun && blocked) notify('已填入标的代码，行情恢复或当前任务完成后可手动回测');
+  if (state.view === 'backtest') {
+    render();
+  } else {
+    navigate('backtest');
+  }
 }
 
 const views = {
   dashboard: renderDashboard,
   watchlist: renderWatchlist,
   backtest: renderBacktest,
+  matrix: renderBacktestMatrix,
   signals: renderSignals,
   sandboxes: renderSandboxes,
   settings: renderSettings
 };
 const dialogs = createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel });
-const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, promptMarketVerification, ...dialogs };
+const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, openBacktest, promptMarketVerification, saveBacktestDraft, ...dialogs };
+
+function saveBacktestDraft() {
+  const form = document.getElementById('bt-form');
+  if (form) state.backtestParams = readBacktestParams(form);
+  const rotForm = document.getElementById('rot-form');
+  if (rotForm) state.rotationParams = readBacktestParams(rotForm);
+  const matrixForm = document.getElementById('matrix-form');
+  if (matrixForm) state.matrixParams = readBacktestParams(matrixForm);
+}
 
 /** 已缓存的账本可以继续查看，断线会撤下实时行情并保留回测表单。 */
-async function refresh(silent = false, healthOnly = false, savedSettingsForm = null) {
+async function refresh(silent = false, healthOnly = false, savedSettings = null) {
   if (state.sessionExpired) return;
   const sequence = ++refreshSequence;
   try {
-    const data = await api('/api/state', undefined, { signal: AbortSignal.timeout(6000) });
+    const reviewQuery = state.dailyReviewDate
+      ? `?reviewDate=${encodeURIComponent(state.dailyReviewDate)}` : '';
+    const data = await api(`/api/state${reviewQuery}`, undefined, { signal: AbortSignal.timeout(6000) });
     if (sequence !== refreshSequence || state.sessionExpired) return;
     const wasOffline = state.offline;
     state.data = data;
     state.offline = false;
     connection.classList.add('online');
     updateConnectionText(state.data);
+    updateNavBadges(state.data);
     if (editor.open) {
       dialogs.checkPositionPrefill(state.data);
       return;
@@ -117,13 +323,12 @@ async function refresh(silent = false, healthOnly = false, savedSettingsForm = n
     if (sequence !== refreshSequence || state.sessionExpired || editor.open) return;
     const wasRefreshingView = state.refreshingView;
     state.refreshingView = false;
-    if (healthOnly && state.view === 'backtest' && !invalidated) {
-      if (renderedView === 'backtest' && !wasRefreshingView && !state.renderedOffline && !wasOffline &&
-          lastRenderedBacktestHealth === backtestHealthKey(state.data)) return;
+    if (healthOnly && isBacktestView(state.view) && !invalidated) {
+      if (renderedView === state.view && !wasRefreshingView && !state.renderedOffline && !wasOffline &&
+          lastRenderedBacktestHealth === backtestHealthKey(state.data, state.view)) return;
     }
-    const form = document.getElementById('bt-form');
-    if (form) state.backtestParams = readBacktestParams(form);
-    render({ refreshSettings: savedSettingsForm?.isConnected === true });
+    saveBacktestDraft();
+    render({ refreshSettings: savedSettings?.form?.isConnected === true && savedSettings.revision === state.settingsEditRevision });
   } catch (error) {
     if (sequence !== refreshSequence || state.sessionExpired) return;
     noteConnectionFailure(error);
@@ -135,8 +340,7 @@ async function refresh(silent = false, healthOnly = false, savedSettingsForm = n
     state.refreshingView = false;
     if (state.data || state.sessionExpired) {
       if (!needsRender) return;
-      const form = document.getElementById('bt-form');
-      if (form) state.backtestParams = readBacktestParams(form);
+      saveBacktestDraft();
       render();
     } else if (!silent) {
       workspace.setAttribute('aria-busy', 'false');
@@ -152,6 +356,7 @@ function noteConnectionFailure(error) {
   connection.classList.remove('online');
   connectionText.textContent = state.sessionExpired ? '控制台授权已失效'
     : error.code === 'invalid_config_file' ? error.message : '未连接本机服务';
+  updateNavBadges(null);
 }
 
 /** 弹窗只更新连接和预填价状态，轮询期间保留所有表单输入。 */
@@ -173,30 +378,105 @@ async function refreshDialogHealth() {
   }
 }
 
-/** 清除已变化或失效的日线、分钟回测，并保留正编辑的输入。 */
+/** 共用后端版本判据核验当前详情与所有可绑定的矩阵行。 */
 async function refreshBacktestVersion(rerender = true) {
+  const sequence = ++backtestVersionSequence;
+  const watchIds = new Set(state.data?.watchlist.map(item => item.id));
+  const batch = state.batchBacktest;
+  const rows = batch.rows.filter(row => watchIds.has(row.watchId));
+  let changed = rows.length !== batch.rows.length;
+  if (changed) batch.rows = rows;
   const result = state.backtestResult;
-  if (state.offline || !result?.historyVersion || state.backtestRunning) return;
-  const query = new URLSearchParams({ code: `${result.symbol.market}${result.symbol.code}`, timeframe: result.timeframe || 'day' });
-  const version = await api(`/api/backtest/version?${query}`, undefined, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-  if (!version || state.backtestRunning || state.backtestResult !== result || version.historyVersion === result.historyVersion) return;
-  const form = document.getElementById('bt-form');
-  if (form) state.backtestParams = readBacktestParams(form);
+  const checks = new Map();
+  const add = (data, row = null) => {
+    if (!data?.historyVersion) return;
+    const timeframe = data.timeframe || 'day';
+    const code = data.symbol.market + data.symbol.code;
+    if (!checks.has(timeframe)) checks.set(timeframe, []);
+    checks.get(timeframe).push({ data, row, code });
+  };
+  if (result?.watchId && !watchIds.has(result.watchId)) {
+    clearBacktestResult();
+    changed = true;
+  } else if (!state.backtestRunning) add(result);
+  for (const row of rows) if (!row.stale) add(row.data, row);
+  if (!state.offline && checks.size) {
+    const versions = new Map();
+    const styleVersions = new Map();
+    try {
+      const requests = [];
+      for (const [timeframe, items] of checks) {
+        const codes = [...new Set(items.map(item => item.code))];
+        for (let start = 0; start < codes.length; start += 60) {
+          const group = codes.slice(start, start + 60);
+          const query = new URLSearchParams({ timeframe });
+          for (const code of group) query.append('code', code);
+          requests.push(api(`/api/backtest/version?${query}`, undefined, { signal: AbortSignal.timeout(5000) }).then(data => {
+            for (const code of group) {
+              versions.set(timeframe + ':' + code, group.length === 1 ? data.historyVersion : data.versions[code]);
+              styleVersions.set(timeframe + ':' + code, group.length === 1 ? data.styleHistoryVersion : data.styleVersions?.[code]);
+            }
+          }));
+        }
+      }
+      await Promise.all(requests);
+    } catch {
+      if (sequence !== backtestVersionSequence) return changed;
+      changed ||= !state.backtestVersionsUnavailable;
+      state.backtestVersionsUnavailable = true;
+      if (changed && rerender) { saveBacktestDraft(); render(); }
+      return changed;
+    }
+    if (sequence !== backtestVersionSequence) return changed;
+    changed ||= state.backtestVersionsUnavailable;
+    state.backtestVersionsUnavailable = false;
+    for (const [timeframe, items] of checks) {
+      for (const { data, row, code } of items) {
+        if (versions.get(timeframe + ':' + code) !== data.historyVersion) {
+          if (row && batch.rows.includes(row)) {
+            row.stale = true;
+            changed = true;
+          } else if (!row && !state.backtestRunning && state.backtestResult === data) {
+            clearBacktestResult();
+            changed = true;
+            notify('行情已更新或失效，请重新运行回测');
+          }
+          continue;
+        }
+        // 仅风格基准版本变化时，只撤销第 9 套 atr_vol_trend 的绑定资格，保留原 8 套仍有效的绑定资格
+        if (timeframe === 'day' && data.styleHistoryVersion &&
+            styleVersions.get(timeframe + ':' + code) !== data.styleHistoryVersion) {
+          invalidateAtrBacktest(data);
+          if (row) row.atrStale = true;
+          changed = true;
+        }
+      }
+    }
+  } else if (!checks.size && state.backtestVersionsUnavailable) {
+    state.backtestVersionsUnavailable = false;
+    changed = true;
+  }
+  if (changed && rerender) { saveBacktestDraft(); render(); }
+  return changed;
+}
+
+function clearBacktestResult() {
   state.backtestResult = null;
   state.selectedBacktestStrategy = '';
-  notify('行情已更新或失效，请重新运行回测');
-  if (rerender) render();
-  return true;
 }
 
 function applyDynamicStyles() {
-  workspace.querySelectorAll('.bar-fill[data-width]').forEach(el => {
+  workspace.querySelectorAll('.bar-fill[data-width], .matrix-progress-fill[data-width]').forEach(el => {
     const pct = Math.max(0, Math.min(100, Number(el.dataset.width) || 0));
     el.style.width = `${pct}%`;
   });
 }
 
 function render({ refreshSettings = false } = {}) {
+  if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
+  const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;
+  hideFloatingTip();
+  destroyActiveCharts();
   workspace.setAttribute('aria-busy', 'false');
   document.querySelectorAll('nav button').forEach(btn => {
     if (btn.dataset.view === state.view) btn.setAttribute('aria-current', 'page');
@@ -214,38 +494,75 @@ function render({ refreshSettings = false } = {}) {
     return;
   }
   if (!state.data) return;
-  if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings) return;
   renderedView = state.view;
   state.renderedOffline = state.offline;
   views[state.view]?.(viewContext);
-  lastRenderedBacktestHealth = state.view === 'backtest' ? backtestHealthKey(state.data) : null;
+  lastRenderedBacktestHealth = isBacktestView(state.view) ? backtestHealthKey(state.data, state.view) : null;
   workspace.querySelectorAll('details[data-detail-id]').forEach(details => {
     details.open = expandedDetails.has(details.dataset.detailId);
   });
   applyDynamicStyles();
+  for (const action of pendingActions.values()) applyPendingControl(action);
+  if (pinnedLabel) {
+    const target = [...workspace.querySelectorAll('.info-tip')].find(el => el.getAttribute('aria-label') === pinnedLabel);
+    if (target) {
+      showFloatingTip(target);
+      pinnedTip = true;
+    }
+  }
 }
 
-/** 操作成功通常同步页面，配置探测期间保留表单草稿。 */
-async function runAction(path, body, okMsg, { refreshAfter = true } = {}) {
-  const settingsForm = path === '/api/settings/save' ? workspace.querySelector('form') : null;
+function pendingControlSelector(control) {
+  if (!control) return '';
+  if (control.id) return '#' + CSS.escape(control.id);
+  const attrs = [...control.attributes].filter(attr => attr.name.startsWith('data-'));
+  return attrs.length ? control.tagName.toLowerCase() + attrs.map(({ name, value }) =>
+    `[${CSS.escape(name)}="${CSS.escape(value)}"]`).join('') : '';
+}
+
+function applyPendingControl(action, initial = null) {
+  const control = initial ?? (action.selector && workspace.querySelector(action.selector));
+  if (!control || action.controls.has(control)) return;
+  for (const previous of action.controls.keys()) if (!previous.isConnected) action.controls.delete(previous);
+  const text = control.tagName === 'BUTTON' ? control.textContent : null;
+  action.controls.set(control, { disabled: control.disabled, text });
+  control.disabled = true;
+  if (text !== null && action.busyText) control.textContent = action.busyText;
+}
+
+/** 操作成功通常同步页面，配置探测期间保留表单草稿，并提供按钮防连点与处理态。 */
+async function runAction(path, body, okMsg, { refreshAfter = true, button = null, busyText = '处理中…' } = {}) {
+  const key = JSON.stringify([path, body?.id || body?.code || body?.channel || '']);
+  if (button?.disabled || pendingActions.has(key)) return false;
+  const savedSettings = path === '/api/settings/save'
+    ? { form: workspace.querySelector('#settings-form'), revision: state.settingsEditRevision } : null;
+  const action = { selector: pendingControlSelector(button), controls: new Map(), busyText };
+  pendingActions.set(key, action);
+  applyPendingControl(action, button);
   try {
     const result = await api(path, body);
     const paused = result?.levels?.dataPausedReason || result?.errors?.[0]?.error;
-    notify(typeof okMsg === 'function' ? okMsg(result) : paused || okMsg, Boolean(paused));
+    const message = typeof okMsg === 'function' ? okMsg(result) : paused || okMsg;
+    notify(message?.text ?? message, Boolean(paused || message?.isError));
     if (result?.levels?.verificationRequired || result?.errors?.some?.(item => item.verificationRequired)) {
       await promptMarketVerification();
     }
-    if (refreshAfter) await refresh(true, false, settingsForm);
+    if (refreshAfter) await refresh(true, false, savedSettings);
+    return true;
   } catch (error) {
-    if (error.status === 401) return;
+    if (error.status === 401) return false;
     notify(error.message, true);
     if (error.code === 'market_verification_required') await promptMarketVerification();
-    if (refreshAfter && ['watch_revision_changed', 'data_unavailable', 'market_verification_required', 'scorecard_history_changed']
-      .includes(error.code)) await refresh(true);
-    if (error.code === 'backtest_history_changed' && state.backtestResult?.historyVersion === body.historyVersion) {
-      state.backtestResult = null;
-      state.selectedBacktestStrategy = '';
-      render();
+    if (refreshAfter && (['watch_revision_changed', 'data_unavailable', 'market_verification_required', 'scorecard_history_changed', 'not_found']
+      .includes(error.code) || (path === '/api/review/daily/push' && error.code === 'notify_failed'))) await refresh(true);
+    if (error.code === 'backtest_history_changed') await refreshBacktestVersion(true);
+    return false;
+  } finally {
+    pendingActions.delete(key);
+    for (const [control, prior] of action.controls) {
+      if (!control.isConnected) continue;
+      control.disabled = prior.disabled;
+      if (prior.text !== null) control.textContent = prior.text;
     }
   }
 }
@@ -269,17 +586,27 @@ function strategyLabel(id) {
 /** 从设置页离开后，所有实时视图共用同一次行情核验。 */
 function navigate(view) {
   if (state.view === view) return;
-  const backtestForm = state.view === 'backtest' && document.getElementById('bt-form');
-  if (backtestForm) state.backtestParams = readBacktestParams(backtestForm);
+  if (state.view === 'settings' && state.settingsDirty) {
+    if (!confirm('系统设置尚未保存，确认离开并放弃未保存的修改？')) return;
+    state.settingsDirty = false;
+  }
+  saveBacktestDraft();
+  if (view !== 'backtest') {
+    state.pendingAutoBacktest = false;
+    state.pendingBacktestFocus = false;
+  }
   const fromSettings = state.view === 'settings';
   const alreadyRefreshing = state.refreshingView;
   state.view = view;
+  if (isBacktestView(view) && (state.batchBacktest.rows.length || state.backtestResult)) {
+    state.backtestVersionsUnavailable = true;
+  }
   if (view === 'settings') ++refreshSequence;
   state.refreshingView = view !== 'settings' && !state.sessionExpired && (fromSettings || alreadyRefreshing);
   render();
   if (state.refreshingView) {
     if (!alreadyRefreshing) void refresh();
-  } else if (view === 'backtest') {
+  } else if (isBacktestView(view)) {
     void refreshBacktestVersion();
   }
 }
@@ -338,8 +665,7 @@ editorForm.onsubmit = async event => {
         return;
       }
       if (state.view === 'settings') return;
-      if (state.view === 'backtest') void refresh(true, true);
-      else void refresh(true);
+      void refresh(true, isBacktestView(state.view));
     }, 8000);
   } catch (error) {
     state.sessionExpired = true;

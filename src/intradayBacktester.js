@@ -67,6 +67,7 @@ export function compareIntradayStrategies({
   archiveStats = null,
   initialCapital = 100_000,
   commissionRate = 0.00025,
+  minCommission = 5,
   slippageRate = 0.001
 }) {
   const prepared = prepareIntradayBacktest({ intradayBars, dailyBars, rawDailyBars, marketDailyBars, holidays, historyEvidence,
@@ -89,7 +90,7 @@ export function compareIntradayStrategies({
     : '') + (unverifiedDates.size ? `（价格口径断点：${[...unverifiedDates].join('、')}）` : '') + mismatchNotice + reconcileNotice;
 
   const results = INTRADAY_STRATEGIES.map(s => simulateIntraday(prepared, {
-    symbol, timeframe, strategyId: s.id, initialCapital, commissionRate, slippageRate
+    symbol, timeframe, strategyId: s.id, initialCapital, commissionRate, minCommission, slippageRate
   }));
 
   // 严格仅依据前 70% 样本内表现排名选优，后 30% 保留为独立样本外验证
@@ -126,7 +127,7 @@ export function compareIntradayStrategies({
       barCount: workingBars.length - WARMUP_BARS
     },
     archiveStats,
-    costs: { initialCapital, commissionRate, stampDutyRate, slippageRate },
+    costs: { initialCapital, commissionRate, minCommission, stampDutyRate, slippageRate },
     sizingNote,
     mismatchDates: [...mismatchDates],
     reconcileReport,
@@ -150,10 +151,11 @@ export function runIntradayBacktest({
   strategyId = 'mtf_asymmetric_reentry',
   initialCapital = 100_000,
   commissionRate = 0.00025,
+  minCommission = 5,
   slippageRate = 0.001
 }) {
   const prepared = prepareIntradayBacktest({ intradayBars, dailyBars, rawDailyBars, marketDailyBars, holidays, historyEvidence, requireDailyBasis, timeframe, kind: symbol.kind });
-  return simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapital, commissionRate, slippageRate });
+  return simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapital, commissionRate, minCommission, slippageRate });
 }
 
 /** 核验连续段并准备各策略共用的只读行情与指标。 */
@@ -170,7 +172,7 @@ function prepareIntradayBacktest({ intradayBars, dailyBars, rawDailyBars, market
   const calendar = buildDailyCalendar(adjusted, raw, market, holidays);
   const replay = prepareDailyReplay({ rawBars: raw, adjustedBars: adjusted, marketDailyBars: market, holidays, kind });
   const mismatchDates = rawDailyBars.length ? findDailyMismatchDates(intradayBars, raw, timeframe) : new Set();
-  const unverifiedDates = new Set(replay.basisBreaks);
+  const unverifiedDates = new Set([...replay.days].filter(([, day]) => day.unexplained).map(([date]) => date));
   const rawByDate = new Map(raw.map(bar => [bar.date, bar]));
   const groups = aggregateIntradayByDay(intradayBars, timeframe);
   if (requireDailyBasis && raw.length) {
@@ -189,7 +191,7 @@ function prepareIntradayBacktest({ intradayBars, dailyBars, rawDailyBars, market
   }
   const dayRangeMap = aggregateIntradayByDay(intradayBars, timeframe);
   const orderedDays = [...dayRangeMap.keys()];
-  const dailyContextByDate = buildReplayDailyContext(orderedDays, raw, replay, calendar);
+  const dailyContextByDate = buildReplayDailyContext(orderedDays, raw, replay, calendar, unverifiedDates);
   const dayInputs = new Map(orderedDays.map((date, i) => {
     const prevDay = dayRangeMap.get(orderedDays[i - 1]);
     const bar = rawByDate.get(date);
@@ -230,7 +232,7 @@ export function sessionVwap(bars, timeframe = 'm60') {
 }
 
 /** 在同一套行情特征上独立模拟一套策略的委托与资金。 */
-function simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapital, commissionRate, slippageRate }) {
+function simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapital, commissionRate, minCommission = 5, slippageRate }) {
   const { intradayBars, dailyContextByDate, dayInputs, benchmark, mismatchDates, unverifiedDates, gapCount,
     ema5, ema15, rsi6, macd, bollBByBar, signalReady, vwapArr, dayRangeMap, orderedDays } = prepared;
   const meta = INTRADAY_STRATEGIES.find(s => s.id === strategyId) || INTRADAY_STRATEGIES[0];
@@ -269,10 +271,10 @@ function simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapi
       if (pendingOrder.side === 'buy' && shares === 0) {
         const execPrice = openingFillPrice(opening, prevCloseRef, true, slippageRate, symbol);
         if (execPrice != null) {
-          const maxQty = affordableBuyShares(cash, execPrice, commissionRate, fractionalSizing, symbol);
+          const maxQty = affordableBuyShares(cash, execPrice, commissionRate, fractionalSizing, symbol, minCommission);
           if (maxQty > 0) {
             const amount = maxQty * execPrice;
-            const fee = tradeFee(amount, commissionRate);
+            const fee = tradeFee(amount, commissionRate, 0, minCommission);
             if (amount + fee <= cash + 1e-6) {
               cash = Math.max(0, cash - amount - fee);
               shares = maxQty;
@@ -306,7 +308,7 @@ function simulateIntraday(prepared, { symbol, timeframe, strategyId, initialCapi
           const sellFraction = shares > 0 ? sellQty / shares : 1;
           const isPartial = sellFraction < 0.999;
           const amount = sellQty * execPrice;
-          const fee = saleFee(cash, amount, commissionRate, stampDutyRate);
+          const fee = saleFee(cash, amount, commissionRate, stampDutyRate, minCommission);
           cash = cash + amount - fee;
           totalFees += fee;
 
@@ -517,13 +519,13 @@ export function evaluateIntradaySignal(strategyId, {
 }
 
 /** 分钟策略仅用开盘前已取得的日线窗口。 */
-function buildReplayDailyContext(dates, rawDailyBars, replay, calendar) {
+function buildReplayDailyContext(dates, rawDailyBars, replay, calendar, unverifiedDates) {
   const contexts = new Map();
   let index = -1;
   for (const date of dates) {
     while (rawDailyBars[index + 1]?.date < date) index++;
     const window = replay.windowAt(index);
-    if (window.length < 25 || replay.basisBreaks.has(date) || isIntradayDateGap(window.at(-1).date, date, calendar)) continue;
+    if (window.length < 25 || unverifiedDates.has(date) || isIntradayDateGap(window.at(-1).date, date, calendar)) continue;
     contexts.set(date, { regime: detectMarketRegimeHMM(window).state, rsrs: calcRSRS(window, 18, 60)?.rightSkewScore ?? 0 });
   }
   return contexts;

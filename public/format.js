@@ -43,6 +43,11 @@ export function fmtMoney(yuan) {
   return `${sign}${Math.round(abs)}`;
 }
 
+export function fmtSignedYuan(yuan) {
+  if (yuan == null) return '--';
+  return `${yuan < 0 ? '-' : '+'}¥${Math.abs(yuan).toLocaleString()}`;
+}
+
 export function fmtTime(input) {
   const d = new Date(input);
   if (Number.isNaN(d.getTime())) return '--';

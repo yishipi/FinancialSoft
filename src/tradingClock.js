@@ -126,6 +126,18 @@ export function tradingDateState(date, evidence) {
   return 'unknown';
 }
 
+/** 列出既定休市规则下应开市的日期，行情缺行不会改变日历。 */
+export function expectedTradingDates(start, end, holidays = []) {
+  const calendar = tradingDateEvidence([], holidays);
+  const last = Date.parse(end);
+  const dates = [];
+  for (let day = Date.parse(start); day <= last; day += DAY_MS) {
+    const date = new Date(day).toISOString().slice(0, 10);
+    if (tradingDateState(date, calendar) !== 'closed') dates.push(date);
+  }
+  return dates;
+}
+
 /** 最晚应有完整收盘行情的交易日。 */
 export function latestCompletedTradingDate(nowMs, holidays = []) {
   const now = getShanghaiTime(nowMs);

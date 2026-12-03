@@ -28,15 +28,12 @@ export function shouldSendSignalAlert(signal, prevState, settings, nowMs = Date.
     return { send: false, reason: '当前为观望状态，不发邮件' };
   }
 
-  if (!prevState || !prevState.lastAlertAction) {
-    if (prevState?.retryAfter && nowMs < prevState.retryAfter) {
-      return { send: false, reason: '发信失败退避冷却中' };
-    }
-    return { send: true, reason: '首次触发可操作信号' };
+  if (nowMs < prevState?.retryAfter) {
+    return { send: false, retryPending: true, reason: '发信失败退避冷却中' };
   }
 
-  if (prevState.retryAfter && nowMs < prevState.retryAfter) {
-    return { send: false, reason: '发信失败退避冷却中' };
+  if (!prevState?.lastAlertAction) {
+    return { send: true, reason: '首次触发可操作信号' };
   }
 
   const cooldownMs = Math.max(1, settings.alertCooldownMinutes ?? 30) * 60_000;
@@ -156,7 +153,8 @@ export class MailService {
         <div style="background:${badgeColor};color:#ffffff;padding:18px 22px;">
           <div style="font-size:12px;opacity:.9;">A股脉搏 · 实时多维信号预警 ${reasonNote ? `(${esc(reasonNote)})` : ''}</div>
           <h2 style="margin:6px 0 4px;font-size:20px;">${esc(signal.actionLabel)} · ${esc(signal.targetName)}</h2>
-          <div style="font-size:14px;">现价：<strong>${signal.price ?? '--'}</strong>（${pctText}） | 综合评分：<strong>${signal.score}/100</strong> | 置信度：${signal.confidence}%</div>
+          <div style="font-size:14px;">现价：<strong>${signal.price ?? '--'}</strong>（${pctText}）${signal.dimensions.length
+            ? ` | 综合评分：<strong>${signal.score}/100</strong> | 置信度：${signal.confidence}%` : ''}</div>
         </div>
         <div style="padding:18px 22px;">
           ${marketSignal && signal.targetKey !== 'MARKET' ? `<p style="margin:0 0 14px;padding:10px 12px;background:#f8fafc;border-radius:6px;font-size:13px;color:#334155;"><strong>大盘背景：</strong>${esc(marketSignal.summary)}</p>` : ''}
@@ -244,6 +242,36 @@ export class MailService {
     } catch (error) {
       this.store.logEmail({ kind: 'summary', channel: 'smtp', recipient: smtp.to || '', subject, status: 'failed', error: error.message });
       throw new AppError(`汇总简报发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+    }
+  }
+
+  async sendDailyReviewDigest({ reviewDate, title, brief, reviewPath = '' }) {
+    const cfg = this.store.settings();
+    const smtp = cfg.smtp;
+    const subject = `【复盘完毕】${title || `${reviewDate} A股盘后复盘`}`;
+    let transporter;
+    try {
+      transporter = this.buildTransport(smtp);
+    } catch (error) {
+      this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp?.to || '', subject, status: 'failed', error: error.message });
+      throw new AppError(`盘后复盘邮件发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+    }
+    const briefHtml = esc(brief || '').replace(/\n/g, '<br>');
+    const html = `
+      <div style="font-family:'Segoe UI','Microsoft YaHei',sans-serif;max-width:680px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:12px;color:#1f2937;">
+        <div style="font-size:12px;color:#64748b;margin-bottom:4px;">A股脉搏 · 本地 AI 盘后复盘简报（${esc(reviewDate)}）</div>
+        <h2 style="margin:0 0 12px;color:#0f172a;">${esc(title || `${reviewDate} A股盘后复盘`)}</h2>
+        <div style="padding:14px 16px;background:#f8fafc;border-left:4px solid #294bd5;border-radius:6px;font-size:13.5px;line-height:1.75;color:#1e293b;">${briefHtml}</div>
+        ${reviewPath ? `<p style="margin:14px 0 0;font-size:12px;color:#475569;">完整复盘已归档至本机：<code>${esc(reviewPath)}</code>（也可在软件「大盘与实时看板」直接展开阅读）。</p>` : ''}
+        <p style="margin:10px 0 0;font-size:11px;color:#94a3b8;">生成时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} · 仅供复盘参考，不构成投资建议。</p>
+      </div>`;
+    try {
+      await transporter.sendMail({ from: smtp.from || smtp.user, to: smtp.to, subject, html });
+      this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp.to, subject, status: 'sent' });
+      return { sent: true, subject };
+    } catch (error) {
+      this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp.to || '', subject, status: 'failed', error: error.message });
+      throw new AppError(`盘后复盘邮件发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
     }
   }
 }

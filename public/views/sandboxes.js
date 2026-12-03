@@ -177,7 +177,7 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
               return `
                 <tr>
                   <td><strong>${esc(sb.label)}</strong><div class="hint">${esc(sb.homeUrl)}</div></td>
-                  <td><span class="badge ${badgeCls}">${esc(badgeLabel)}</span></td>
+                  <td><span class="badge ${badgeCls}">${esc(badgeLabel)}</span>${!offline && st.lastError ? `<div class="hint down">${esc(st.lastError)}</div>` : ''}</td>
                   <td>
                     <div>${esc(sb.lastStatus || 'idle')}</div>
                     <div class="hint">${sb.lastCheckedAt ? fmtTime(sb.lastCheckedAt) : '尚未探测'}</div>

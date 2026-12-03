@@ -1,5 +1,5 @@
 import { esc, fmtPrice, fmtTime } from './format.js';
-import { canOpenInitialPosition, currentWatchSignal } from './views/shared.js';
+import { canOpenInitialPosition, currentWatchSignal, renderChandelierRisk } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
 export function createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel }) {
@@ -45,6 +45,9 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     editorTitle.textContent = item ? `编辑标的 · ${item.name}` : '添加自选监控标的';
     editorError.hidden = true;
     const curStrat = item?.preferredStrategy || 'auto';
+    const curBench = item?.benchmarkCode || 'auto';
+    const benchCodes = state.data.styleBenchmarks?.codes || ['auto', 'sh000300', 'sz399006', 'sh000688', 'sh000852', 'sh000001'];
+    const benchLabels = state.data.styleBenchmarks?.labels || { auto: '自动按板块匹配', sh000300: '沪深300', sz399006: '创业板指', sh000688: '科创50', sh000852: '中证1000', sh000001: '上证指数' };
     const curPos = item?.positionStatus || 'flat';
     editorFields.innerHTML = `
       <label>A 股 / 场内 ETF 代码（自动识别）
@@ -60,6 +63,11 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
             ${state.data.strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>${esc(strategyLabel(id))}</option>`).join('')}
           </select>
         </label>
+        <label class="full" data-watch-field="benchmark">风格基准指数（专供第 9 套 ATR 波动吊灯策略，原 8 套不受影响）
+          <select name="benchmarkCode">
+            ${benchCodes.map(code => `<option value="${esc(code)}" ${curBench === code ? 'selected' : ''}>${esc(benchLabels[code] || code)}</option>`).join('')}
+          </select>
+        </label>
         <label>持仓状态
           <select name="positionStatus">
             <option value="flat" ${curPos === 'flat' ? 'selected' : ''}>空仓观察</option>
@@ -67,17 +75,30 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
             <option value="sold_watch" ${curPos === 'sold_watch' ? 'selected' : ''}>已卖待接回（回接雷达）</option>
           </select>
         </label>
-        <label>持仓股数（选填）<input name="holdingShares" type="number" min="0" step="1" value="${item?.holdingShares ?? ''}"></label>
+        <label data-watch-field="holding">持仓股数（选填）<input name="holdingShares" type="number" min="0" step="1" value="${item?.holdingShares ?? ''}"></label>
         <label>目标买入价（选填）<input name="targetBuyPrice" type="number" step="0.001" value="${item?.targetBuyPrice ?? ''}"></label>
         <label>目标卖出价（选填）<input name="targetSellPrice" type="number" step="0.001" value="${item?.targetSellPrice ?? ''}"></label>
         <label>硬止损价（选填）<input name="stopLossPrice" type="number" step="0.001" value="${item?.stopLossPrice ?? ''}"></label>
-        <label>持仓成本价（选填）<input name="costPrice" type="number" step="0.001" value="${item?.costPrice ?? ''}"></label>
-        <label class="full">上次卖出价（已卖待接回时作为回接参考锚）<input name="lastSellPrice" type="number" step="0.001" value="${item?.lastSellPrice ?? ''}"></label>
-        <label class="check full"><input name="trimmedOnce" type="checkbox" ${item?.trimmedOnce ? 'checked' : ''}> 已执行过趋势态高抛减半（勾选后同仓位不再重复建议减半）</label>
+        <label data-watch-field="holding">持仓成本价（选填）<input name="costPrice" type="number" step="0.001" value="${item?.costPrice ?? ''}"></label>
+        <label class="full" data-watch-field="sold">上次卖出价（已卖待接回时作为回接参考锚）<input name="lastSellPrice" type="number" step="0.001" value="${item?.lastSellPrice ?? ''}"></label>
+        <label class="check full" data-watch-field="holding"><input name="trimmedOnce" type="checkbox" ${item?.trimmedOnce ? 'checked' : ''}> 已执行过趋势态高抛减半（勾选后同仓位不再重复建议减半）</label>
       </div>
       <label>备注<input name="note" value="${esc(item?.note || '')}" placeholder="如：半导体主线观察 / 中线底仓"></label>
       <label class="check"><input name="enabled" type="checkbox" ${item ? (item.enabled ? 'checked' : '') : 'checked'}> 启用盘中实时扫描</label>
     `;
+
+    const syncWatchFieldVisibility = () => {
+      const pos = editorForm.elements.positionStatus.value;
+      const strat = editorForm.elements.preferredStrategy.value;
+      const visible = { holding: pos === 'holding', sold: pos === 'sold_watch', benchmark: strat === 'atr_vol_trend' };
+      editorFields.querySelectorAll('[data-watch-field]').forEach(field => {
+        field.hidden = !visible[field.dataset.watchField];
+        for (const control of field.querySelectorAll('input, select')) control.disabled = field.hidden;
+      });
+    };
+    editorForm.elements.positionStatus.onchange = syncWatchFieldVisibility;
+    editorForm.elements.preferredStrategy.onchange = syncWatchFieldVisibility;
+    syncWatchFieldVisibility();
 
     const lookupBtn = document.getElementById('btn-lookup');
     if (lookupBtn) {
@@ -106,20 +127,22 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
 
     state.dialogSubmit = async () => {
       const f = editorForm.elements;
+      const pos = f.positionStatus.value;
+      const optionalNumber = field => field.value === '' ? null : Number(field.value);
       await api('/api/watchlist/save', {
         id: item?.id,
         decisionRevision: item?.decisionRevision,
         code: f.code.value.trim(),
         name: f.name.value.trim(),
         preferredStrategy: f.preferredStrategy.value,
-        positionStatus: f.positionStatus.value,
-        holdingShares: f.holdingShares.value === '' ? null : Number(f.holdingShares.value),
+        benchmarkCode: f.benchmarkCode.disabled ? undefined : f.benchmarkCode.value,
+        positionStatus: pos,
         targetBuyPrice: f.targetBuyPrice.value === '' ? null : Number(f.targetBuyPrice.value),
         targetSellPrice: f.targetSellPrice.value === '' ? null : Number(f.targetSellPrice.value),
         stopLossPrice: f.stopLossPrice.value === '' ? null : Number(f.stopLossPrice.value),
-        costPrice: f.costPrice.value === '' ? null : Number(f.costPrice.value),
-        lastSellPrice: f.lastSellPrice.value === '' ? null : Number(f.lastSellPrice.value),
-        trimmedOnce: f.trimmedOnce.checked,
+        ...(pos === 'holding' ? { holdingShares: optionalNumber(f.holdingShares), costPrice: optionalNumber(f.costPrice),
+          trimmedOnce: f.trimmedOnce.checked } : {}),
+        ...(pos === 'sold_watch' ? { lastSellPrice: optionalNumber(f.lastSellPrice) } : {}),
         note: f.note.value.trim(),
         enabled: f.enabled.checked
       });
@@ -129,17 +152,20 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
   }
 
   /** 首次建仓记录实际成交价和股数，其余状态沿用持仓账本操作。 */
-  function openPositionDialog(item, targetStatus, quote) {
+  function openPositionDialog(item, targetStatus, quote, { focusBasis = false } = {}) {
     const latestPrice = quote?.price;
     const isBuy = targetStatus === 'holding';
     const firstPosition = isBuy && canOpenInitialPosition(item);
     const alreadyHolding = isBuy && item.positionStatus === 'holding';
     const alreadySold = !isBuy && item.positionStatus === 'sold_watch';
+    const usesChandelier = item.preferredStrategy === 'atr_vol_trend';
+    const canRecordStopLoss = usesChandelier && !isBuy && item.positionStatus === 'holding';
     editorTitle.textContent = firstPosition ? `建仓 · ${item.name}` : alreadyHolding
       ? `更新持仓账本 · ${item.name}`
       : (isBuy ? `标记买入 · ${item.name}` : `标记卖出并开启回接雷达 · ${item.name}`);
     editorError.hidden = true;
     // 编辑持仓显示账本成本，登记新成交仅使用当前有效参考价。
+    const needsBasisConfirmation = alreadyHolding && item.valuationBasisPending;
     const defaultPrice = alreadyHolding ? (item.costPrice ?? '') : (latestPrice ?? '');
     editorFields.innerHTML = firstPosition ? `
       <p class="hint">登记已成交的首笔买入。${latestPrice > 0 ? ` <span data-position-reference>参考现价 ${fmtPrice(latestPrice)} 元。</span>` : ''}</p>
@@ -148,16 +174,22 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         <label>建仓股数<input name="holdingShares" type="number" min="1" max="1000000000" step="1" required></label>
       </div>
     ` : isBuy ? `
-      <p class="hint">记录实际建仓成本后，系统会在盘中自动追踪持仓最高价 <code>peakPrice</code>，浮盈达到 +8% 后自动启用真实移动止盈保护。</p>
+      <p class="hint">${usesChandelier
+        ? '第 9 套按定稿日 K 推进吊灯保护线。暂停时可确认当前持仓基准恢复。'
+        : '登记实际建仓成本后，系统会在盘中追踪持仓最高价，浮盈达到 +8% 后启用移动止盈。'}</p>
       <div class="field-grid">
-        <label>买入成交价（元）<input name="costPrice" type="number" step="0.001" ${alreadyHolding ? 'placeholder="留空保持未设置"' : 'required'} value="${defaultPrice}"></label>
-        <label>持仓股数（选填）<input name="holdingShares" type="number" min="0" step="1" value="${item.holdingShares ?? ''}"></label>
+        ${needsBasisConfirmation ? '<p class="hint full">请填写实际持仓股数和成本，再勾选确认当前持仓基准。</p>' : ''}
+        <label>买入成交价（元）<input name="costPrice" type="number" step="0.001" ${needsBasisConfirmation ? 'required' : alreadyHolding ? 'placeholder="留空保持未设置"' : 'required'} value="${needsBasisConfirmation ? '' : defaultPrice}"></label>
+        ${alreadyHolding && item.preferredStrategy === 'atr_vol_trend' ? '<div class="full">' + renderChandelierRisk(item, quote) + '</div>' : ''}
+        <label>持仓股数${needsBasisConfirmation ? '' : '（选填）'}<input name="holdingShares" type="number" min="${needsBasisConfirmation ? 1 : 0}" step="1" ${needsBasisConfirmation ? 'required' : ''} value="${alreadyHolding && !needsBasisConfirmation ? item.holdingShares ?? '' : ''}"></label>
         <label class="check full"><input name="trimmedOnce" type="checkbox" ${item.positionStatus === 'holding' && item.trimmedOnce ? 'checked' : ''}> 已执行过一次减半止盈（保留底仓）</label>
-        ${alreadyHolding ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 以当前成本重新追踪峰值，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
+        ${alreadyHolding ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 确认当前持仓基准，重新计算保护线，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
       </div>
     ` : `
-      <p class="hint">记录卖出价后，系统自动激活「卖后双路径回接雷达」：折价 ≥3.2% 且支撑企稳推送低吸接回；若强势拉升突破 ≥+3.0% 且 HMM 趋势 + RSRS 强势则推送右侧防踏空提醒。</p>
+      <p class="hint">${usesChandelier ? '登记实际卖出成交后，按第 9 套策略继续观察。'
+        : '记录卖出价后，系统关注折价企稳和右侧突破两种回接机会。'}</p>
       <label>实际卖出价（元）<input name="lastSellPrice" type="number" step="0.001" required value="${defaultPrice}"></label>
+      ${canRecordStopLoss ? '<label class="check full"><input name="stopLossSale" type="checkbox"> 本次实际成交是止损清仓，启动第 9 套 5 个交易日冷却</label>' : ''}
       ${alreadySold ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 以当前价格重新确认卖出基准，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
     `;
 
@@ -189,13 +221,17 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         const costPrice = rawCost === '' ? null : Number(rawCost);
         const holdingShares = f.holdingShares.value === '' ? null : Number(f.holdingShares.value);
         const trimmedOnce = Boolean(f.trimmedOnce.checked);
+        const confirmCurrentBasis = Boolean(f.confirmCurrentBasis?.checked);
+        if (needsBasisConfirmation && !confirmCurrentBasis) throw new Error('请勾选确认当前持仓基准');
         await api('/api/watchlist/position', {
           id: item.id,
           decisionRevision: item.decisionRevision,
           positionStatus: 'holding',
           costPrice,
           holdingShares,
-          confirmCurrentBasis: Boolean(f.confirmCurrentBasis?.checked),
+          confirmCurrentBasis,
+          valuationRebaseDate: item.valuationRebaseDate ?? undefined,
+          valuationBreakKey: item.valuationBreakKey ?? undefined,
           ...automaticPositionQuote(),
           trimmedOnce
         });
@@ -207,13 +243,22 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
           decisionRevision: item.decisionRevision,
           positionStatus: 'sold_watch',
           lastSellPrice,
+          stopLossSale: Boolean(f.stopLossSale?.checked),
           ...automaticPositionQuote(),
           confirmCurrentBasis: Boolean(f.confirmCurrentBasis?.checked)
         });
-        notify(`已标记卖出 ${item.name}（卖价 ${lastSellPrice}），回接雷达已激活`);
+        notify('已标记卖出 ' + item.name + '（卖价 ' + lastSellPrice + '）' +
+          (f.stopLossSale?.checked ? '，第 9 套止损冷却已开始' : ''));
       }
     };
     showDialog();
+    if (focusBasis) {
+      const confirm = editorForm.elements.confirmCurrentBasis;
+      if (confirm) {
+        confirm.closest('label').classList.add('basis-focus');
+        confirm.focus();
+      }
+    }
   }
 
   function openPlanDialog(plan = null) {
@@ -221,10 +266,17 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     editorError.hidden = true;
     editorFields.innerHTML = `
       <label>计划名称<input name="label" required value="${esc(plan?.label || '')}" placeholder="如：早盘前策略 / 收盘复盘"></label>
-      <label>Cron 表达式（分 时 日 月 周）
-        <input name="cronExpression" required value="${esc(plan?.cronExpression || '10 15 * * 1-5')}" placeholder="10 15 * * 1-5">
-        <span class="hint">按北京时间执行。35 11 * * 1-5（工作日 11:35 午盘简报），10 15 * * 1-5（工作日 15:10 收盘复盘）</span>
-      </label>
+      <div>
+        <label for="plan-cron-expression">Cron 表达式（分 时 日 月 周）</label>
+        <div class="cron-presets">
+          <button type="button" class="mini-btn" data-cron-preset="20 9 * * 1-5">盘前 09:20</button>
+          <button type="button" class="mini-btn" data-cron-preset="35 11 * * 1-5">午盘 11:35</button>
+          <button type="button" class="mini-btn" data-cron-preset="10 15 * * 1-5">收盘 15:10</button>
+          <button type="button" class="mini-btn" data-cron-preset="35 15 * * 1-5">盘后 15:35</button>
+        </div>
+        <input id="plan-cron-expression" name="cronExpression" required value="${esc(plan?.cronExpression || '10 15 * * 1-5')}" placeholder="10 15 * * 1-5">
+        <span class="hint">按北京时间执行。可直接点上方快捷时间，或手填 5 段 Cron 表达式</span>
+      </div>
       <div id="cron-preview-box" class="hint"></div>
       <label class="check"><input name="enabled" type="checkbox" ${plan ? (plan.enabled ? 'checked' : '') : 'checked'}> 启用此定时计划</label>
     `;
@@ -245,6 +297,12 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       }
     };
     cronInput.oninput = updatePreview;
+    editorFields.querySelectorAll('[data-cron-preset]').forEach(btn => {
+      btn.onclick = () => {
+        cronInput.value = btn.dataset.cronPreset;
+        void updatePreview();
+      };
+    });
 
     state.dialogSubmit = async () => {
       const f = editorForm.elements;

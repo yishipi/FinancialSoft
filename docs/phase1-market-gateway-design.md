@@ -412,6 +412,7 @@ FinancialSoft/
     ]
   }
   ```
+- 腾讯前复权日 K 可附带 `exRightPreviousDate`（权益登记日）和 `exRightDistribution`（上游披露的每 10 股派息、送股或转增明细）。Node 核对明细与前后价格后，用于历史回放入账。明细缺失、格式不受支持或与价格证据冲突时，回放保留断点。
 - **显式 `provider` 用于独立取证**。日 K 接口返回单一供应商候选窗口。Node 核对标的、价格口径和 `upstreamVendor` 后计入取证。`hybrid` 和 `gateway` 模式要求两个实际独立的上游确认最近交易日的定稿柱。15:05 推进为当日，缺源或价格不一致时，相关功能跨日继续暂停直到证据补齐。
 
 #### 5) 分钟 K 线：`GET /v1/kline/intraday`

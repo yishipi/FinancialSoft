@@ -69,6 +69,12 @@ export function hasValidDailyVolume({ volume, high, low }) {
   return volume == null || (Number.isFinite(volume) && volume >= 0 && (volume > 0 || high === low));
 }
 
+/** 成交证据分三态。缺量或未决冲突不能证明发生过交易或停牌。 */
+export function dailyTradeState(bar) {
+  if (bar?.volume == null || bar.volumeConflict || !hasValidDailyVolume(bar)) return 'unknown';
+  return bar.volume === 0 ? 'no_trade' : 'traded';
+}
+
 const BEIJING_CODE = /^(?:[48]|92)/;
 // 上交所证券代码段分配指南、深交所证券代码区间表、北交所存量代码切换公告。
 const SH_ETF_CODE = /^(?:51[0-35-8]|520[5-9]|526|530|551|56[0-35-7]|58[1789])/;

@@ -9,7 +9,6 @@ namespace FinancialSoft.Desktop;
 internal sealed class AppTray : ApplicationContext
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string PreferencesKey = @"Software\FinancialSoft";
     private const string AppName = "FinancialSoft";
 
     private readonly Control dispatcher = new();
@@ -22,7 +21,9 @@ internal sealed class AppTray : ApplicationContext
     private readonly ToolStripMenuItem autoSchedule = new("启动后自动扫描");
     private readonly ToolStripMenuItem exit = new("退出");
     private readonly RegisteredWaitHandle activationRegistration;
-    private readonly string startupCommand = $"\"{Application.ExecutablePath}\" --hidden";
+    private readonly string legacyStartupCommand = $"\"{Application.ExecutablePath}\" --hidden";
+    private readonly string legacyStartupWithDirectory;
+    private readonly string startupCommand;
     private readonly string dataDirectory;
 
     private volatile Process? worker;
@@ -37,9 +38,11 @@ internal sealed class AppTray : ApplicationContext
     private readonly System.Windows.Forms.Timer restartTimer = new();
     private readonly System.Windows.Forms.Timer quitTimer = new() { Interval = 15000 };
 
-    public AppTray(WaitHandle activation, string dataDirectory, bool openConsole)
+    public AppTray(WaitHandle activation, string dataDirectory, bool openConsole, bool upgradeUnqualifiedStartup)
     {
         this.dataDirectory = dataDirectory;
+        startupCommand = Program.StartupCommand(Application.ExecutablePath);
+        legacyStartupWithDirectory = Program.LegacyStartupCommand(Application.ExecutablePath, dataDirectory);
         _ = dispatcher.Handle;
         openWhenReady = openConsole;
         var open = new ToolStripMenuItem("打开控制台", null, (_, _) => OpenConsole());
@@ -79,7 +82,8 @@ internal sealed class AppTray : ApplicationContext
             ForceWorkerExit(worker);
             ExitThread();
         };
-        ReadPreferences();
+        if (openConsole) ChangePreference(() => UpgradeStartupRegistration(upgradeUnqualifiedStartup));
+        else ReadPreferences();
         StartWorker();
     }
 
@@ -328,28 +332,68 @@ internal sealed class AppTray : ApplicationContext
     private void ReadPreferences()
     {
         using var startup = Registry.CurrentUser.OpenSubKey(RunKey);
-        autoStart.Checked = string.Equals(startup?.GetValue(AppName) as string, startupCommand, StringComparison.OrdinalIgnoreCase);
-        using var preferences = Registry.CurrentUser.OpenSubKey(PreferencesKey);
+        string? registered = startup?.GetValue(AppName) as string;
+        using var preferences = Registry.CurrentUser.OpenSubKey(Program.PreferencesKey);
+        string? startupDirectory = preferences?.GetValue(Program.StartupDataDirectoryValue) as string;
+        autoStart.Checked = (string.Equals(registered, startupCommand, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(startupDirectory, dataDirectory, StringComparison.OrdinalIgnoreCase)) ||
+            string.Equals(registered, legacyStartupCommand, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(registered, legacyStartupWithDirectory, StringComparison.OrdinalIgnoreCase);
         // 默认开启启动后自动扫描（仅当显式写入 0 时关闭）
         autoSchedule.Checked = preferences?.GetValue("AutoSchedule") is not 0;
+    }
+
+    /// <summary>有明确数据目录的交互启动可以补齐同一路径下的旧登录注册项。</summary>
+    private void UpgradeStartupRegistration(bool upgradeUnqualified)
+    {
+        using var startup = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        string? registered = startup?.GetValue(AppName) as string;
+        if (startup != null && (string.Equals(registered, legacyStartupWithDirectory, StringComparison.OrdinalIgnoreCase) ||
+            (upgradeUnqualified && string.Equals(registered, legacyStartupCommand, StringComparison.OrdinalIgnoreCase))))
+            RegisterStartup(startup);
     }
 
     private void ToggleStartup()
     {
         using var startup = Registry.CurrentUser.CreateSubKey(RunKey);
         if (autoStart.Checked) startup.DeleteValue(AppName, false);
-        else startup.SetValue(AppName, startupCommand, RegistryValueKind.String);
+        else RegisterStartup(startup);
+    }
+
+    /// <summary>先保存账本目录，Run 写入失败时恢复原启动配置。</summary>
+    private void RegisterStartup(RegistryKey startup)
+    {
+        if (startupCommand.Length > Program.StartupCommandLimit)
+            throw new PathTooLongException("程序安装路径过长，无法设置 Windows 登录自启。");
+
+        using var preferences = Registry.CurrentUser.CreateSubKey(Program.PreferencesKey);
+        string? previous = preferences.GetValue(Program.StartupDataDirectoryValue) as string;
+        preferences.SetValue(Program.StartupDataDirectoryValue, dataDirectory, RegistryValueKind.String);
+        try
+        {
+            startup.SetValue(AppName, startupCommand, RegistryValueKind.String);
+        }
+        catch
+        {
+            if (previous == null) preferences.DeleteValue(Program.StartupDataDirectoryValue, false);
+            else preferences.SetValue(Program.StartupDataDirectoryValue, previous, RegistryValueKind.String);
+            throw;
+        }
     }
 
     private void ToggleAutoSchedule()
     {
-        using var preferences = Registry.CurrentUser.CreateSubKey(PreferencesKey);
+        using var preferences = Registry.CurrentUser.CreateSubKey(Program.PreferencesKey);
         preferences.SetValue("AutoSchedule", autoSchedule.Checked ? 0 : 1, RegistryValueKind.DWord);
     }
 
     private void ChangePreference(Action update)
     {
         try { update(); ReadPreferences(); }
+        catch (PathTooLongException error)
+        {
+            ShowTip(error.Message, ToolTipIcon.Warning);
+        }
         catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
         {
             ShowTip("无法保存当前 Windows 用户配置。", ToolTipIcon.Warning);

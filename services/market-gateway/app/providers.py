@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import re
 from datetime import date, datetime, timedelta
@@ -25,6 +26,7 @@ TENCENT_DAILY = (
     "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
 )
 SINA_DAILY = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+MAX_SINA_DAILY_BARS = 800
 EM_KLINE = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 EM_ULIST = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 EM_FFLOW = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
@@ -84,8 +86,21 @@ class WebMarketSources:
             return await self.eastmoney_daily(symbol, mode, limit, through)
         if vendor == "sohu":
             return await self.sohu_daily(symbol, limit, through)
+        return await self.sina_daily(symbol, limit, through)
+
+    async def sina_daily(self, symbol: Symbol, limit: int, through: str) -> list[dict]:
+        """补足新浪尾部窗口，再截取指定交易日及以前的日 K。"""
+        today = self.current_date()
+        end_day = date.fromisoformat(through) if through else today
+        fetch_limit = limit
+        day = today
+        while day > end_day and fetch_limit <= MAX_SINA_DAILY_BARS:
+            fetch_limit += self.calendar.is_open_day(day)
+            day -= timedelta(days=1)
+        if fetch_limit > MAX_SINA_DAILY_BARS:
+            return []
         response = await self.get(SINA_DAILY, headers={"Referer": "https://finance.sina.com.cn/"}, params={
-            "symbol": symbol.tencent_code, "scale": 240, "ma": "no", "datalen": limit,
+            "symbol": symbol.tencent_code, "scale": 240, "ma": "no", "datalen": fetch_limit,
         })
         payload = json_body(response)
         if payload is None:
@@ -94,8 +109,9 @@ class WebMarketSources:
             raise InvalidUpstreamData("新浪日 K 响应无法解析")
         keys = ("day", "open", "close", "high", "low", "volume")
         rows = [[row.get(key) for key in keys] if isinstance(row, dict) else None for row in payload]
-        bars = daily_bars(rows, limit, calendar=self.calendar, not_after=self.current_date(), volume_divisor=100)
-        return bars if covers_date(bars, through) else []
+        bars = daily_bars(rows, len(rows), calendar=self.calendar, not_after=today, volume_divisor=100)
+        window = [bar for bar in bars if bar["date"] <= end_day.isoformat()][-limit:]
+        return window if covers_date(window, through) else []
 
     async def eastmoney_daily(self, symbol: Symbol, mode: str, limit: int, through: str) -> list[dict]:
         """东方财富直连日 K，覆盖沪深与北交所不复权及股票/ETF 前复权。"""
@@ -117,7 +133,8 @@ class WebMarketSources:
         if not isinstance(klines, list):
             raise InvalidUpstreamData("东财日 K 序列格式无效")
         rows = [parse_em_kline_row(line) for line in klines]
-        bars = daily_bars(rows, limit, calendar=self.calendar, not_after=self.current_date())
+        end_day = date.fromisoformat(through) if through else self.current_date()
+        bars = daily_bars(rows, limit, calendar=self.calendar, not_after=end_day)
         return bars if covers_date(bars, through) else []
 
     async def sohu_daily(self, symbol: Symbol, limit: int, through: str) -> list[dict]:
@@ -128,7 +145,11 @@ class WebMarketSources:
             "code": f"cn_{symbol.code}",
             "start": start_day.strftime("%Y%m%d"),
             "end": end_day.strftime("%Y%m%d"),
-        }))
+            "stat": 0,
+            "order": "A",
+            "period": "d",
+            "rt": "json",
+        }), encoding="gb18030")
         if not payload or payload == {}:
             return []
         if not isinstance(payload, list) or not isinstance(payload[0], dict):
@@ -478,8 +499,10 @@ class WebMarketSources:
             raise GatewayError(502, "provider_unavailable", "行情源暂不可用") from error
 
 
-def json_body(response: httpx.Response):
+def json_body(response: httpx.Response, *, encoding: str | None = None):
     try:
+        if encoding:
+            return json.loads(response.content.decode(encoding))
         return response.json()
     except ValueError as error:
         raise InvalidUpstreamData("行情源响应无法解析") from error
@@ -702,6 +725,9 @@ def daily_bars(rows, limit: int, *, calendar: TradingCalendar, not_after: date,
             previous = event.get("djr")
             if isinstance(previous, str) and previous < day and parse_calendar_date(previous) is not None:
                 by_day[day]["exRightPreviousDate"] = previous
+                distribution = event.get("FHcontent")
+                if isinstance(distribution, str) and len(distribution) <= 120:
+                    by_day[day]["exRightDistribution"] = distribution.strip()
     return [by_day[day] for day in sorted(by_day)[-limit:]]
 
 

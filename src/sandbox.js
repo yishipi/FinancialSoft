@@ -22,15 +22,17 @@ export class BrowserSandboxRuntime {
     this.residents = new Map();  // sandboxId -> { context, page, warmedUrl, lastUsedAt, closing }
     this.busy = new Map();       // sandboxId -> { kind, done }
     this.queues = new Map();     // sandboxId -> Promise tail for serializing resident calls
+    this.failures = new Map();   // sandboxId -> 最近采集失败，成功后清除
   }
 
   statusList(sandboxIds = []) {
     const ids = new Set([...sandboxIds, ...this.manual.keys(), ...this.residents.keys(), ...this.busy.keys()]);
     return [...ids].map(id => {
-      if (this.manual.has(id)) return { id, state: 'manual', label: '手动窗口运行中' };
-      if (this.busy.has(id)) return { id, state: this.busy.get(id).kind, label: '正在采集中' };
-      if (this.residents.has(id)) return { id, state: 'resident', label: '常驻沙盒就绪' };
-      return { id, state: 'idle', label: '休眠待命' };
+      const base = { id, lastError: this.failures.get(id) ?? '' };
+      if (this.manual.has(id)) return { ...base, state: 'manual', label: '手动窗口运行中' };
+      if (this.busy.has(id)) return { ...base, state: this.busy.get(id).kind, label: '正在采集中' };
+      if (this.residents.has(id)) return { ...base, state: 'resident', label: '常驻沙盒就绪' };
+      return { ...base, state: 'idle', label: '休眠待命' };
     });
   }
 
@@ -62,9 +64,11 @@ export class BrowserSandboxRuntime {
         const session = await this.ensureResident(sandbox);
         session.lastUsedAt = Date.now();
         const result = await fn(session);
+        this.failures.delete(id);
         if (keepAwake) session.keepAwake = true;
         return result;
       } catch (error) {
+        this.failures.set(id, error?.message || '沙盒采集失败');
         if (/Target page, context or browser has been closed|Browser has been closed/i.test(error?.message || '')) {
           await this.#closeResident(id);
         }

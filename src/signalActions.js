@@ -1,4 +1,5 @@
 import { MINUTE_PRICES_ENABLED } from './market/features.js';
+import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION } from './tradingCosts.js';
 
 /** 综合分析和短线引擎共用的信号动作与分数阈值。 */
 export const ACTION_LABELS = {
@@ -9,6 +10,9 @@ export const ACTION_LABELS = {
   strong_sell: '强烈建议卖出'
 };
 
+/** 该卖出由个股定稿收盘和本地保护线决定。 */
+export const CHANDELIER_EXIT_BASIS = 'chandelier_exit';
+
 export const ACTION_RANK = {
   strong_sell: -2,
   sell: -1,
@@ -16,6 +20,11 @@ export const ACTION_RANK = {
   buy: 1,
   strong_buy: 2
 };
+
+/** 识别由个股本身触发的吊灯退出，供信号消费端统一校验。 */
+export function isChandelierExitSignal(signal) {
+  return signal?.levels?.decisionBasis === CHANDELIER_EXIT_BASIS && ACTION_RANK[signal.action] < 0;
+}
 
 /** 同步综合分析与短线因子的整数评分边界。 */
 export function clampScore(value, min = 0, max = 100) {
@@ -28,7 +37,8 @@ export function decisionSettingsKey(settings) {
   const thresholds = [settings.strongSellThreshold, settings.sellThreshold, settings.buyThreshold, settings.strongBuyThreshold];
   if (!thresholds.every((value, i) => Number.isInteger(value) && value > (thresholds[i - 1] ?? 0) && value < 100)) return null;
   return JSON.stringify([settings.strategyMode, settings.buyThreshold, settings.strongBuyThreshold,
-    settings.sellThreshold, settings.strongSellThreshold, settings.holidays, MINUTE_PRICES_ENABLED]);
+    settings.sellThreshold, settings.strongSellThreshold, settings.holidays, MINUTE_PRICES_ENABLED, settings.tradingCosts?.commissionRate ?? DEFAULT_COMMISSION_RATE,
+    settings.tradingCosts?.minCommission ?? DEFAULT_MIN_COMMISSION]);
 }
 
 export function mapScoreToAction(score, settings = {}) {

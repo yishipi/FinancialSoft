@@ -16,8 +16,9 @@ export async function reviewSignalWithLLM(signal, marketSignal, llmConfig) {
     `【大盘环境】${marketSignal ? `${marketSignal.summary}；风险：${(marketSignal.risks || []).join('；') || '无'}` : '暂无'}`,
     `【标的】${signal.targetName} (${signal.targetKind})`,
     `【现价/涨跌幅】${signal.price ?? '--'} / ${signal.pctChange ?? '--'}%`,
-    `【量化评分与建议】${signal.score}/100 -> ${signal.actionLabel}（置信度 ${signal.confidence}%）`,
-    `【各维度得分】${signal.dimensions.map(d => `${d.label}:${d.score}`).join('，')}`,
+    signal.dimensions.length
+      ? `【量化评分与建议】${signal.score}/100 -> ${signal.actionLabel}（置信度 ${signal.confidence}%）\n【各维度得分】${signal.dimensions.map(d => `${d.label}:${d.score}`).join('，')}`
+      : `【规则信号】${signal.actionLabel}`,
     `【主要触发理由】${signal.reasons.join('；')}`,
     `【风险提示】${(signal.risks || []).join('；') || '无明显触发项'}`,
     `【参考价位】支撑=${signal.levels?.support ?? '--'}，压力=${signal.levels?.resistance ?? '--'}，建议止损=${signal.levels?.suggestedStopLoss ?? '--'}，目标=${signal.levels?.suggestedTakeProfit ?? '--'}`

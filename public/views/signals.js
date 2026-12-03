@@ -1,7 +1,8 @@
 import { channelLabel, esc, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
+import { infoTip } from './shared.js';
 
 /** 渲染信号记录、历史胜率和定时简报。 */
-export function renderSignals({ workspace, state, render, openPlanDialog, runAction, api, notify, refresh }) {
+export function renderSignals({ workspace, state, render, openPlanDialog, runAction }) {
   const { recentSignals, plans, emailLogs, scorecard, settings, enabledChannels } = state.data;
   const hasPush = enabledChannels.length > 0;
   const filtered = recentSignals.filter(s => {
@@ -31,7 +32,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
     <section class="section">
       <div class="section-header">
         <div>
-          <h2>历史信号胜率复盘（Signal Scorecard）</h2>
+          <h2>历史信号胜率复盘（Signal Scorecard）${infoTip('scorecard', 'Signal Scorecard 胜率复盘')}</h2>
           <p>买入信号看后市上涨为胜，卖出信号看后市下跌/避坑为胜；已验准历史可操作信号 ${sc.evaluatedTotal} 条</p>
         </div>
       </div>
@@ -61,7 +62,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
         ${sc.perTarget?.length ? `
           <div class="table-scroll">
             <table>
-              <thead><tr><th>标的</th><th>已验准信号数</th><th>胜率</th><th>平均正向有效幅度</th></tr></thead>
+              <thead><tr><th>标的</th><th>已验准信号数</th><th>胜率</th><th>平均正向有效幅度 ${infoTip('avgEdge', '平均正向有效幅度')}</th></tr></thead>
               <tbody>
                 ${sc.perTarget.map(t => `
                   <tr>
@@ -164,41 +165,36 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
     </div>
   `;
 
-  document.getElementById('btn-eval-scorecard').onclick = () => runAction('/api/scorecard/evaluate', {}, result => {
+  const evalBtn = document.getElementById('btn-eval-scorecard');
+  evalBtn.onclick = () => runAction('/api/scorecard/evaluate', {}, result => {
     if (!result.pendingCount) return '暂无可复盘的历史信号';
     const updated = `复盘已更新 ${result.updatedCount} 条信号`;
     if (!result.errors.length) return updated;
     const [first] = result.errors;
     return `${updated}，${result.errors.length} 项未完成：${first.target} ${first.error}`;
-  });
+  }, { button: evalBtn, busyText: '验准中…' });
   workspace.querySelectorAll('[data-filter]').forEach(btn => {
     btn.onclick = () => { state.signalFilter = btn.dataset.filter; render(); };
   });
   workspace.querySelectorAll('[data-review]').forEach(btn => {
-    btn.onclick = () => runAction('/api/signals/review', { id: btn.dataset.review }, 'AI 二次复核完成');
+    btn.onclick = () => runAction('/api/signals/review', { id: btn.dataset.review }, 'AI 二次复核完成', { button: btn, busyText: '复核中…' });
   });
   workspace.querySelectorAll('[data-email]').forEach(btn => {
-    btn.onclick = () => runAction('/api/signals/email', { id: btn.dataset.email }, '信号已推送');
+    btn.onclick = () => runAction('/api/signals/email', { id: btn.dataset.email }, '信号已推送', { button: btn, busyText: '推送中…' });
   });
   document.getElementById('btn-add-plan').onclick = () => openPlanDialog();
   workspace.querySelectorAll('[data-run-plan]').forEach(btn => {
-    btn.onclick = async () => {
-      try {
-        const plan = await api('/api/plans/run', { id: btn.dataset.runPlan });
-        notify(plan?.lastMessage || '定时计划已删除', ['failed', 'partial'].includes(plan?.lastStatus));
-        await refresh(true);
-      } catch (error) {
-        if (error.status === 401) return;
-        notify(error.message, true);
-      }
-    };
+    btn.onclick = () => runAction('/api/plans/run', { id: btn.dataset.runPlan }, plan => ({
+      text: plan?.lastMessage || '定时计划已删除',
+      isError: ['failed', 'partial'].includes(plan?.lastStatus)
+    }), { button: btn, busyText: '执行中…' });
   });
   workspace.querySelectorAll('[data-edit-plan]').forEach(btn => {
     btn.onclick = () => openPlanDialog(plans.find(p => p.id === btn.dataset.editPlan));
   });
   workspace.querySelectorAll('[data-del-plan]').forEach(btn => {
     btn.onclick = () => {
-      if (confirm('确认删除该定时简报计划？')) runAction('/api/plans/delete', { id: btn.dataset.delPlan }, '已删除计划');
+      if (confirm('确认删除该定时简报计划？')) runAction('/api/plans/delete', { id: btn.dataset.delPlan }, '已删除计划', { button: btn, busyText: '删除中…' });
     };
   });
 }

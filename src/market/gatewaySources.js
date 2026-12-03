@@ -44,7 +44,7 @@ export function createGatewayDailySources(client) {
   const makeSource = (vendor, supports) => ({
     id: vendor,
     via: 'gateway',
-    supportsHistoricalThrough: vendor === 'tencent' || vendor === 'eastmoney',
+    supportsHistoricalThrough: true,
     async bars(_context, symbol, { period, mode, limit, through }) {
       if (period || !supports(symbol, mode) || client.isCircuitOpen()) return [];
       try {
@@ -58,11 +58,12 @@ export function createGatewayDailySources(client) {
     }
   });
 
+  const shenzhenOrShanghai = symbol => ['SH', 'SZ'].includes(symbol.market ?? symbol.tencentCode?.slice(0, 2).toUpperCase());
   return [
     makeSource('tencent', (symbol, mode) => !(symbol.kind === 'index' && mode === 'qfq')),
-    makeSource('sina', (symbol, mode) => mode === 'raw' && (symbol.market === 'SH' || symbol.market === 'SZ')),
+    makeSource('sina', (symbol, mode) => mode === 'raw' && shenzhenOrShanghai(symbol)),
     makeSource('eastmoney', (symbol, mode) => !(symbol.kind === 'index' && mode === 'qfq')),
-    makeSource('sohu', (symbol, mode) => mode === 'raw' && symbol.kind === 'stock' && (symbol.market === 'SH' || symbol.market === 'SZ'))
+    makeSource('sohu', (symbol, mode) => mode === 'raw' && symbol.kind === 'stock' && shenzhenOrShanghai(symbol))
   ];
 }
 

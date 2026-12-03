@@ -1,0 +1,293 @@
+import {
+  CandlestickSeries,
+  ColorType,
+  createChart,
+  createSeriesMarkers,
+  CrosshairMode,
+  HistogramSeries,
+  LineSeries,
+  LineStyle
+} from '../vendor/lightweight-charts.standalone.production.mjs';
+
+const activeDestroyers = new Set();
+
+/** 视图切换或重绘前销毁全部轻量图表实例与 ResizeObserver，避免残留 Canvas 内存泄漏。 */
+export function destroyActiveCharts() {
+  for (const destroy of [...activeDestroyers]) {
+    try { destroy(); } catch {}
+  }
+  activeDestroyers.clear();
+}
+
+function markerStyle(m) {
+  if (m.type === 'buy') return { position: 'belowBar', color: '#d93025', shape: 'arrowUp', text: '买' };
+  if (m.type === 'sell_half') return { position: 'aboveBar', color: '#e37400', shape: 'arrowDown', text: '减半' };
+  if (m.type === 'stop') return { position: 'aboveBar', color: '#7c3aed', shape: 'circle', text: '止损' };
+  return { position: 'aboveBar', color: '#137333', shape: 'arrowDown', text: '卖' };
+}
+
+const STOP_COLORS = { init: '#be123c', breakeven: '#d97706', chandelier: '#7c3aed', trailing: '#7c3aed' };
+
+/** 样本外分界随时间轴缩放、平移和容器尺寸同步。 */
+function addSampleDivider(stage, chart, date) {
+  if (!date) return () => {};
+  const divider = document.createElement('div');
+  divider.className = 'kline-sample-divider';
+  divider.setAttribute('aria-label', '样本外分界 ' + date);
+  stage.append(divider);
+  const scale = chart.timeScale();
+  const update = () => {
+    const x = scale.timeToCoordinate(date);
+    divider.hidden = x == null || x < 0 || x > scale.width();
+    if (!divider.hidden) divider.style.left = x + 'px';
+  };
+  scale.subscribeVisibleLogicalRangeChange(update);
+  scale.subscribeSizeChange(update);
+  update();
+  return () => {
+    scale.unsubscribeVisibleLogicalRangeChange(update);
+    scale.unsubscribeSizeChange(update);
+    divider.remove();
+  };
+}
+
+/** 初始化失败时释放图表，避免影响表单和交易明细。 */
+function mountChart(stage, options, setup) {
+  const cleanups = [];
+  let chart;
+  let destroyed = false;
+  const destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    activeDestroyers.delete(destroy);
+    try {
+      for (const cleanup of cleanups.reverse()) cleanup();
+    } finally {
+      chart?.remove();
+    }
+  };
+  try {
+    chart = createChart(stage, options);
+    const focusDate = setup(chart, cleanups);
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(entries => {
+        const width = entries[0]?.contentRect?.width;
+        if (!destroyed && width > 120) chart.applyOptions({ width: Math.floor(width) });
+      });
+      observer.observe(stage);
+      cleanups.push(() => observer.disconnect());
+    }
+    activeDestroyers.add(destroy);
+    return { destroy, focusDate };
+  } catch {
+    try { destroy(); } catch {}
+    stage.replaceChildren();
+    const note = document.createElement('div');
+    note.className = 'hint';
+    note.textContent = '图表加载失败，回测统计和交易明细仍可查看。';
+    stage.append(note);
+    return null;
+  }
+}
+
+/**
+ * 挂载单标的日 K 线 + 均线/VWAP + 止损轨 + 全量撮合买卖点交互图（离线 lightweight-charts@5.2.1）。
+ * 严格关闭内置会动态注入 <style> 的 attributionLogo，改由页面静态署名呈现，满足严格 style-src 'self' CSP。
+ */
+export function mountBacktestKlineChart(container, { chartData, strategyResult }) {
+  if (!container || !chartData?.bars?.length) return null;
+
+  const stageEl = container.querySelector('.kline-canvas');
+  const readoutEl = container.querySelector('.kline-readout');
+  if (!stageEl) return null;
+  const minMove = chartData.priceTick ?? 0.01;
+  const precision = minMove < 0.01 ? 3 : 2;
+  const priceFormat = { type: 'price', precision, minMove };
+  const fmtNum = v => Number.isFinite(v) ? v.toFixed(precision) : '--';
+
+  return mountChart(stageEl, {
+    width: Math.max(320, stageEl.clientWidth || 780),
+    height: 360,
+    layout: {
+      attributionLogo: false,
+      background: { type: ColorType.Solid, color: '#ffffff' },
+      textColor: '#334155',
+      fontSize: 12
+    },
+    grid: {
+      vertLines: { color: '#f1f5f9' },
+      horzLines: { color: '#f1f5f9' }
+    },
+    crosshair: { mode: CrosshairMode.Normal },
+    rightPriceScale: { borderColor: '#e2e8f0' },
+    timeScale: { borderColor: '#e2e8f0', timeVisible: false }
+  }, (chart, cleanups) => {
+    const bars = chartData.bars;
+    const barsByTime = new Map(bars.map(b => [b.time, b]));
+    const markers = Array.isArray(strategyResult?.markers) ? strategyResult.markers : [];
+    const markersByTime = new Map();
+    for (const m of markers) {
+      if (!markersByTime.has(m.time)) markersByTime.set(m.time, []);
+      markersByTime.get(m.time).push(m);
+    }
+    const stopTrack = Array.isArray(strategyResult?.stopTrack) ? strategyResult.stopTrack : [];
+    const stopByTime = new Map(stopTrack.map(s => [s.time, s]));
+
+    // A 股红涨绿跌蜡烛图
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      priceFormat,
+      upColor: '#d93025',
+      downColor: '#137333',
+      borderVisible: false,
+      wickUpColor: '#d93025',
+      wickDownColor: '#137333'
+    });
+    candleSeries.setData(bars.map(b => ({
+      time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
+    })));
+
+    // 底部 18% 成交量柱
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: ''
+    });
+    volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    volumeSeries.setData(bars.map(b => ({
+      time: b.time,
+      value: b.volume || 0,
+      color: b.close >= b.open ? 'rgba(217, 48, 37, 0.32)' : 'rgba(19, 115, 51, 0.32)'
+    })));
+
+    const overlayGroups = {
+      ma20: [{ key: 'ma20', color: '#2563eb' }],
+      ma60: [{ key: 'ma60', color: '#d97706' }],
+      vwap: [{ key: 'vwap20', color: '#7c3aed' }],
+      boll: [{ key: 'bollUpper', color: '#0f766e' }, { key: 'bollLower', color: '#0f766e' }]
+    };
+    const overlays = new Map(Object.entries(overlayGroups).map(([group, fields]) => [group, fields.map(({ key, color }) => {
+      const series = chart.addSeries(LineSeries, {
+        color, lineWidth: 1, visible: group !== 'boll', priceFormat, priceLineVisible: false, lastValueVisible: false
+      });
+      series.setData(bars.map(bar => bar[key] == null ? { time: bar.time } : { time: bar.time, value: bar[key] }));
+      return series;
+    })]));
+
+    // 每段保护线只覆盖真实持仓日期，同一段内按阶段着色。
+    const stopLines = [];
+    let run = [];
+    let previousStage = null;
+    const addStopLine = () => {
+      if (!run.length) return;
+      const series = chart.addSeries(LineSeries, {
+        color: STOP_COLORS[previousStage] ?? '#be123c', lineWidth: 1, lineStyle: LineStyle.Dashed,
+        priceFormat, priceLineVisible: false, lastValueVisible: false
+      });
+      series.setData(run);
+      stopLines.push(series);
+      run = [];
+    };
+    for (const bar of bars) {
+      const stop = stopByTime.get(bar.time);
+      if (!stop || stop.stage !== previousStage) {
+        addStopLine();
+        previousStage = stop?.stage ?? null;
+      }
+      if (stop) run.push({ time: bar.time, value: stop.value });
+    }
+    addStopLine();
+    overlays.set('stop', stopLines);
+    for (const control of container.querySelectorAll('[data-chart-layer]')) {
+      const lines = overlays.get(control.dataset.chartLayer) ?? [];
+      const apply = () => lines.forEach(series => series.applyOptions({ visible: control.checked }));
+      control.addEventListener('change', apply);
+      cleanups.push(() => control.removeEventListener('change', apply));
+      apply();
+    }
+
+    // 全量撮合买卖点标记（含样本内外切分提示）
+    const chartMarkers = markers
+      .filter(m => barsByTime.has(m.time))
+      .map(m => ({ time: m.time, ...markerStyle(m) }))
+      .sort((a, b) => a.time.localeCompare(b.time));
+    if (chartMarkers.length) {
+      createSeriesMarkers(candleSeries, chartMarkers);
+    }
+
+    // 悬停同步读数栏：同时显示复盘展示口径与策略当时计算值/原始成交价
+    const renderReadout = time => {
+      if (!readoutEl) return;
+      const bar = barsByTime.get(time) ?? bars.at(-1);
+      if (!bar) return;
+      const stop = stopByTime.get(bar.time);
+      const dayMarkers = markersByTime.get(bar.time) || [];
+      const corpSuffix = chartData.hasCorporateActions
+        ? `（当时原价 收 ${fmtNum(bar.rawClose)}${bar.rawMa20 != null ? ` / MA20 ${fmtNum(bar.rawMa20)}` : ''}）`
+        : '';
+      const stopText = stop
+        ? ` · 保护轨 ${fmtNum(stop.value)}${chartData.hasCorporateActions && stop.rawValue != null ? `(原 ${fmtNum(stop.rawValue)})` : ''}`
+        : '';
+      const markerText = dayMarkers.length
+        ? ' · ' + dayMarkers.map(m => `${m.type === 'buy' ? '买入' : m.type === 'stop' ? '止损' : m.type === 'sell_half' ? '减半' : '卖出'} @ ${fmtNum(m.price)}${chartData.hasCorporateActions ? `(实成 ${fmtNum(m.rawPrice)})` : ''}${m.reason ? `「${m.reason}」` : ''}`).join('；')
+        : '';
+      readoutEl.textContent = `${bar.time}  开 ${fmtNum(bar.open)} 高 ${fmtNum(bar.high)} 低 ${fmtNum(bar.low)} 收 ${fmtNum(bar.close)}${corpSuffix}  MA20 ${fmtNum(bar.ma20)}  MA60 ${fmtNum(bar.ma60)}${stopText}${markerText}`;
+    };
+    renderReadout(bars.at(-1)?.time);
+
+    chart.subscribeCrosshairMove(param => {
+      const time = param?.time;
+      const date = typeof time === 'string' ? time : time?.year
+        ? [time.year, String(time.month).padStart(2, '0'), String(time.day).padStart(2, '0')].join('-')
+        : null;
+      renderReadout(date ?? bars.at(-1)?.time);
+    });
+
+    chart.timeScale().fitContent();
+
+    cleanups.push(addSampleDivider(stageEl, chart, chartData.inSampleEnd));
+    return date => {
+      const index = bars.findIndex(bar => bar.time === date);
+      if (index < 0) return;
+      chart.timeScale().setVisibleLogicalRange({ from: index - 12, to: index + 12 });
+      renderReadout(date);
+      container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    };
+  });
+}
+
+/**
+ * 挂载多线净值对比图（用于 M3 18 只 ETF 轮动三线对比：轮动策略 vs 沪深300 vs 等权基准）。
+ */
+export function mountEquityCompareChart(container, { seriesList = [], inSampleEnd = '' }) {
+  if (!container || !seriesList.length) return null;
+  const stageEl = container.querySelector('.kline-canvas');
+  if (!stageEl) return null;
+  return mountChart(stageEl, {
+    width: Math.max(320, stageEl.clientWidth || 780),
+    height: 280,
+    layout: {
+      attributionLogo: false,
+      background: { type: ColorType.Solid, color: '#ffffff' },
+      textColor: '#334155',
+      fontSize: 12
+    },
+    grid: {
+      vertLines: { color: '#f1f5f9' },
+      horzLines: { color: '#f1f5f9' }
+    },
+    rightPriceScale: { borderColor: '#e2e8f0' },
+    timeScale: { borderColor: '#e2e8f0', timeVisible: false }
+  }, (chart, cleanups) => {
+    for (const item of seriesList) {
+      if (!item?.data?.length) continue;
+      const s = chart.addSeries(LineSeries, {
+        color: item.color || '#2563eb',
+        lineWidth: item.lineWidth || 2,
+        lineStyle: item.dashed ? LineStyle.Dashed : LineStyle.Solid,
+        priceLineVisible: false
+      });
+      s.setData(item.data);
+    }
+    chart.timeScale().fitContent();
+    cleanups.push(addSampleDivider(stageEl, chart, inSampleEnd));
+  });
+}

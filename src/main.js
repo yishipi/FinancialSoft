@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -12,6 +12,9 @@ import { AppError, busyError, decimal, integer, isBarDate, isTradableSymbol, MAR
 import { compareIntradayStrategies } from './intradayBacktester.js';
 import { MailService } from './mailer.js';
 import { backtestInputVersion, marketHistoryVersion } from './market/history.js';
+import { ALLOWED_BENCHMARK_CODES, currentStyleBenchmark, STYLE_BENCHMARK_LABELS, styleHistoryVersionKey } from './market/styleBenchmark.js';
+import { ATR_STYLE_STRATEGIES } from './strategyFactors.js';
+import { resolveTradingCosts } from './tradingCosts.js';
 import { MINUTE_PRICES_ENABLED, requireMinutePrices } from './market/features.js';
 import { MarketGatewayManager } from './market/gatewayManager.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
@@ -22,9 +25,14 @@ import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
 import { MarketScanner } from './scanner.js';
 import { evaluateSignalScorecard, summarizeScorecard } from './scorecard.js';
-import { currentRadarSnapshot, scanSectorRotationRadar } from './sectorRadar.js';
+import { isChandelierExitSignal } from './signalActions.js';
+import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from './sectorRadar.js';
+import { runRotationBacktest } from './rotationBacktester.js';
+import { DailyReviewService } from './dailyReview.js';
+import { DEFAULT_REVIEW_TIME, reviewScheduleMinutes, validateAgyCliPath } from './dailyReviewConfig.js';
+import { holdingValuationStatus } from './positionRisk.js';
 import { FinancialStore } from './store.js';
-import { filterCompletedDailyBars, filterCompletedIntradayBars, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
+import { filterCompletedDailyBars, filterCompletedIntradayBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
 export { filterCompletedDailyBars, filterCompletedIntradayBars };
 
 const GLOBAL_STRATEGY_LABELS = {
@@ -46,8 +54,11 @@ const ALLOWED_MARKET_MODES = ['sandbox', 'hybrid', 'gateway'];
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/vendor/lightweight-charts.standalone.production.mjs': ['vendor/lightweight-charts.standalone.production.mjs', 'text/javascript; charset=utf-8'],
+  '/vendor/LICENSE': ['vendor/LICENSE', 'text/plain; charset=utf-8'],
+  '/vendor/NOTICE': ['vendor/NOTICE', 'text/plain; charset=utf-8'],
   ...Object.fromEntries([
-    'app.js', 'api.js', 'dialogs.js', 'format.js', 'views/shared.js',
+    'app.js', 'api.js', 'dialogs.js', 'format.js', 'components/klineChart.js', 'views/shared.js',
     'views/dashboard.js', 'views/watchlist.js', 'views/backtest.js',
     'views/signals.js', 'views/sandboxes.js', 'views/settings.js'
   ].map(file => [`/${file}`, [file, 'text/javascript; charset=utf-8']]))
@@ -60,13 +71,15 @@ export async function startApp({
   root,
   port = 43228,
   autoSchedule = true,
+  autoDailyReview = autoSchedule,
   sandboxOptions,
   collectorFactory,
   marketMode,
   gatewayOptions,
   mailOptions,
   notifyOptions,
-  llmReviewer
+  llmReviewer,
+  dailyReviewOptions
 } = {}) {
   const requested = resolve(root || process.env.FINSOFT_DATA?.trim() || join(process.env.LOCALAPPDATA ?? homedir(), 'FinancialSoft'));
   await mkdir(requested, { recursive: true });
@@ -77,6 +90,7 @@ export async function startApp({
     return await startLocalServer(directory, {
       port,
       autoSchedule,
+      autoDailyReview,
       sandboxOptions,
       collectorFactory,
       marketMode,
@@ -84,6 +98,7 @@ export async function startApp({
       mailOptions,
       notifyOptions,
       llmReviewer,
+      dailyReviewOptions,
       releaseLock
     });
   } catch (error) {
@@ -116,7 +131,7 @@ async function startLocalServer(directory, options) {
   }
 }
 
-async function initializeLocalServer(directory, { port, autoSchedule, sandboxOptions, collectorFactory, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, releaseLock }, runtime) {
+async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
   const envModeRaw = process.env.FINSOFT_MARKET_MODE?.trim() || '';
   const envModeOverride = Boolean(marketMode == null && envModeRaw);
@@ -189,6 +204,16 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
       activeMarketOps--;
     }
   };
+  const dailyReview = runtime.dailyReview = new DailyReviewService({
+    store,
+    scanner,
+    collector,
+    notifier,
+    reviewsDir: join(directory, 'reviews'),
+    now: () => collector.now?.() ?? Date.now(),
+    withMarketOp,
+    ...dailyReviewOptions
+  });
 
   /** 候选网关在提交切换前归本次操作所有，服务退出也能中止它。 */
   const prepareGateway = async mode => {
@@ -265,7 +290,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
   };
 
   const api = createApiRoutes({
-    store, sandbox, collector, mail, notifier, scanner, setScheduling,
+    store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
     gatewayStatus, setMarketMode, withMarketOp
   });
@@ -300,9 +325,33 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
 
       if (request.method === 'GET' && urlPath === '/api/backtest/version') {
         const params = new URL(request.url, origin).searchParams;
-        const symbol = normalizeTradableSymbol(params.get('code'));
         const timeframe = readBacktestTimeframe(params.get('timeframe'));
-        return sendJson(response, 200, { historyVersion: currentBacktestVersion(store, symbol, collector.now?.() ?? Date.now(), timeframe) });
+        const codes = params.getAll('code');
+        const benchmarkParam = params.get('benchmarkCode');
+        const now = collector.now?.() ?? Date.now();
+        const version = code => currentBacktestVersion(store, normalizeTradableSymbol(code), now, timeframe);
+        const styleVersion = code => {
+          if (timeframe !== 'day') return null;
+          const sym = normalizeTradableSymbol(code);
+          const watched = store.findWatchBySecid(sym.secid);
+          const cfg = benchmarkParam !== null ? readBenchmarkConfig(benchmarkParam) : (watched?.benchmarkCode ?? 'auto');
+          return currentStyleBacktestVersion(store, sym, now, cfg);
+        };
+        if (codes.length > 1) {
+          return sendJson(response, 200, {
+            versions: Object.fromEntries(codes.map(code => [code, version(code)])),
+            styleVersions: Object.fromEntries(codes.map(code => [code, styleVersion(code)]))
+          });
+        }
+        return sendJson(response, 200, {
+          historyVersion: version(codes[0]),
+          styleHistoryVersion: styleVersion(codes[0])
+        });
+      }
+
+      if (request.method === 'GET' && urlPath === '/api/review/daily') {
+        const params = new URL(request.url, origin).searchParams;
+        return sendJson(response, 200, dailyReview.getReview(params.get('date') || ''));
       }
 
       if (request.method === 'GET' && urlPath === '/api/state') {
@@ -313,19 +362,29 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
         const { currentMarketSignal, ...status } = scanner.status(latestSignals, now);
         const watchlist = store.listWatchlist();
         const marketGateway = gatewayStatus(settings.marketMode);
-        if (new URL(request.url, origin).searchParams.get('health') === '1') {
+        const params = new URL(request.url, origin).searchParams;
+        if (params.get('health') === '1') {
           return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway });
         }
         const sandboxes = store.listSandboxes();
         const marketSnapshot = currentMarketSnapshot(store.latestMarketSnapshot(), now, holidays);
+        const today = getShanghaiTime(now).dateStr;
+        const displaySignals = Object.fromEntries(Object.entries(latestSignals).map(([key, signal]) => [key, {
+          ...signal,
+          quoteCurrent: store.acceptsSignalQuote(signal, now, holidays),
+          referenceQuoteCurrent: signal.levels?.quoteDate === today && isMarketQuoteCurrent({
+            ...signal.levels, price: signal.price, quoteUnverified: false
+          }, now, holidays)
+        }]));
         return sendJson(response, 200, {
           scanner: status,
           marketGateway,
           minutePricesEnabled: MINUTE_PRICES_ENABLED,
           currentMarketSignal,
           marketSnapshot,
-          watchlist,
-          latestSignals,
+          watchlist: watchlist.map(item => item.positionStatus === 'holding'
+            ? { ...item, ...holdingValuationStatus(item, store.readMarketHistory(item.tencentCode), today) } : item),
+          latestSignals: displaySignals,
           recentSignals: store.recentSignals({ limit: 80 }),
           radar: currentRadarSnapshot(store.latestRadarSnapshot(), store, now, holidays),
           scorecard: summarizeScorecard(store),
@@ -335,7 +394,9 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
           emailLogs: store.recentEmailLogs(50),
           settings,
           enabledChannels: notifier.enabledChannels(settings),
-          strategies: { global: ALLOWED_GLOBAL_STRATEGIES, target: ALLOWED_TARGET_STRATEGIES, labels: STRATEGY_LABELS }
+          dailyReview: dailyReview.statusSummary(params.get('reviewDate') || ''),
+          strategies: { global: ALLOWED_GLOBAL_STRATEGIES, target: ALLOWED_TARGET_STRATEGIES, labels: STRATEGY_LABELS },
+          styleBenchmarks: { codes: ALLOWED_BENCHMARK_CODES, labels: STYLE_BENCHMARK_LABELS }
         });
       }
 
@@ -365,12 +426,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, sandboxOpt
   });
   origin = `http://127.0.0.1:${server.address().port}`;
   if (autoSchedule) scanner.start();
+  if (autoDailyReview) dailyReview.start();
 
   return {
     origin,
     store,
     scanner,
     sandbox,
+    dailyReview,
     get gatewayManager() { return runtime.gatewayManager; },
     setMarketMode,
     launchUrl: `${origin}/#session=${launchToken}`,
@@ -409,7 +472,7 @@ async function closeLocalRuntime(runtime) {
   });
   try {
     const stopped = await Promise.allSettled([
-      serverClosed, scanner?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
+      serverClosed, scanner?.stop(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
     ]);
     const released = await Promise.allSettled([runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
     const failure = [...stopped, ...released].find(result => result.status === 'rejected');
@@ -430,7 +493,11 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp }) {
+function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp }) {
+  const backtestBindingKey = randomBytes(32);
+  // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
+  const backtestBindingToken = (symbol, version, runId, strategy) => createHmac('sha256', backtestBindingKey)
+    .update(JSON.stringify([symbol.secid, symbol.kind, version, runId, strategy])).digest('base64url');
   const readSymbol = input => normalizeTradableSymbol(input.code, text(input.kind, '类型', { optional: true }));
   const verifiedWatchQuote = async symbol => {
     const quote = await collector.lookupSymbol(symbol.secid, symbol.tencentCode);
@@ -470,6 +537,8 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         : (existing?.preferredStrategy || 'auto');
       if (!ALLOWED_TARGET_STRATEGIES.includes(preferredStrategy)) throw new AppError('专属策略无效');
 
+      const benchmarkCode = input.benchmarkCode === undefined ? existing?.benchmarkCode ?? 'auto' : readBenchmarkConfig(input.benchmarkCode);
+
       const positionStatus = input.positionStatus !== undefined
         ? text(input.positionStatus, '持仓状态')
         : (existing?.positionStatus || 'flat');
@@ -490,6 +559,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         targetSellPrice: decimal(input.targetSellPrice, '目标卖出价', { min: 0.001, max: 100000, optional: true }),
         stopLossPrice: decimal(input.stopLossPrice, '止损价', { min: 0.001, max: 100000, optional: true }),
         preferredStrategy,
+        benchmarkCode,
         positionStatus,
         ...details,
         note: text(input.note, '备注', { optional: true, max: 200 })
@@ -508,10 +578,14 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       const positionStatus = text(input.positionStatus, '持仓状态');
       if (!ALLOWED_POSITIONS.includes(positionStatus)) throw new AppError('持仓状态无效');
       const details = readPositionDetails(input);
+      const valuationRebaseDate = input.valuationRebaseDate;
+      const valuationBreakKey = input.valuationBreakKey === undefined ? undefined
+        : text(input.valuationBreakKey, '价格口径断点凭证', { max: 80 });
       if (input.confirmCurrentBasis === true) {
         if (positionStatus === 'holding' && !(details.costPrice > 0)) throw new AppError('请填写当前价格口径的持仓成本');
         if (positionStatus === 'sold_watch' && !(details.lastSellPrice > 0)) throw new AppError('请填写当前价格口径的卖出观察基准');
         if (positionStatus === 'flat') throw new AppError('请先选择持仓或卖后观察状态');
+        if (valuationRebaseDate !== undefined && !isBarDate(valuationRebaseDate)) throw new AppError('除权日期无效');
       }
       if (input.prefilledSignalId !== undefined || input.prefilledQuoteObservedAt !== undefined) {
         scanner.assertPositionPrefillAvailable(store.watchItem(id), {
@@ -520,7 +594,9 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
           price: positionStatus === 'holding' ? details.costPrice : positionStatus === 'sold_watch' ? details.lastSellPrice : null
         });
       }
-      return store.updateWatchPosition(id, { positionStatus, ...details, confirmCurrentBasis: input.confirmCurrentBasis === true, expectedRevision });
+      if (input.stopLossSale !== undefined && typeof input.stopLossSale !== 'boolean') throw new AppError('止损卖出标记无效');
+      return store.updateWatchPosition(id, { positionStatus, ...details, stopLossSale: input.stopLossSale === true,
+        confirmCurrentBasis: input.confirmCurrentBasis === true, valuationRebaseDate, valuationBreakKey, expectedRevision });
     }],
     ['/api/watchlist/strategy', input => withMarketOp(async () => {
       const strategy = text(input.strategy, '专属策略');
@@ -529,25 +605,44 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       const sym = id ? store.watchItem(id) : readSymbol(input);
       requireTradableSymbol(sym);
       const existing = id ? sym : store.findWatchBySecid(sym.secid);
+      const expectedRevision = id && input.decisionRevision !== undefined ? readWatchRevision(input) : existing?.decisionRevision;
       if (existing && existing.kind !== sym.kind) throw new AppError('自选标的类型与回测类型不一致，请先核对自选中的证券类型', {
         status: 409, code: 'watch_kind_mismatch'
       });
+      const fromBacktest = ['historyVersion', 'styleHistoryVersion', 'bindingRunId', 'bindingToken'].some(key => Object.hasOwn(input, key));
+      const isAtrStyle = ATR_STYLE_STRATEGIES.has(strategy);
+      const requestedBenchmark = input.benchmarkCode === undefined ? null : readBenchmarkConfig(input.benchmarkCode);
+      const submittedVersion = isAtrStyle ? (input.styleHistoryVersion ?? input.historyVersion) : input.historyVersion;
       const validateVersion = () => {
-        if (!Object.hasOwn(input, 'historyVersion')) return;
-        const version = currentBacktestVersion(store, sym, collector.now?.() ?? Date.now());
-        if (!version || input.historyVersion !== version) throw new AppError(
-          '行情已更新或失效，请重新运行回测后绑定', { status: 409, code: 'backtest_history_changed' }
+        if (!fromBacktest) return;
+        const current = store.findWatchBySecid(sym.secid);
+        if (existing?.id !== current?.id || (current && !current.enabled)) {
+          throw busyError('自选或启停状态已变更，请刷新后重试', 'watch_revision_changed');
+        }
+        const benchmarkConfig = current?.benchmarkCode ?? requestedBenchmark ?? 'auto';
+        const now = collector.now?.() ?? Date.now();
+        const version = isAtrStyle
+          ? currentStyleBacktestVersion(store, sym, now, benchmarkConfig)
+          : currentBacktestVersion(store, sym, now);
+        if (!version || submittedVersion !== version) throw new AppError(
+          isAtrStyle ? '风格基准配置或行情已更新/失效，请重新运行回测后绑定第 9 套策略' : '行情已更新或失效，请重新运行回测后绑定',
+          { status: 409, code: 'backtest_history_changed' }
         );
       };
       validateVersion();
       const { name } = await verifiedWatchQuote(sym);
       validateVersion();
+      if (fromBacktest && (typeof input.bindingRunId !== 'string' ||
+          !matchesToken(input.bindingToken, backtestBindingToken(sym, submittedVersion, input.bindingRunId, strategy)))) {
+        throw busyError('该策略未通过本次回测的绑定核验，请使用可绑定的回测结果', 'backtest_strategy_unavailable');
+      }
       if (existing) {
         const current = store.watchItem(existing.id);
         requireTradableSymbol(current);
-        return store.setWatchPreferredStrategy(current.id, strategy, existing.decisionRevision);
+        return store.setWatchPreferredStrategy(current.id, strategy, expectedRevision);
       }
-      return store.saveWatchItem({ ...sym, name, enabled: true, preferredStrategy: strategy });
+      return store.saveWatchItem({ ...sym, name, enabled: true, preferredStrategy: strategy,
+        benchmarkCode: requestedBenchmark ?? 'auto' });
     })],
     ['/api/watchlist/delete', input => {
       const item = store.deleteWatchItem(text(input.id, '标的ID'), readWatchRevision(input));
@@ -555,6 +650,69 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       return item;
     }],
     ['/api/radar/scan', () => withMarketOp(() => scanSectorRotationRadar(collector, store))],
+    ['/api/rotation/backtest', input => withMarketOp(async () => {
+      const settings = store.settings();
+      const days = readInteger(input.days ?? 300, '轮动回测周期(交易日)', 90, 550);
+      const initialCapital = decimal(input.initialCapital ?? 100_000, '初始资金', { min: 10000, max: 1e8 });
+      const { commissionRate, minCommission, slippageRate } = resolveTradingCosts(input, settings);
+      const holidays = parseHolidays(settings.holidays);
+      const limit = Math.min(660, days + 80);
+      const now = collector.now?.() ?? Date.now();
+      const benchmarkHist = await collector.collectBenchmarkHistory(limit, { requireCurrent: true });
+      const completedSh = filterCompletedDailyBars(benchmarkHist?.raw ?? [], now);
+      requireBacktestThroughLatestClose(completedSh, now, holidays);
+      const etfHistoryMap = {};
+      for (let offset = 0; offset < RADAR_ETF_POOL.length; offset += 3) {
+        await Promise.all(RADAR_ETF_POOL.slice(offset, offset + 3).map(async meta => {
+          const sym = normalizeTradableSymbol(meta.code, 'etf');
+          try {
+            const seg = await collector.collectSegmentedBacktestHistory(sym, limit, { listedDate: meta.listedDate });
+            etfHistoryMap[meta.code] = {
+              ...seg,
+              verifiedSegments: (seg.verifiedSegments || []).map(s => ({
+                raw: filterCompletedDailyBars(s.raw, now),
+                adjusted: filterCompletedDailyBars(s.adjusted, now)
+              })).filter(s => s.raw.length)
+            };
+          } catch (error) {
+            if (error.code !== 'data_unavailable') return error; // 验证要求与非行情异常由接口原样返回
+            etfHistoryMap[meta.code] = { ok: false, listedDate: meta.listedDate };
+          }
+          return null;
+        })).then(errors => {
+          const error = errors.find(Boolean);
+          if (error) throw error;
+        });
+      }
+      const deliveredAt = collector.now?.() ?? Date.now();
+      requireBacktestThroughLatestClose(completedSh, deliveredAt, holidays);
+      verifyBacktestInput(store, { tencentCode: 'sh000001' }, { historyVersion: benchmarkHist.historyVersion }, holidays, 'day');
+      for (const meta of RADAR_ETF_POOL) {
+        const input = etfHistoryMap[meta.code];
+        const symbol = normalizeTradableSymbol(meta.code, 'etf');
+        if (input?.rotationVersion) {
+          const snapshot = store.readRotationHistory(symbol.tencentCode);
+          const calendarKey = JSON.stringify([...new Set(parseHolidays(store.settings().holidays))].sort());
+          if (snapshot?.rotationVersion !== input.rotationVersion || snapshot.calendarKey !== calendarKey) {
+            throw new AppError('轮动回测期间已核验日 K 或交易日历发生变化，请重试',
+              { status: 409, code: 'backtest_history_changed' });
+          }
+        } else if (input?.historyVersion) {
+          verifyBacktestInput(store, symbol, { historyVersion: input.historyVersion }, holidays, 'day');
+        }
+      }
+      return runRotationBacktest({
+        pool: RADAR_ETF_POOL,
+        etfHistoryMap,
+        marketDailyBars: completedSh,
+        holidays,
+        days,
+        initialCapital,
+        commissionRate,
+        minCommission,
+        slippageRate
+      });
+    })],
     ['/api/scorecard/evaluate', () => withMarketOp(async () => {
       const result = await evaluateSignalScorecard(store, collector, { nowMs: collector.now?.() ?? Date.now(), forceRecalc: true });
       if (!result.checkedTargets && result.errors.length) {
@@ -570,7 +728,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       if (!signal) throw new AppError('信号记录不存在', { status: 404 });
       scanner.assertSignalAvailable(signal);
       store.pinSignalToHistory(signal);
-      const { currentMarketSignal: latestMarket } = scanner.marketDecision();
+      const latestMarket = isChandelierExitSignal(signal) ? null : scanner.marketDecision().currentMarketSignal;
       const result = await notifier.sendSignal(signal, latestMarket, '手动推送');
       if (!result.sent) throw new AppError(`推送失败：${result.error}`, { status: 502 });
       store.updateSignalEmail(signal.id, { emailed: true, emailStatus: `手动${result.summary || '已推送'}` });
@@ -618,10 +776,10 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       const watched = store.findWatchBySecid(sym.secid);
       if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
       const timeframe = readBacktestTimeframe(input.timeframe);
+      const settings = store.settings();
       const initialCapital = decimal(input.initialCapital ?? 100_000, '初始资金', { min: 10000, max: 1e8 });
-      const commissionRate = decimal(input.commissionRate ?? 0.00025, '佣金费率', { min: 0, max: 0.01 });
-      const slippageRate = decimal(input.slippageRate ?? 0.001, '滑点比例', { min: 0, max: 0.03 });
-      const holidays = parseHolidays(store.settings().holidays);
+      const { commissionRate, minCommission, slippageRate } = resolveTradingCosts(input, settings);
+      const holidays = parseHolidays(settings.holidays);
 
       if (timeframe !== 'day') {
         const hist = await collector.collectIntradayBacktestHistory(sym, timeframe);
@@ -650,6 +808,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
           archiveStats: hist.archiveStats,
           initialCapital,
           commissionRate,
+          minCommission,
           slippageRate
         });
         const deliveredAt = collector.now?.() ?? Date.now();
@@ -660,9 +819,11 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       }
 
       const days = readInteger(input.days ?? 300, '回测周期(交易日)', 90, 550);
+      const includeChart = input.includeChart === true;
+      const benchmarkConfig = input.benchmarkCode === undefined ? watched?.benchmarkCode ?? 'auto' : readBenchmarkConfig(input.benchmarkCode);
       const targetLen = days + BACKTEST_WARMUP;
       // 多拉 2 根用于补偿盘中未收盘 K 线剔除，过滤后再精确截回 targetLen，确保请求 180 日即精确回测 180 日
-      const hist = await collector.collectBacktestHistory(sym, targetLen + 2);
+      const hist = await collector.collectBacktestHistory(sym, targetLen + 2, { benchmarkConfig });
       requireListedSymbolName(sym, hist.name);
       const now = collector.now?.() ?? Date.now();
       const completedBars = filterCompletedDailyBars(hist.bars, now).slice(-targetLen);
@@ -680,20 +841,66 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         name: hist.name,
         initialCapital,
         commissionRate,
-        slippageRate
+        minCommission,
+        slippageRate,
+        includeChart
       });
       const deliveredAt = collector.now?.() ?? Date.now();
       requireBacktestThroughLatestClose(completedBars, deliveredAt, holidays);
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
       const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
-      const canBind = Boolean(historyVersion && result.period.endDate === latestCompletedTradingDate(deliveredAt, holidays) &&
-        result.historyCoverage.canCompare);
+      const latestClose = latestCompletedTradingDate(deliveredAt, holidays);
+      const canBind = Boolean(historyVersion && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
+        currentBacktestVersion(store, sym, deliveredAt, 'day') === historyVersion);
+      const styleBench = hist.styleBenchmark ?? null;
+      const styleBenchCurrentVersion = styleBench?.effectiveCode
+        ? verifiedStyleHistoryVersion(store, styleBench.effectiveCode, latestClose)
+        : null;
+      const collectedStyleVersion = styleBench?.effectiveCode
+        ? styleHistoryVersionKey(historyVersion, {
+          benchmarkConfig, effectiveStyleBenchmarkCode: styleBench.effectiveCode, styleBenchmarkVersion: styleBench.version
+        }) : null;
+      const styleBenchStable = Boolean(styleBench?.available && styleBench.version === styleBenchCurrentVersion &&
+        collectedStyleVersion && currentStyleBacktestVersion(store, sym, deliveredAt, benchmarkConfig) === collectedStyleVersion);
+      const styleHistoryVersion = canBind && styleBenchStable ? collectedStyleVersion : null;
+      const snapshotVersion = createHash('sha256').update(JSON.stringify([
+        days, result.period.startDate, result.period.endDate, sym.secid,
+        hist.historyVersion ?? completedRaw ?? completedBars,
+        hist.benchmarkVersion ?? hist.historyEvidence?.marketDailyBars ?? null,
+        benchmarkConfig, styleBench?.effectiveCode ?? null, styleBench?.version ?? null,
+        [...new Set(holidays)].sort(), [initialCapital, commissionRate, minCommission, slippageRate]
+      ])).digest('base64url');
+      const bindingRunId = canBind ? randomBytes(16).toString('base64url') : null;
       return {
         timeframe: 'day',
         timeframeLabel: '日K（长期宏观）',
         historyVersion: canBind ? historyVersion : null,
+        styleHistoryVersion,
+        styleBenchmark: styleBench,
+        snapshotVersion,
+        ...result,
         canBind,
-        ...result
+        bindingRunId,
+        results: result.results.map(strategy => {
+          const isAtr = ATR_STYLE_STRATEGIES.has(strategy.strategyId);
+          if (isAtr) {
+            if (canBind && styleHistoryVersion && !strategy.comparisonUnavailableReason) {
+              return {
+                ...strategy,
+                styleHistoryVersion,
+                bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId)
+              };
+            }
+            return {
+              ...strategy,
+              styleHistoryVersion: null,
+              comparisonUnavailableReason: strategy.comparisonUnavailableReason || (canBind && !styleBenchStable ? '风格基准日 K 未就绪或已更新，第 9 套暂不可绑定' : '')
+            };
+          }
+          return canBind && !strategy.comparisonUnavailableReason
+            ? { ...strategy, bindingToken: backtestBindingToken(sym, historyVersion, bindingRunId, strategy.strategyId) }
+            : strategy;
+        })
       };
     })],
     ['/api/settings/save', async input => {
@@ -729,6 +936,11 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         patch.alertMinLevel = lv;
       }
       if (input.holidays != null) patch.holidays = text(input.holidays, '节假日列表', { optional: true, max: 2000 });
+
+      if (input.tradingCosts != null) {
+        const tc = record(input.tradingCosts, '默认交易费用配置');
+        patch.tradingCosts = resolveTradingCosts(tc, current);
+      }
 
       if (input.smtp != null) {
         const s = record(input.smtp, 'SMTP 配置');
@@ -798,6 +1010,26 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
         };
       }
 
+      if (input.dailyReview != null) {
+        const dr = record(input.dailyReview, '每日盘后复盘配置');
+        const scheduleTime = text(dr.scheduleTime ?? current.dailyReview?.scheduleTime ?? DEFAULT_REVIEW_TIME, '复盘时间', { optional: true, max: 10 }) || DEFAULT_REVIEW_TIME;
+        if (reviewScheduleMinutes(scheduleTime) == null) throw new AppError('复盘时间须为 15:05～23:59，格式为 HH:MM');
+        const rawCliPath = dr.cliPath ?? current.dailyReview?.cliPath;
+        const cliPath = validateAgyCliPath(rawCliPath === '' ? undefined : rawCliPath);
+        const effort = text(dr.effort ?? current.dailyReview?.effort ?? 'medium', '推理强度', { optional: true, max: 20 }) || 'medium';
+        if (!['low', 'medium', 'high'].includes(effort)) throw new AppError('推理强度仅支持 low / medium / high');
+        patch.dailyReview = {
+          enabled: Boolean(dr.enabled),
+          scheduleTime,
+          cliPath,
+          model: text(dr.model ?? '', '复盘模型名称', { optional: true, max: 100 }),
+          effort,
+          allowWebSearch: dr.allowWebSearch !== false,
+          timeoutSeconds: readInteger(dr.timeoutSeconds ?? current.dailyReview?.timeoutSeconds ?? 180, '复盘超时秒数', 30, 600),
+          autoPush: dr.autoPush !== false
+        };
+      }
+
       store.saveSettings(patch);
       if (patch.holidays !== undefined && patch.holidays !== current.holidays) await getGatewayManager()?.syncCalendar();
       return store.publicSettings();
@@ -813,10 +1045,18 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, s
       const current = store.settings();
       return mail.sendTestEmail(restoreNotificationConfig('smtp', input.smtp, current));
     }],
-    ['/api/mail/summary', async () => {
-      const { market, signals, radar } = scanner.summarySnapshots();
-      return await notifier.sendSummary(market, signals, 'A股盘面即时汇总', radar);
-    }]
+    ['/api/mail/summary', () => scanner.sendCurrentSummary('A股盘面即时汇总')],
+    ['/api/review/daily/run', input => dailyReview.startAsync({
+      date: text(input.date ?? '', '复盘日期', { optional: true, max: 20 }) || undefined,
+      force: Boolean(input.force),
+      skipScan: Boolean(input.skipScan),
+      push: input.push === undefined ? undefined : Boolean(input.push),
+      trigger: 'manual'
+    })],
+    ['/api/review/daily/push', input => dailyReview.pushSavedReview(
+      text(input.date ?? '', '复盘日期', { optional: true, max: 20 }) || ''
+    )],
+    ['/api/review/daily/test', input => dailyReview.testCli(input.cliPath)]
   ]);
 }
 
@@ -870,6 +1110,26 @@ function currentBacktestVersion(store, symbol, now, timeframe = 'day') {
     if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
   }
   return backtestInputVersion(historyVersion, marketHistoryVersion(benchmark), holidays, minutes);
+}
+
+/** 第 9 套 atr_vol_trend 专属风格版本核验：在顶层版本之外额外覆盖风格基准配置、实际生效代码与版本。 */
+function currentStyleBacktestVersion(store, symbol, now, rawBenchmarkConfig = 'auto') {
+  const baseVersion = currentBacktestVersion(store, symbol, now, 'day');
+  if (!baseVersion) return null;
+  const holidays = parseHolidays(store.settings().holidays);
+  const requiredDate = latestCompletedTradingDate(now, holidays);
+  const benchmark = currentStyleBenchmark(symbol, rawBenchmarkConfig, requiredDate, code => store.readMarketHistory(code));
+  return benchmark ? styleHistoryVersionKey(baseVersion, benchmark) : null;
+}
+
+function verifiedStyleHistoryVersion(store, code, requiredDate) {
+  return marketHistoryVersion(store.readMarketHistory(code), requiredDate, { requireDualSource: true });
+}
+
+function readBenchmarkConfig(input) {
+  const value = (text(input, '风格基准', { optional: true, max: 20 }) || 'auto').toLowerCase();
+  if (!ALLOWED_BENCHMARK_CODES.includes(value)) throw new AppError('风格基准配置无效');
+  return value;
 }
 
 function readWatchRevision(input) {
@@ -944,7 +1204,7 @@ async function main() {
   const port = Number(process.env.FINSOFT_PORT ?? 43228);
   const desktop = process.argv.includes('--desktop');
   const autoSchedule = !desktop || process.env.FINSOFT_AUTO_SCHEDULE === '1';
-  const app = await startApp({ port: integer(port, '本机端口', 0, 65535), autoSchedule });
+  const app = await startApp({ port: integer(port, '本机端口', 0, 65535), autoSchedule, autoDailyReview: true });
   const input = desktop ? createInterface({ input: process.stdin }) : null;
   const send = msg => console.log(JSON.stringify(msg));
   let closing = false;

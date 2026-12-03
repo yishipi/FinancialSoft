@@ -2,26 +2,26 @@ import { AppError, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from './input
 import { calcKalmanTrend, detectMarketRegimeHMM, precomputeRSRSSeries } from './shortTermMath.js';
 import { isMarketQuoteCurrent, parseHolidays } from './tradingClock.js';
 
-/** 主流高流动性宽基 + 行业赛道 ETF 轮动观察池（18 只） */
+/** 主流高流动性宽基 + 行业赛道 ETF 轮动观察池（18 只，附交易所已核验上市日期） */
 export const RADAR_ETF_POOL = [
-  { code: '510300', label: '沪深300ETF', sector: '大盘蓝筹' },
-  { code: '159915', label: '创业板ETF', sector: '成长宽基' },
-  { code: '588000', label: '科创50ETF', sector: '硬科技宽基' },
-  { code: '512100', label: '中证1000ETF', sector: '中小盘成长' },
-  { code: '515050', label: '通信ETF', sector: '通信/5G' },
-  { code: '512480', label: '半导体ETF', sector: '半导体芯片' },
-  { code: '512720', label: '计算机ETF', sector: '信创/软件' },
-  { code: '159869', label: '游戏ETF', sector: '传媒游戏' },
-  { code: '515030', label: '新能源车ETF', sector: '新能源车' },
-  { code: '515790', label: '光伏ETF', sector: '光伏新能源' },
-  { code: '512660', label: '军工ETF', sector: '国防军工' },
-  { code: '512010', label: '医药ETF', sector: '医疗医药' },
-  { code: '159928', label: '消费ETF', sector: '大消费' },
-  { code: '512880', label: '证券ETF', sector: '非银券商' },
-  { code: '512800', label: '银行ETF', sector: '国有/股份行' },
-  { code: '510880', label: '红利ETF', sector: '高股息红利' },
-  { code: '518880', label: '黄金ETF(T+0)', sector: '贵金属避险' },
-  { code: '515220', label: '煤炭ETF', sector: '周期资源' }
+  { code: '510300', label: '沪深300ETF', sector: '大盘蓝筹', listedDate: '2012-05-28' },
+  { code: '159915', label: '创业板ETF', sector: '成长宽基', listedDate: '2011-12-09' },
+  { code: '588000', label: '科创50ETF', sector: '硬科技宽基', listedDate: '2020-11-16' },
+  { code: '512100', label: '中证1000ETF', sector: '中小盘成长', listedDate: '2016-11-04' },
+  { code: '515050', label: '通信ETF', sector: '通信/5G', listedDate: '2019-10-16' },
+  { code: '512480', label: '半导体ETF', sector: '半导体芯片', listedDate: '2019-06-12' },
+  { code: '512720', label: '计算机ETF', sector: '信创/软件', listedDate: '2019-08-16' },
+  { code: '159869', label: '游戏ETF', sector: '传媒游戏', listedDate: '2021-03-05' },
+  { code: '515030', label: '新能源车ETF', sector: '新能源车', listedDate: '2020-03-04' },
+  { code: '515790', label: '光伏ETF', sector: '光伏新能源', listedDate: '2020-12-18' },
+  { code: '512660', label: '军工ETF', sector: '国防军工', listedDate: '2016-08-08' },
+  { code: '512010', label: '医药ETF', sector: '医疗医药', listedDate: '2013-10-28' },
+  { code: '159928', label: '消费ETF', sector: '大消费', listedDate: '2013-09-16' },
+  { code: '512880', label: '证券ETF', sector: '非银券商', listedDate: '2016-08-08' },
+  { code: '512800', label: '银行ETF', sector: '国有/股份行', listedDate: '2017-08-03' },
+  { code: '510880', label: '红利ETF', sector: '高股息红利', listedDate: '2007-01-18' },
+  { code: '518880', label: '黄金ETF(T+0)', sector: '贵金属避险', listedDate: '2013-07-29' },
+  { code: '515220', label: '煤炭ETF', sector: '周期资源', listedDate: '2020-03-02' }
 ];
 
 const pendingRadarScans = new WeakMap();

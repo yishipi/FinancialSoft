@@ -6,7 +6,7 @@ import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyzeMarket, analyzeTarget, getIntradayProgress } from '../src/analyzer.js';
-import { clampToExchangeLimits, compareAllStrategies, evaluateStrategySignal, getExchangeLimitPrices, isLimitDownPrice, isLimitUpPrice, runBacktest } from '../src/backtester.js';
+import { BACKTEST_STRATEGIES, clampToExchangeLimits, compareAllStrategies, evaluateStrategySignal, getExchangeLimitPrices, isLimitDownPrice, isLimitUpPrice, runBacktest } from '../src/backtester.js';
 import { nextCronTime, previewCron } from '../src/cron.js';
 import { computeTechnicalSnapshot } from '../src/indicators.js';
 import { AppError, normalizeSymbol } from '../src/input.js';
@@ -503,10 +503,11 @@ test('local historical backtester enforces T+1, fees, and compares all 6 strateg
   }
 
   const comp = compareAllStrategies({ bars, symbol: { code: '600519', kind: 'stock' }, name: '测试标的' });
-  assert.equal(comp.results.length, 8);
+  assert.equal(comp.results.length, 9);
   assert.ok(comp.results.some(r => r.strategyId === 'market_vp_trend'));
   assert.ok(comp.results.some(r => r.strategyId === 'vp_mean_reversion'));
   assert.ok(comp.results.some(r => r.strategyId === 'asymmetric_reentry'));
+  assert.ok(comp.results.some(r => r.strategyId === 'atr_vol_trend'));
   assert.ok(comp.bestStrategyId && comp.diagnosis.length > 10);
 });
 
@@ -1853,7 +1854,7 @@ test('real Chrome browser sandbox probes live Eastmoney+Tencent data and runs re
     });
     const bt = await btRes.json();
     assert.equal(btRes.status, 200, JSON.stringify(bt));
-    assert.equal(bt.results.length, 8);
+    assert.deepEqual(bt.results.map(row => row.strategyId).sort(), BACKTEST_STRATEGIES.map(row => row.id).sort());
     assert.ok(bt.period.tradingDays >= 15 && bt.period.tradingDays <= 300);
     assert.equal(bt.historyCoverage.selectedBars, bt.period.tradingDays + 60);
     assert.ok(bt.historyCoverage.availableBars >= bt.historyCoverage.selectedBars);

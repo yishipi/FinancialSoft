@@ -3,9 +3,9 @@ import { calcATR, computeTechnicalSnapshot } from './indicators.js';
 import { isBarDate } from './input.js';
 import { MINUTE_PRICES_ENABLED } from './market/features.js';
 import { canSellOnPurchaseDay } from './market/exchangeRules.js';
-import { atrStopThreshold, evaluateHoldingRisk, evaluatePostSaleReentry, holdingSaleAvailability, REENTRY_DIP_DISCOUNT, REENTRY_WINDOW_DAYS, toShanghaiDateStr } from './positionRisk.js';
-import { ACTION_LABELS, ACTION_RANK, clampScore as clamp, mapScoreToAction } from './signalActions.js';
-import { prepareDailyStrategyFactors } from './strategyFactors.js';
+import { atrStopThreshold, evaluateHoldingRisk, evaluatePostSaleReentry, holdingSaleAvailability, REENTRY_DIP_DISCOUNT, REENTRY_WINDOW_DAYS, STOP_LOSS_COOLDOWN_DAYS, toShanghaiDateStr } from './positionRisk.js';
+import { ACTION_LABELS, ACTION_RANK, CHANDELIER_EXIT_BASIS, clampScore as clamp, mapScoreToAction } from './signalActions.js';
+import { ATR_STYLE_STRATEGIES, prepareDailyStrategyFactors, VOLUME_PRICE_STRATEGIES } from './strategyFactors.js';
 import { analyzeMarketShortTerm, analyzeTargetShortTerm } from './shortTermEngine.js';
 import { elapsedTradingMinutes, getShanghaiTime, isQuoteTradePending } from './tradingClock.js';
 
@@ -192,7 +192,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   const openedDateStr = toShanghaiDateStr(watchItem.positionOpenedAt);
   const availability = holdingSaleAvailability(watchItem, quote.quoteDate);
   const sellLocked = availability.blocked;
-  const dataPausedReason = targetDataPauseReason(bundle);
+  const targetPause = targetDataPauseReason(bundle);
   const priceBasisAligned = bundle.dailyKlineAligned !== false;
   const dailyKline = priceBasisAligned ? (bundle.dailyKline || []) : [];
   const reasons = [];
@@ -424,7 +424,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     ? watchItem.preferredStrategy
     : (settings.strategyMode || 'balanced');
 
-  const positionBasisReady = priceBasisAligned && !dataPausedReason;
+  const positionBasisReady = priceBasisAligned && !targetPause;
   const holdingRisk = posStatus === 'holding' && positionBasisReady ? bundle.holdingRisk ?? evaluateHoldingRisk(watchItem, quote) : null;
   const profitPct = holdingRisk?.unrealized == null ? null : +(holdingRisk.unrealized * 100).toFixed(2);
   const maxGainPct = holdingRisk?.maxGain == null ? null : +(holdingRisk.maxGain * 100).toFixed(2);
@@ -435,15 +435,43 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
 
   // 指标窗口由行情模块核验，持仓和回接仍需真实成交基准有效。
   const hasBoundStrategy = BACKTEST_BOUND_IDS.has(activeStrategy);
-  const strategyBars = bundle.strategyDailyKline ?? dailyKline;
-  const canRunBoundSignal = hasBoundStrategy && positionBasisReady && strategyBars.length > BACKTEST_WARMUP;
+  const isAtrStyle = ATR_STYLE_STRATEGIES.has(activeStrategy);
+  const chandelier = isAtrStyle ? bundle.chandelierState : null;
+  const chandelierExit = posStatus === 'holding' && !sellLocked && positionBasisReady &&
+    chandelier?.status === 'active' && chandelier.triggered === true;
+  const stylePause = isAtrStyle ? bundle.styleDataError || '' : '';
+  const scoringPause = bundle.marketDataError || (MINUTE_PRICES_ENABLED && bundle.minuteKlineError) || stylePause;
+  const chandelierPause = chandelier?.gapReason ? `${chandelier.gapDetectedAt} ${chandelier.gapReason}` : '';
+  const dataPausedReason = targetPause || chandelierPause || (!chandelierExit ? scoringPause : '');
+  const volumePriceStrategy = VOLUME_PRICE_STRATEGIES.has(activeStrategy) || isAtrStyle;
+  const strategyBars = volumePriceStrategy ? bundle.volumePriceDailyKline ?? [] : bundle.strategyDailyKline ?? dailyKline;
+  const closedStopDate = isAtrStyle && posStatus !== 'holding' ? toShanghaiDateStr(watchItem.lastStopLossAt) : '';
+  let stopCooling = false;
+  const finalizedDate = strategyBars.at(-1)?.date ?? bundle.marketHistoryLastDate;
+  if (closedStopDate && finalizedDate) {
+    const verifiedDates = new Set(bundle.positionCalendar?.dates ?? []);
+    for (const bar of bundle.dailyKlineAligned ? dailyKline : strategyBars) verifiedDates.add(bar.date);
+    if (bundle.marketHistoryLastDate === finalizedDate) verifiedDates.add(finalizedDate);
+    const elapsedDays = [...verifiedDates].filter(date => date > closedStopDate && date <= finalizedDate).length;
+    stopCooling = elapsedDays < STOP_LOSS_COOLDOWN_DAYS;
+  }
+  const canRunBoundSignal = !stopCooling && !chandelierExit && !scoringPause && hasBoundStrategy &&
+    positionBasisReady && strategyBars.length > BACKTEST_WARMUP;
   let boundStrategySignal = null;
   let score = baseScore;
 
   if (canRunBoundSignal) {
-    const factors = strategyBars === dailyKline ? strategyFactors : prepareDailyStrategyFactors(strategyBars, marketDailyBars);
+    const styleBars = isAtrStyle && bundle.styleBenchmark?.available ? bundle.styleBenchmark.bars : null;
+    const factors = volumePriceStrategy
+      ? prepareDailyStrategyFactors(strategyBars, marketOverview?.finalizedDailyBars, styleBars)
+      : strategyBars === dailyKline ? strategyFactors : prepareDailyStrategyFactors(strategyBars, marketDailyBars);
     const { subBars, subCloses } = factors;
     const isHolding = posStatus === 'holding';
+    if (isAtrStyle && !isHolding && (!factors.styleGate?.available || !factors.styleVp?.volReady)) {
+      risks.unshift('风格基准或个股定稿量价尚未完成核验，已暂停第 9 套策略开仓');
+    } else if (VOLUME_PRICE_STRATEGIES.has(activeStrategy) && !isHolding && (!factors.marketGate.available || !factors.vp.volReady)) {
+      risks.unshift('大盘与个股的定稿量价尚未完成核验，已暂停策略开仓');
+    }
     const holdDays = (isHolding && openedDateStr)
       ? subBars.filter(b => b.date > openedDateStr).length
       : (isHolding ? 2 : 0);
@@ -476,11 +504,14 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       score = clamp(Math.min(buyTh - 1, Math.max(sellTh + 1, Math.round(baseScore * 0.5 + shortTerm.score * 0.5))));
     }
   } else if (hasBoundStrategy) {
+    if (stopCooling) risks.unshift('第 9 套止损卖出后处于 5 个交易日冷却期，暂停策略买入');
     // 数据窗口未完成预热时，保留已核验的持仓风控与人工价位防线。
     const buyTh = settings.buyThreshold ?? 70;
     const sellTh = settings.sellThreshold ?? 32;
     score = clamp(Math.min(buyTh - 1, Math.max(sellTh + 1, 50)));
-    if (priceBasisAligned && strategyBars.length <= BACKTEST_WARMUP) {
+    if (priceBasisAligned && volumePriceStrategy && bundle.marketHistoryLastDate !== quote.quoteDate) {
+      risks.unshift('量价策略等待当日定稿日K，盘中沿用持仓风控');
+    } else if (priceBasisAligned && strategyBars.length <= BACKTEST_WARMUP) {
       const historyBreak = bundle.strategyHistoryBreak;
       const detail = historyBreak ? `${historyBreak.date} ${historyBreak.type === 'missing_day' ? '日 K 缺行' : '原始价格口径不连续或未核验'}，` : '';
       risks.unshift(`${detail}连续日K预热不足（${strategyBars.length}/${BACKTEST_WARMUP + 1} 根），已暂停绑定策略「${activeStrategy}」信号`);
@@ -505,7 +536,8 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     risks.unshift(`日K采集失败（${bundle.dailyKlineError}），技术指标与绑定策略信号已降级保护`);
   }
   if (posStatus === 'holding' && watchItem.peakNeedsReview) {
-    risks.unshift('持仓期间的历史最高价已更正，移动止盈暂停，确认持仓基准后恢复追踪');
+    risks.unshift(chandelier?.status === 'active' ? '账本最高价待复核，吊灯保护线按有效检查点继续推进'
+      : '持仓期间的历史最高价已更正，移动止盈暂停，确认持仓基准后恢复追踪');
   }
 
   if (shortTerm.highlights.length && !shortTerm.highlights[0].includes('表现中性')) {
@@ -519,12 +551,31 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     positionAdvice = watchItem.holdingShares === 0 ? '账本当前持有 0 股，无可卖份额'
       : '当日买入份额受 T+1 锁定或可卖数量未核验，请以券商账本为准';
   } else if (posStatus === 'holding' && price != null) {
-    // 绑定回测策略时同步回测引擎的 ATR / 6.5% 自动动态止损（即便用户未手工填止损价也与回测一致）
+    // 绑定回测策略时同步回测引擎的 ATR / 6.5% 自动动态止损（第 9 套 atr_vol_trend 显式隔离，由定稿收盘吊灯线独立驱动）
     const atr = hasBoundStrategy && strategyBars !== dailyKline ? calcATR(strategyBars) : daily?.atr14;
     const atrStopPct = atrStopThreshold(atr, holdingRisk?.atrCost);
     const unrealizedRatio = holdingRisk?.unrealized;
 
-    if (hasBoundStrategy && !overrideAction && unrealizedRatio != null && unrealizedRatio <= -atrStopPct) {
+    if (isAtrStyle) {
+      if (chandelier?.status === 'needs_review' || chandelier?.status === 'pending_init' || chandelier?.status === 'paused_review') {
+        if (chandelier.reason) risks.unshift(`【吊灯保护线已暂停】${chandelier.reason}`);
+      } else if (chandelier?.status === 'active') {
+        if (chandelier.gapDetectedAt) {
+          risks.unshift(`【吊灯推进暂停】${chandelier.gapDetectedAt} ${chandelier.gapReason || '缺少连续已核验日K'}，保护线暂维持在 ${fmtNum(chandelier.stopEffectivePrice)}（截至 ${chandelier.stopLastFinalizedDate}）`);
+        }
+        if (chandelierExit) {
+          overrideAction ??= 'sell';
+          const stageLabel = chandelier.stopStage === 'init' ? 'ATR初始硬止损' : chandelier.stopStage === 'breakeven' ? '成本保护线' : '吊灯移动止盈';
+          positionAdvice = `定稿收盘触发第9套${stageLabel}（有效保护价 ${fmtNum(chandelier.stopEffectivePrice)}，${chandelier.estimatedNote}）`;
+          reasons.unshift(`【触发${stageLabel}】${positionAdvice}`);
+        } else if (price <= chandelier.stopEffectivePrice) {
+          risks.unshift(`【盘中风控提示】当前价 ${fmtNum(price)} 低于第9套吊灯保护线 ${fmtNum(chandelier.stopEffectivePrice)}（${chandelier.estimatedNote}），算法保护线将于收盘定稿后判定`);
+        }
+      }
+      if (!overrideAction && canRunBoundSignal && (boundStrategySignal?.action === 'sell' || boundStrategySignal?.action === 'sell_half')) {
+        positionAdvice = boundStrategySignal.reason;
+      }
+    } else if (hasBoundStrategy && !overrideAction && unrealizedRatio != null && unrealizedRatio <= -atrStopPct) {
       overrideAction = 'sell';
       positionAdvice = `触发绑定策略自动动态止损（当前浮亏 ${(unrealizedRatio * 100).toFixed(1)}%，止损阈值 -${(atrStopPct * 100).toFixed(1)}%）`;
       reasons.unshift(`【触发绑定策略动态止损】${positionAdvice}`);
@@ -652,8 +703,13 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   }
 
   // 触发硬止损时压低总分确保一致
-  if (overrideAction === 'strong_sell') score = Math.min(score, settings.strongSellThreshold ?? 20);
-  if (overrideAction === 'sell') score = Math.min(score, settings.sellThreshold ?? 32);
+  if (chandelierExit) {
+    // 硬退出的档位由保护线和显式止损规则决定，独立于风格或动量评分。
+    score = overrideAction === 'strong_sell' ? settings.strongSellThreshold ?? 20 : settings.sellThreshold ?? 32;
+  } else {
+    if (overrideAction === 'strong_sell') score = Math.min(score, settings.strongSellThreshold ?? 20);
+    if (overrideAction === 'sell') score = Math.min(score, settings.sellThreshold ?? 32);
+  }
 
   // 大盘极弱滤网：仅当现价真正触达目标买价或触发低位回接时允许放行，避免「仅填写目标价」就绕过风控
   const hitTargetBuy = price != null && watchItem.targetBuyPrice != null && price <= watchItem.targetBuyPrice;
@@ -669,7 +725,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     shortTerm.t0Hint = { action: 'wait', label: '已暂停做 T 判断', reason: dataPausedReason };
     if (!risks.some(risk => risk.includes(dataPausedReason))) risks.unshift(`${dataPausedReason}，已暂停实时决策`);
   }
-  if (decisionPaused || (sellLocked && ACTION_RANK[overrideAction || mapScoreToAction(score, settings)] < 0)) overrideAction = 'hold';
+  if (decisionPaused || stopCooling || (sellLocked && ACTION_RANK[overrideAction || mapScoreToAction(score, settings)] < 0)) overrideAction = 'hold';
   if (decisionPaused || overrideAction === 'hold' || (!overrideAction && !priceBasisAligned && !hitTargetBuy)) {
     score = Math.min((settings.buyThreshold ?? 70) - 1, Math.max((settings.sellThreshold ?? 32) + 1, score));
   }
@@ -700,26 +756,45 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     pctChange: pct,
     score,
     action,
-    actionLabel: ACTION_LABELS[action],
-    confidence,
-    dimensions: [
+    actionLabel: chandelierExit ? '吊灯保护线触发卖出' : ACTION_LABELS[action],
+    confidence: chandelierExit ? 0 : confidence,
+    dimensions: chandelierExit ? [] : [
       { key: 'trend', label: MINUTE_PRICES_ENABLED ? '趋势与多周期技术' : '日线趋势技术', weight: 30, score: trendScore },
       { key: 'momentum', label: '超买超卖与动量', weight: 15, score: momentumScore },
       { key: 'capital', label: '量价与主力资金', weight: 25, score: capitalScore },
       { key: 'market', label: '大盘强弱共振', weight: 15, score: marketScore },
       { key: 'riskValue', label: '估值公告与价位', weight: 15, score: riskValueScore }
     ],
-    reasons: reasons.length ? reasons : ['各维度指标表现中性，建议耐心等待明确突破或回踩信号'],
-    risks,
+    reasons: chandelierExit ? [positionAdvice] : reasons.length ? reasons : ['各维度指标表现中性，建议耐心等待明确突破或回踩信号'],
+    risks: chandelierExit ? [] : risks,
     levels: {
       support,
       resistance,
       ma5: daily?.ma5 ?? null,
       ma20: daily?.ma20 ?? null,
-      avgPrice: trends?.avgPrice ?? null,
-      suggestedStopLoss,
+      avgPrice: chandelierExit ? null : trends?.avgPrice ?? null,
+      suggestedStopLoss: chandelierExit ? chandelier.stopEffectivePrice : suggestedStopLoss,
       suggestedTakeProfit,
-      trailingStopPrice,
+      trailingStopPrice: isAtrStyle ? null : trailingStopPrice,
+      chandelierStop: isAtrStyle && bundle.chandelierState ? {
+        status: bundle.chandelierState.status,
+        isStopLoss: Boolean(bundle.chandelierState.triggered && bundle.chandelierState.isStopLoss),
+        stopInitPrice: bundle.chandelierState.stopInitPrice ?? null,
+        stopEffectivePrice: bundle.chandelierState.stopEffectivePrice ?? null,
+        stopStage: bundle.chandelierState.stopStage ?? null,
+        breakevenPrice: bundle.chandelierState.breakevenPrice ?? null,
+        chandelierPrice: bundle.chandelierState.chandelierPrice ?? null,
+        stopLastFinalizedDate: bundle.chandelierState.stopLastFinalizedDate ?? null,
+        gapDetectedAt: bundle.chandelierState.gapDetectedAt ?? null,
+        gapReason: bundle.chandelierState.gapReason ?? null,
+        estimatedNote: bundle.chandelierState.estimatedNote ?? ''
+      } : null,
+      styleBenchmarkConfig: isAtrStyle ? (watchItem.benchmarkCode ?? 'auto') : null,
+      effectiveStyleBenchmarkCode: isAtrStyle ? (bundle.styleBenchmark?.effectiveCode ?? null) : null,
+      styleBenchmarkName: isAtrStyle ? (bundle.styleBenchmark?.name ?? null) : null,
+      styleBenchmarkVersion: isAtrStyle ? (bundle.styleBenchmark?.version ?? null) : null,
+      styleBenchmarkHistoryRevision: isAtrStyle ? (bundle.styleBenchmark?.priceRevision ?? null) : null,
+      styleBenchmarkLastDate: isAtrStyle ? (bundle.styleBenchmark?.lastDate ?? null) : null,
       peakPrice: holdingRisk?.peakPrice ?? null,
       maxGainPct,
       costPrice: watchItem.costPrice ?? null,
@@ -729,15 +804,17 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       lastSellPrice: watchItem.lastSellPrice ?? null,
       symbol: watchItem.market ? { market: watchItem.market.toUpperCase(), code: watchItem.code } : undefined,
       quoteDate: isBarDate(quote.quoteDate) ? quote.quoteDate : null,
+      quotePrevClose: Number.isFinite(quote.prevClose) && quote.prevClose > 0 ? quote.prevClose : null,
       quoteObservedAt: quote.quoteObservedAt ?? null,
       scanStartedAt: bundle.scanStartedAt,
       activeStrategy,
+      ...(chandelierExit ? { decisionBasis: CHANDELIER_EXIT_BASIS } : {}),
       positionAdvice: decisionPaused ? dataPausedReason : positionAdvice,
       dataPausedReason,
       reentryHint
     },
-    shortTerm,
-    metrics: {
+    shortTerm: chandelierExit ? null : shortTerm,
+    metrics: chandelierExit ? {} : {
       volumeRatio: volRatio,
       turnoverRate: quote.turnoverRate,
       mainNetInflow: quote.mainNetInflow,
@@ -750,14 +827,16 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   };
 }
 
-/** 所有实时动作共用同一暂停原因，缺行时需重新获得足够的连续日 K。 */
+/** 校验个股自身的报价、日线及持仓价格口径。评分所需的辅助行情由各决策单独校验。 */
 export function targetDataPauseReason(bundle) {
   if (bundle.quoteUnverified) return '无法核验当日标的报价';
+  if (bundle.tradeConflictDate) return `${bundle.tradeConflictDate} 日 K 成交证据冲突，待核验`;
   if (bundle.quoteTradePending) return '当前报价等待成交确认';
   if (bundle.positionQuotePending) return '等待持仓登记后的有效报价';
   if (bundle.dailyKlineError || bundle.marketHistoryInvalidated || bundle.dailyKlineAligned === false) {
     return bundle.dailyKlineError || '日 K 暂无可核验的数据';
   }
+  if (bundle.valuationPauseReason) return bundle.valuationPauseReason;
   if (bundle.positionBasisUnverified) return '持仓起点之后的历史价格口径不连续或缺少行情';
   const dailyCount = bundle.dailyKline?.length ?? 0;
   if (bundle.dailyHistoryGap && dailyCount <= BACKTEST_WARMUP) {
@@ -766,7 +845,7 @@ export function targetDataPauseReason(bundle) {
     }
     return `${bundle.dailyHistoryGap.date} 前日 K 缺行，当前连续窗口仅 ${dailyCount} 根`;
   }
-  return bundle.marketDataError || (MINUTE_PRICES_ENABLED && bundle.minuteKlineError) || '';
+  return '';
 }
 
 /**
