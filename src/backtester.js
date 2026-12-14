@@ -418,7 +418,11 @@ function prepareDailyMarket(bars, rawBars, evidence, kind) {
   const warning = [
     series.length < original.length ? '日 K 存在缺行或价格口径断点，仅模拟可核验区间 ' +
       series[0].date + ' 至 ' + series.at(-1).date + (firstUnverified ? '（' + firstUnverified + ' 缺少可核验除权权益或价格证据）' : '') : '',
-    evidence?.historicalExcludedThrough ? `历史除权参考前收待核验，已排除 ${evidence.historicalExcludedThrough} 及更早日 K` : ''
+    evidence?.historicalExcludedThrough ? `历史除权参考前收待核验，已排除 ${evidence.historicalExcludedThrough} 及更早日 K` : '',
+    evidence?.archiveLimited
+      ? `${evidence.archiveUnavailableThrough ? evidence.archiveUnavailableThrough + ' 的远端日 K 未能核验' : '日 K 覆盖不足'}，本次只回测已核验的近窗`
+      : '',
+    evidence?.benchmarkArchiveLimited ? '上证基准日 K 未覆盖本次回测区间，结果暂不可绑定' : ''
   ].filter(Boolean).join('。');
   return {
     series, factors, warmup, warning, availableDays: original.length, corporateActions, corporateActionCount,

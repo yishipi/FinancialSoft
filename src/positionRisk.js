@@ -245,6 +245,17 @@ export function hasChandelierCheckpoint(item, basisAt, historyRevision) {
     ['init', 'breakeven', 'chandelier'].includes(item.stopStage));
 }
 
+/** 吊灯初始保护价依赖持仓成本基准之前的定稿成交。 */
+export function chandelierHistoryStart(basisAt, holidays) {
+  const basisTime = Date.parse(basisAt);
+  if (!Number.isFinite(basisTime)) return undefined;
+  let first = latestCompletedTradingDate(basisTime, holidays);
+  for (let i = 0; i < CHANDELIER_ATR_LOOKBACK; i++) {
+    first = latestCompletedTradingDate(Date.parse(`${first}T00:00:00+08:00`), holidays);
+  }
+  return first;
+}
+
 /** ATR 只沿连续核验的成交历史计算。停牌可跳过，未知成交截断预热窗口。 */
 export function calcChandelierAtr(bars) {
   const lastUnknown = bars.findLastIndex(bar => dailyTradeState(bar) === 'unknown');
@@ -311,8 +322,11 @@ export function evaluateLiveChandelierState({
     idxByDate.set(verifiedBars[i].date, i);
   }
 
-  // 构建交易日历序列（优先上证主日历，回退已核验 K 线日期）
-  const calendar = [...new Set((calendarDates.length ? calendarDates : verifiedBars.map(b => b.date)).filter(isBarDate))].sort();
+  // 上证覆盖范围内以其交易日为准。更早的持仓重算用标的已核验日期，并继续拦截未知缺日。
+  const marketDates = calendarDates.filter(isBarDate).sort();
+  const priorDates = verifiedBars.map(bar => bar.date).filter(date =>
+    isBarDate(date) && (!marketDates.length || date < marketDates[0]));
+  const calendar = [...new Set([...priorDates, ...marketDates])].sort();
   const latestFinalized = latestCompletedTradingDate(nowMs, holidays);
   const snapshot = parseStopInputSnapshot(item.stopInputSnapshot);
   const offlineFeeChanged = feesMismatch(snapshot, { commissionRate, minCommission });

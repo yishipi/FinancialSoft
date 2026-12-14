@@ -104,9 +104,9 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
   skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-ui-matrix-'));
-  const marketBars = syntheticDailyBars(130, 3200, 0.0012);
-  const etfBars = syntheticDailyBars(130, 1.15, 0.0022);
-  const stockBars = syntheticDailyBars(130, 24.5, 0.0018);
+  const marketBars = syntheticDailyBars(360, 3200, 0.0012);
+  const etfBars = syntheticDailyBars(360, 1.15, 0.0022);
+  const stockBars = syntheticDailyBars(360, 24.5, 0.0018);
   const lastDate = marketBars.at(-1).date;
   const now = new Date(`${lastDate}T15:30:00+08:00`).getTime();
   const quoteFor = (bar, name) => ({
@@ -537,7 +537,23 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.getByText(/最低佣金 ¥0 .*免五/).waitFor();
     await page.locator('nav [data-view="matrix"]').click();
     const styleCell = page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="atr_vol_trend"]');
-    await styleCell.click();
+    // 补图直接失败或返回带验证标记的结果时，都复用现有验证弹窗。
+    await page.route('**/api/backtest/run', route => route.fulfill({ status: 502,
+      json: { code: 'market_verification_required', error: '基准行情需要验证' } }), { times: 1 });
+    const openDetailWithVerification = async () => {
+      const dialog = page.waitForEvent('dialog', { timeout: 5000 });
+      page.once('dialog', confirmation => confirmation.dismiss());
+      const [confirmation] = await Promise.all([dialog, styleCell.click()]);
+      assert.match(confirmation.message(), /腾讯行情要求浏览器验证/);
+    };
+    await openDetailWithVerification();
+    await page.getByText('基准行情需要验证', { exact: true }).waitFor();
+    await page.locator('nav [data-view="matrix"]').click();
+    await page.route('**/api/backtest/run', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), verificationRequired: true } });
+    }, { times: 1 });
+    await openDetailWithVerification();
     await page.getByText(/最低佣金 ¥5 ·/).waitFor();
     await page.locator('#bt-kline-box .kline-canvas canvas').first().waitFor();
 

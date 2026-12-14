@@ -1,9 +1,10 @@
 import { AppError, isBarDate, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from './input.js';
 import { pairDailyBars } from './priceBasis.js';
-import { marketBasisBreaks, marketHistoryVersion } from './market/history.js';
-import { filterCompletedDailyBars, getShanghaiTime, hasUnobservedWeekday, parseHolidays, tradingDateEvidence } from './tradingClock.js';
+import { marketBasisBreaks, marketHistoryVersion, MAX_DAILY_BARS } from './market/history.js';
+import { expectedTradingDates, filterCompletedDailyBars, getShanghaiTime, hasUnobservedWeekday, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const EVALUATION_HORIZONS = [[1, 'evalRet1d'], [3, 'evalRet3d'], [5, 'evalRet5d']];
+const SCORECARD_HISTORY_BARS = 260;
 
 /**
  * 历史信号胜率复盘引擎（Signal Scorecard）：
@@ -24,10 +25,12 @@ export async function evaluateSignalScorecard(store, collector, { nowMs = Date.n
   }
   const configuredHolidays = store.settings?.().holidays;
   const holidays = parseHolidays(configuredHolidays);
-  const baselineBenchmark = marketHistoryVersion(store.readMarketHistory?.('sh000001'));
-  const benchmark = byTarget.size ? await collectCompletedTradingDates(collector, nowMs, holidays) : { calendar: tradingDateEvidence() };
+  const latestCompleted = latestCompletedTradingDate(nowMs, holidays);
+  const storedBenchmark = store.readMarketHistory?.('sh000001');
+  const benchmarkLimit = scorecardHistoryLimit(storedBenchmark, pending, latestCompleted, holidays);
+  const benchmark = byTarget.size ? await collectCompletedTradingDates(collector, nowMs, holidays, benchmarkLimit) : { calendar: tradingDateEvidence() };
   const { calendar } = benchmark;
-  const benchmarkVersion = benchmark.historyVersion ?? baselineBenchmark;
+  const benchmarkVersion = benchmark.history?.historyVersion ?? marketHistoryVersion(storedBenchmark);
   const calendarCurrent = () => store.settings?.().holidays === configuredHolidays &&
     marketHistoryVersion(store.readMarketHistory?.('sh000001')) === benchmarkVersion;
 
@@ -44,15 +47,17 @@ export async function evaluateSignalScorecard(store, collector, { nowMs = Date.n
     let sym;
     try {
       sym = scorecardSymbol(store, targetKey, sigs);
-      if (collector.collectDailyHistory) {
-        const history = await collector.collectDailyHistory(sym);
+      const benchmarkHistory = sym.tencentCode === 'sh000001' ? benchmark.history : null;
+      if (benchmarkHistory || collector.collectDailyHistory) {
+        const history = benchmarkHistory ?? await collector.collectDailyHistory(sym,
+          scorecardHistoryLimit(store.readMarketHistory?.(sym.tencentCode), sigs, latestCompleted, holidays));
         rawBars = history.raw;
         qfqBars = history.adjusted;
         historyVersion = history.historyVersion;
       } else if (collector.collectDailyKline) {
         [rawBars, qfqBars] = await Promise.all([
-          collector.collectDailyKline(sym, 260, { adjust: 'raw' }),
-          sym.kind === 'index' ? [] : collector.collectDailyKline(sym, 260, { adjust: 'qfq' }).catch(error => {
+          collector.collectDailyKline(sym, SCORECARD_HISTORY_BARS, { adjust: 'raw' }),
+          sym.kind === 'index' ? [] : collector.collectDailyKline(sym, SCORECARD_HISTORY_BARS, { adjust: 'qfq' }).catch(error => {
             adjustedUnavailable = true;
             adjustedError = error;
             return [];
@@ -106,6 +111,40 @@ export async function evaluateSignalScorecard(store, collector, { nowMs = Date.n
   return { updatedCount, pendingCount: pending.length, checkedTargets, errors, ...summarizeScorecard(store) };
 }
 
+/** 旧快照与待评日期仅用于决定重抓范围，计算收益仍使用重新核验的行情。 */
+function scorecardHistoryLimit(history, signals, latestCompleted, holidays) {
+  const saved = history?.raw ?? [];
+  const recentStart = saved.at(-SCORECARD_HISTORY_BARS)?.date;
+  const calendar = tradingDateEvidence([], holidays);
+  const byDate = new Map();
+  let limit = SCORECARD_HISTORY_BARS;
+  for (const signal of signals) {
+    const baseDate = scorecardFetchBaseDate(signal, saved, calendar, holidays);
+    if (baseDate >= saved[0]?.date && baseDate < recentStart) limit = Math.max(limit, saved.length);
+    const unresolved = Object.values(signal.evaluationEvidence ?? {}).filter(row => row.pending).map(row => row.baseDate);
+    for (const date of [baseDate, ...unresolved]) {
+      if (!isBarDate(date) || date > latestCompleted) continue;
+      if (!byDate.has(date)) byDate.set(date, expectedTradingDates(date, latestCompleted, holidays).length);
+      const days = byDate.get(date);
+      if (days <= MAX_DAILY_BARS) limit = Math.max(limit, days);
+    }
+  }
+  return limit;
+}
+
+/** 截短后仍按信号的时间定位取数起点，实际到期日始终以重新核验的日 K 为准。 */
+function scorecardFetchBaseDate(signal, saved, calendar, holidays) {
+  const quoteDate = signal.levels?.quoteDate;
+  if (isBarDate(quoteDate)) return quoteDate;
+  const savedDate = saved[findCompletedBaseTradingDayIndex(saved, signal.capturedAt)]?.date;
+  if (savedDate) return savedDate;
+  const ts = Date.parse(signal.capturedAt);
+  if (!Number.isFinite(ts)) return null;
+  const { dateStr, minutesOfDay } = getShanghaiTime(ts);
+  return minutesOfDay >= 570 && tradingDateState(dateStr, calendar) !== 'closed'
+    ? dateStr : latestCompletedTradingDate(ts, holidays);
+}
+
 function scorecardIssue(target, error) {
   const verificationRequired = error?.code === MARKET_VERIFICATION_REQUIRED;
   return { target, error: error?.message || '日 K 读取失败', code: verificationRequired ? MARKET_VERIFICATION_REQUIRED : 'data_unavailable',
@@ -156,7 +195,9 @@ function evaluateSignalHorizons(signal, bars, byDate, calendar, firstRawDate, la
       result[key] = signal[key];
     } else {
       result[key] = null;
-      if (signal[key] != null || prior?.pending || inHorizon) evidence[key] = { pending: true, ...(endDate ? { baseDate, endDate } : {}) };
+      if (signal[key] != null || prior?.pending || inHorizon) {
+        evidence[key] = { ...prior, pending: true, ...(endDate ? { baseDate, endDate } : {}) };
+      }
     }
   }
   return { ...result, evaluationEvidence: Object.keys(evidence).length ? evidence : null };
@@ -173,13 +214,13 @@ function scorecardSymbol(store, targetKey, signals) {
 }
 
 /** 基准采集故障暂停复盘，未提供基准的调用方只可用相邻日期核定顺序。 */
-async function collectCompletedTradingDates(collector, nowMs, holidays) {
+async function collectCompletedTradingDates(collector, nowMs, holidays, limit) {
   try {
-    const benchmark = collector.collectBenchmarkHistory ? await collector.collectBenchmarkHistory(260) : null;
-    const bars = benchmark?.raw ?? await collector.collectBenchmarkKline?.(260) ?? [];
+    const history = await collector.collectBenchmarkHistory?.(limit);
+    const bars = history?.raw ?? await collector.collectBenchmarkKline?.(limit) ?? [];
     const calendar = tradingDateEvidence(filterCompletedDailyBars(bars, nowMs), holidays);
     if (collector.collectBenchmarkHistory && !calendar.dates.length) throw new Error('缺少可核验的收盘日 K');
-    return { calendar, historyVersion: benchmark?.historyVersion };
+    return { calendar, history };
   } catch (error) {
     const issue = scorecardIssue('大盘', error);
     throw new AppError(`大盘日 K 读取失败，已暂停复盘：${issue.error}`, { status: 502, code: issue.code });

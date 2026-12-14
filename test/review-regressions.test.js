@@ -94,7 +94,7 @@ test('后续更正和显式重建都需要两家原始日 K 来源确认', async
   const primary = source('tencent', () => primaryClose);
   const alternate = source('eastmoney', () => independentClose);
   const history = new MarketHistory(store, () => now, [primary, primary, alternate]);
-  await history.read({}, symbol, 3, { quote: quote(correctedDay, '15:00'), requireCurrent: true });
+  const original = await history.read({}, symbol, 3, { quote: quote(correctedDay, '15:00'), requireCurrent: true });
   const reference = () => store.marketReferences(symbol.tencentCode, correctedDay)[0].closePrice;
   assert.equal(reference(), 10);
 
@@ -103,15 +103,15 @@ test('后续更正和显式重建都需要两家原始日 K 来源确认', async
   assert.equal(reference(), 10);
   now = at(dates[3], '16:00');
   independentClose = 10;
-  const unchanged = await history.read({}, symbol, 4, { requireCurrent: true });
-  assert.equal(unchanged.raw.find(bar => bar.date === correctedDay).close, 10);
+  await assert.rejects(history.read({}, symbol, 4, { requireCurrent: true }), /行情源价格冲突/);
+  assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
   assert.equal(reference(), 10);
 
   independentClose = primaryClose;
   const revised = await history.read({}, symbol, 5, { requireCurrent: true });
   assert.equal(revised.raw.find(bar => bar.date === correctedDay).close, 10.2);
   assert.equal(reference(), 10.2);
-  assert.ok(revised.priceRevision > unchanged.priceRevision);
+  assert.ok(revised.priceRevision > original.priceRevision);
 
   primaryClose = 10.3;
   history.sources = [primary];
@@ -2069,12 +2069,18 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
   const required = days.at(-1), prior = raw.at(-1).date;
   let now = at(prior, '16:00');
   let observedName = '回测标的';
+  let benchmarkReady = false;
+  let missingBenchmarkDate = raw.at(-60).date;
   let market, store;
   const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: (_sandbox, dataStore) => {
     store = dataStore;
     market = marketFor(store, () => now);
     market.fetchQuoteWithFallback = async () => ({ ...quote(prior, '15:00'), name: observedName });
-    market.history.sources = [{ id: 'fixture', bars: async (_context, sym, { limit }) => sym.tencentCode === symbol.tencentCode ? raw.slice(-limit) : [] }];
+    market.history.sources = [{ id: 'fixture', bars: async (_context, sym, { limit }) => {
+      if (sym.tencentCode === symbol.tencentCode) return raw.slice(-limit);
+      return benchmarkReady && sym.tencentCode === 'sh000001'
+        ? raw.filter(bar => bar.date !== missingBenchmarkDate).slice(-limit).map(bar => ({ ...bar, volume: null })) : [];
+    } }];
     return market;
   } });
   try {
@@ -2089,6 +2095,22 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
       return (await result.json()).historyVersion;
     };
     const run = timeframe => post('/api/backtest/run', { code: '600000', days: 90, timeframe });
+    const noBenchmark = await run('day');
+    assert.equal(noBenchmark.status, 200);
+    const readOnly = await noBenchmark.json();
+    assert.equal(readOnly.canBind, false);
+    assert.equal(readOnly.historyVersion, null);
+    assert.ok(readOnly.results.every(result => !result.bindingToken));
+    assert.match(readOnly.accountingWarning, /上证基准日 K 未覆盖/);
+    benchmarkReady = true;
+    const gapResponse = await run('day');
+    assert.equal(gapResponse.status, 200);
+    const gap = await gapResponse.json();
+    assert.equal(gap.canBind, false);
+    assert.ok(gap.results.every(result => !result.bindingToken));
+    assert.match(gap.accountingWarning, /上证基准日 K 未覆盖/);
+    missingBenchmarkDate = '';
+    await market.rebuildTargetKlines(normalizeSymbol('SH000001', 'index'));
     const dailyResult = await run('day');
     assert.equal(dailyResult.status, 200);
     const report = await dailyResult.json();
@@ -2418,7 +2440,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
   skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-views-'));
-  const bars = weekdays(90).map(date => closedBar(date));
+  const bars = weekdays(360).map(date => closedBar(date));
   let now = at(bars.at(-1).date, '16:00');
   let revision = 0;
   let verificationOpened = 0;
@@ -2438,7 +2460,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
       const updated = bars.with(-1, closedBar(bars.at(-1).date, 10 + revision * 0.01));
       store.publishMarketHistory(symbol, { raw: updated, adjusted: updated, priceRevision: revision, kind: symbol.kind,
         revisionDates: [updated.at(-1).date], highRevisionDates: [], calendarRevisionDates: [] });
-      return { symbol, dailyQfqCount: bars.length, intradayCounts: {}, clearedIntradayRows: 0 };
+      return { symbol, dailyQfqCount: bars.length, intradayCounts: {}, clearedIntradayRows: 0,
+        unresolvedHoldingDisputeDate: revision === 1 ? bars[0].date : undefined };
     }
   }), mailOptions: { createTransport: () => ({ sendMail: async () => ({ messageId: 'fixture' }) }) },
     notifyOptions: { fetchImpl: async () => Response.json({ code: 200 }) } });
@@ -2569,7 +2592,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await second.locator('nav [data-view=backtest]').click();
     await second.locator('#bt-form input[name=code]').fill('SH600000');
     await second.locator('#btn-bt-rebuild').click();
-    await second.getByText(/已重建 600000 本地K线/).waitFor();
+    await second.getByText(/已重建 600000 本地K线.*日 K 仍待核验，吊灯保护线继续暂停/).waitFor();
     await page.getByText(/请重新运行回测/).waitFor({ timeout: 12_000 });
     assert.equal(await page.locator('[data-bind-strat]').count(), 0);
     assert.equal(app.store.findWatchBySecid(symbol.secid), null);
@@ -2732,8 +2755,19 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.equal(await page.locator('[data-bt-tab=rotation]').getAttribute('aria-selected'), 'true');
     await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
+    await page.route('**/api/backtest/run', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), verificationRequired: true } });
+    }, { times: 1 });
+    const archivePrompt = page.waitForEvent('dialog').then(async dialog => {
+      assert.equal(dialog.type(), 'confirm');
+      assert.match(dialog.message(), /重试当前操作/);
+      await dialog.dismiss();
+    });
     await page.locator('#bt-form button[type=submit]').click();
+    await archivePrompt;
     await page.getByText(/回测完成：回测验证/).waitFor();
+    assert.equal(verificationOpened, 1, '取消验证后仍保留已完成的回测');
     await page.locator('nav [data-view="dashboard"]').click();
     await page.route('**/api/backtest/version?*', route => route.fulfill({ status: 401, json: { error: '授权已失效', code: 'session_required' } }));
     await page.locator('#btn-go-radar').click();

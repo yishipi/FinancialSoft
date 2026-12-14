@@ -1005,7 +1005,9 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
         if (staleRow) staleRow.stale = true;
         const mSum = Object.entries(res.intradayRanges || {}).map(([period, range]) =>
           `${period} ${range.first} 至 ${range.last} 共 ${range.count} 根`).join(' / ');
-        notify(`已重建 ${res.symbol.code} 本地K线（日K ${res.dailyQfqCount} 根${mSum ? '，' + mSum : ''}）`);
+        const dispute = res.unresolvedHoldingDisputeDate;
+        const message = `已重建 ${res.symbol.code} 本地K线（日K ${res.dailyQfqCount} 根${mSum ? '，' + mSum : ''}）`;
+        notify(dispute ? `${message}。${dispute} 日 K 仍待核验，吊灯保护线继续暂停。` : message, Boolean(dispute));
       } catch (err) {
         if (err.status === 401) return;
         notify(err.message, true);
@@ -1053,6 +1055,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
         }
         notify((res.historyCoverage?.canCompare ?? res.historyCoverage?.canRank) === false ? res.diagnosis
           : `回测完成：${res.name}（${res.timeframeLabel || '日K'} · ${res.period.tradingDays} 个交易日）`);
+        if (res.verificationRequired) await promptMarketVerification();
       } catch (err) {
         if (err.status === 401) return;
         notify(err.message, true);
@@ -1076,6 +1079,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   }
 }
 
+/** 绑定矩阵操作，自动补图只为仍在查看的详情发起行情验证。 */
 function bindMatrixActions({ workspace, state, api, notify, render, refresh, runAction, strategyLabel, promptMarketVerification, navigate, saveBacktestDraft, saveDraft }) {
   const batch = state.batchBacktest;
   const renderProgress = () => {
@@ -1130,6 +1134,7 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
           error: null,
           stale: false
         });
+        verificationNeeded ||= res.verificationRequired === true;
         okCount++;
       } catch (err) {
         if (err.status === 401) break;
@@ -1220,11 +1225,13 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
         const original = row.data;
         const sameRow = () => seq === chartBackfillSequence && batch.batchId === targetBatchId &&
           batch.rows.includes(row) && row.data === original;
+        const activeDetail = () => state.view === 'backtest' && state.backtestResult === detail && !state.sessionExpired;
         const repaint = () => {
-          if (state.view !== 'backtest' || state.backtestResult !== detail) return;
+          if (!activeDetail()) return;
           saveBacktestDraft();
           render();
         };
+        let verificationRequired = false;
         api('/api/backtest/run', {
           ...frozenParams,
           code: row.market + row.code,
@@ -1232,6 +1239,7 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
           includeChart: true
         }).then(res => {
           detail.chartLoading = false;
+          verificationRequired = res.verificationRequired === true;
           if (!sameRow()) {
             detail.chartError = '矩阵批次已更新，请重新打开该行';
             repaint();
@@ -1272,7 +1280,10 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
         }).catch(err => {
           detail.chartLoading = false;
           detail.chartError = err?.message || 'K 线图补拉失败';
+          verificationRequired = err?.code === 'market_verification_required';
           repaint();
+        }).finally(async () => {
+          if (verificationRequired && sameRow() && activeDetail() && !state.offline) await promptMarketVerification();
         });
       }
     };

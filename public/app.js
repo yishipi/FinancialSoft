@@ -569,10 +569,10 @@ async function runAction(path, body, okMsg, { refreshAfter = true, button = null
 
 /** 只有用户确认后才打开供应商的浏览器验证页。 */
 async function promptMarketVerification() {
-  if (!confirm('腾讯行情要求浏览器验证。是否打开东方财富主沙盒？完成验证后请关闭该 Chrome 窗口，再发起扫盘。')) return;
+  if (!confirm('腾讯行情要求浏览器验证。是否打开东方财富主沙盒？完成验证后请关闭该 Chrome 窗口，再重试当前操作。')) return;
   try {
     await api('/api/sandboxes/verify', {});
-    notify('请在 Chrome 窗口完成验证，关闭窗口后重新扫盘');
+    notify('请在 Chrome 窗口完成验证，关闭窗口后重试当前操作');
   } catch (error) {
     if (error.status === 401) return;
     notify(error.message, true);

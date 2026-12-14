@@ -58,6 +58,18 @@ export function getExchangeLimitPrices(prevClose, code = '', kind = 'stock', dat
   return { limitUp, limitDown, tick };
 }
 
+/** 判断日高和日低是否可能来自同一个涨跌停区间，即使尚未核验前收。 */
+export function hasPossibleDailyPriceRange({ date, high, low }, { code, kind }) {
+  const rate = exchangeLimitRate(code, kind, date);
+  if (rate == null) return true;
+  const tick = priceTick(kind);
+  const maxLimitDownTicks = Math.floor((low + 1e-8) / tick);
+  // 反解交易所的整数舍入公式，得到仍能容纳日低的最高可能前收。
+  const maxPrevCloseTicks = Math.ceil((maxLimitDownTicks * 100 + 50) / (100 - rate)) - 1;
+  const { limitUp } = getExchangeLimitPrices(maxPrevCloseTicks * tick, code, kind, date);
+  return maxPrevCloseTicks > 0 && high <= limitUp + 1e-8;
+}
+
 export function isLimitUpPrice(price, prevClose, code = '', kind = 'stock', date = '') {
   if (!Number.isFinite(price) || !Number.isFinite(prevClose) || prevClose <= 0) return false;
   const { limitUp, tick } = getExchangeLimitPrices(prevClose, code, kind, date);

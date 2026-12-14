@@ -633,7 +633,7 @@ test('M1-5: 第 9 套实盘显式隔离经典 atrStopPct 与 trailingStopPrice �
 test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更风格基准时仅第 9 套旧凭据失效而原 8 套仍可绑定', async () => {
   const { startApp } = await import('../src/main.js');
   const dir = mkdtempSync(join(tmpdir(), 'finsoft-m1-api-'));
-  const dates = tradingDays(120, '2026-01-05');
+  const dates = tradingDays(160, '2026-01-05');
   const stockBars = makeBars(dates, i => ({ close: 15 + Math.sin(i / 7) * 1.4 + i * 0.04, volume: 1_500_000 }));
   const shBars = makeBars(dates, i => ({ close: 3200 + i * 2, volume: 30_000_000 }));
   const hs300Bars = makeBars(dates, i => ({ close: 3800 + i * 2.4, volume: 22_000_000 }));

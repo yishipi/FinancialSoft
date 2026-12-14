@@ -837,6 +837,7 @@ export function targetDataPauseReason(bundle) {
     return bundle.dailyKlineError || '日 K 暂无可核验的数据';
   }
   if (bundle.valuationPauseReason) return bundle.valuationPauseReason;
+  if (bundle.chandelierDisputeDate) return `${bundle.chandelierDisputeDate} 日 K 价格待核验，已暂停吊灯保护线`;
   if (bundle.positionBasisUnverified) return '持仓起点之后的历史价格口径不连续或缺少行情';
   const dailyCount = bundle.dailyKline?.length ?? 0;
   if (bundle.dailyHistoryGap && dailyCount <= BACKTEST_WARMUP) {

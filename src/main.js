@@ -823,7 +823,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       const benchmarkConfig = input.benchmarkCode === undefined ? watched?.benchmarkCode ?? 'auto' : readBenchmarkConfig(input.benchmarkCode);
       const targetLen = days + BACKTEST_WARMUP;
       // 多拉 2 根用于补偿盘中未收盘 K 线剔除，过滤后再精确截回 targetLen，确保请求 180 日即精确回测 180 日
-      const hist = await collector.collectBacktestHistory(sym, targetLen + 2, { benchmarkConfig });
+      const hist = await collector.collectBacktestHistory(sym, targetLen + 2, { benchmarkConfig, requiredBars: targetLen });
       requireListedSymbolName(sym, hist.name);
       const now = collector.now?.() ?? Date.now();
       const completedBars = filterCompletedDailyBars(hist.bars, now).slice(-targetLen);
@@ -833,10 +833,17 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
         : null;
       requireBacktestThroughLatestClose(completedBars, now, holidays);
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, now, holidays);
+      const styleBench = hist.styleBenchmark ?? null;
+      const styleBenchAtStart = styleBench?.effectiveCode
+        ? verifiedStyleHistoryVersion(store, styleBench.effectiveCode, latestCompletedTradingDate(now, holidays)) : null;
+      const styleDataChanged = Boolean(styleBench?.available && styleBench.version !== styleBenchAtStart);
+      const historyEvidence = hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null;
+      // 风格证据失效时只撤掉第 9 套输入，排名从仍有有效证据的策略重新产生。
+      if (styleDataChanged && historyEvidence) historyEvidence.styleMarketDailyBars = null;
       const result = compareAllStrategies({
         bars: completedBars,
         rawBars: completedRaw,
-        historyEvidence: hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null,
+        historyEvidence,
         symbol: sym,
         name: hist.name,
         initialCapital,
@@ -850,24 +857,21 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
       const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
       const latestClose = latestCompletedTradingDate(deliveredAt, holidays);
-      const canBind = Boolean(historyVersion && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
+      const canBind = Boolean(historyVersion && !hist.historyEvidence?.archiveLimited && !hist.historyEvidence?.benchmarkArchiveLimited &&
+        result.period.tradingDays === days && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
         currentBacktestVersion(store, sym, deliveredAt, 'day') === historyVersion);
-      const styleBench = hist.styleBenchmark ?? null;
-      const styleBenchCurrentVersion = styleBench?.effectiveCode
-        ? verifiedStyleHistoryVersion(store, styleBench.effectiveCode, latestClose)
-        : null;
       const collectedStyleVersion = styleBench?.effectiveCode
         ? styleHistoryVersionKey(historyVersion, {
           benchmarkConfig, effectiveStyleBenchmarkCode: styleBench.effectiveCode, styleBenchmarkVersion: styleBench.version
         }) : null;
-      const styleBenchStable = Boolean(styleBench?.available && styleBench.version === styleBenchCurrentVersion &&
+      const styleBenchStable = Boolean(styleBench?.available && !styleBench.archiveLimited && !styleDataChanged &&
         collectedStyleVersion && currentStyleBacktestVersion(store, sym, deliveredAt, benchmarkConfig) === collectedStyleVersion);
       const styleHistoryVersion = canBind && styleBenchStable ? collectedStyleVersion : null;
       const snapshotVersion = createHash('sha256').update(JSON.stringify([
         days, result.period.startDate, result.period.endDate, sym.secid,
         hist.historyVersion ?? completedRaw ?? completedBars,
         hist.benchmarkVersion ?? hist.historyEvidence?.marketDailyBars ?? null,
-        benchmarkConfig, styleBench?.effectiveCode ?? null, styleBench?.version ?? null,
+        benchmarkConfig, styleBench?.effectiveCode ?? null, styleDataChanged ? null : styleBench?.version ?? null,
         [...new Set(holidays)].sort(), [initialCapital, commissionRate, minCommission, slippageRate]
       ])).digest('base64url');
       const bindingRunId = canBind ? randomBytes(16).toString('base64url') : null;
@@ -876,10 +880,11 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
         timeframeLabel: '日K（长期宏观）',
         historyVersion: canBind ? historyVersion : null,
         styleHistoryVersion,
-        styleBenchmark: styleBench,
+        styleBenchmark: styleDataChanged ? { ...styleBench, available: false, version: null } : styleBench,
         snapshotVersion,
         ...result,
         canBind,
+        verificationRequired: hist.verificationRequired === true,
         bindingRunId,
         results: result.results.map(strategy => {
           const isAtr = ATR_STYLE_STRATEGIES.has(strategy.strategyId);
@@ -891,10 +896,16 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
                 bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId)
               };
             }
+            if (styleDataChanged) {
+              const reason = '风格基准日 K 已更新，第 9 套需重新回测';
+              return { ...strategy, styleHistoryVersion: null, inSampleUnavailableReason: reason, comparisonUnavailableReason: reason };
+            }
             return {
               ...strategy,
               styleHistoryVersion: null,
-              comparisonUnavailableReason: strategy.comparisonUnavailableReason || (canBind && !styleBenchStable ? '风格基准日 K 未就绪或已更新，第 9 套暂不可绑定' : '')
+              comparisonUnavailableReason: styleBench?.archiveLimited
+                ? '风格基准日 K 未覆盖本次回测区间，第 9 套暂不可绑定'
+                : strategy.comparisonUnavailableReason || (canBind && !styleBenchStable ? '风格基准日 K 未就绪或已更新，第 9 套暂不可绑定' : '')
             };
           }
           return canBind && !strategy.comparisonUnavailableReason

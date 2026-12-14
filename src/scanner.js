@@ -389,13 +389,16 @@ export class MarketScanner {
     return fallback;
   }
 
-  /** 执行完整扫描：大盘全景 + 所有启用的自选标的。 */
+  /** 执行完整扫描。手动复核可等待定时扫描结束，并与其他手动请求合用一轮。 */
   async scanNow({ trigger = 'manual', suppressPerSignalAlert = false } = {}, admitted) {
-    if (this.#stopping && admitted !== ADMITTED_CRON) throw busyError('扫描服务正在退出');
-    if (this.#modeSwitching) throw busyError('正在切换行情通道，请稍后再试');
-    while (this.currentRun) {
-      if (!suppressPerSignalAlert || this.currentRunSuppressesAlerts) return await this.currentRun;
-      // 简报需要自己的静默扫描，普通扫描的逐条推送行为已确定。
+    const manual = trigger === 'manual' || trigger === 'tray';
+    for (;;) {
+      if (this.#stopping && admitted !== ADMITTED_CRON) throw busyError('扫描服务正在退出');
+      if (this.#modeSwitching) throw busyError('正在切换行情通道，请稍后再试');
+      if (!this.currentRun) break;
+      const needsArchiveRetry = manual && this.lastTrigger === 'scheduled';
+      const needsQuietScan = suppressPerSignalAlert && !this.currentRunSuppressesAlerts;
+      if (!needsArchiveRetry && !needsQuietScan) return await this.currentRun;
       await this.currentRun.catch(() => {});
     }
     this.scanning = true;
@@ -443,7 +446,8 @@ export class MarketScanner {
     }
 
     const usableTargets = await this.#scanTargets(results, settings, {
-      forceHistory, suppressPerSignalAlert, independentOnly: Boolean(marketFailure && !results.market)
+      forceHistory, suppressPerSignalAlert, independentOnly: Boolean(marketFailure && !results.market),
+      deferArchiveRetry: trigger === 'scheduled'
     });
     if (staleMarketDate) await this.#checkSuspectedHoliday(staleMarketDate, results, settings);
     this.lastScanAt = new Date().toISOString();
@@ -555,8 +559,8 @@ export class MarketScanner {
     }
   }
 
-  /** 大盘采集整体失败时只执行能独立工作的持仓风控。 */
-  async #scanTargets(results, settings, { forceHistory, suppressPerSignalAlert, independentOnly }) {
+  /** 大盘采集整体失败时只执行能独立工作的持仓风控，自动扫盘的远端重试由行情层控制。 */
+  async #scanTargets(results, settings, { forceHistory, suppressPerSignalAlert, independentOnly, deferArchiveRetry }) {
     const activeTargets = this.store.listWatchlist().filter(w => w.enabled && isSupportedTradingCode(w) &&
       (!independentOnly || (w.positionStatus === 'holding' && w.preferredStrategy === 'atr_vol_trend')));
     if (!activeTargets.length) return 0;
@@ -571,7 +575,7 @@ export class MarketScanner {
       const scanStartedAt = prefetchedQuote ? batchStartedAt : performance.timeOrigin + performance.now();
       try {
         const item = isTradableSymbol(target) ? target : await this.#refreshTargetEligibility(target, prefetchedQuote, settings);
-        const bundle = await this.collector.collectTargetBundle(item, prefetchedQuote);
+        const bundle = await this.collector.collectTargetBundle(item, prefetchedQuote, { deferArchiveRetry });
         const { signal, sent, pausedReason } = await this.#evaluateAndRecordTarget(item, { ...bundle, scanStartedAt }, results.market, settings, {
           forceHistory, suppressPerSignalAlert
         });
@@ -677,6 +681,7 @@ export class MarketScanner {
     const quoteUnverified = Boolean(bundle.quoteUnverified);
     const quoteTradePending = isQuoteTradePending(quote);
     const checkedBundle = { ...bundle, quoteUnverified, quoteTradePending, positionQuotePending };
+    checkedBundle.chandelierDisputeDate = this.store.chandelierPriceConflict(current, quote?.quoteDate, holidays, bundle.marketHistorySourceDomain);
     const auxiliaryQuotes = bundle.quoteDependencies ?? [];
     const auxiliaryPause = quoteDependenciesCurrent(auxiliaryQuotes, now, holidays) ? '' : '个股评分依赖的行情已过期，请重新扫描';
     const isAtrStyle = current.preferredStrategy === 'atr_vol_trend';

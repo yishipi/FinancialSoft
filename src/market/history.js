@@ -1,16 +1,21 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { AppError, dailyTradeState, hasValidDailyVolume, hasValidOhlc, MARKET_VERIFICATION_REQUIRED } from '../input.js';
 import { comparePriceBasis, matchesFinalClose, matchesFinalQuote, priceTick } from '../priceBasis.js';
 import { filterCompletedDailyBars, getShanghaiTime, hasUnobservedWeekday, isMarketQuoteCurrent, isQuoteTradePending, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from '../tradingClock.js';
 import { detectVerifiedExRightEvent } from './exRight.js';
+import { hasPossibleDailyPriceRange } from './exchangeRules.js';
 import { dailySources } from './sources.js';
 import { quotePricesConsistent, withFinalBarPrices } from './quote.js';
 
 const PRICE_FIELDS = ['open', 'close', 'high', 'low'];
-const MAX_DAILY_BARS = 660;
+export const MAX_DAILY_BARS = 660;
 const HISTORY_RETRY_MS = 5 * 60_000;
-const ROTATION_TRADE_PROOF_VERSION = 2;
+const ROTATION_TRADE_PROOF_VERSION = 3;
 const NO_SOURCE_ROWS = Symbol('noSourceRows');
+const ONLY_CACHED_ROWS = Symbol('onlyCachedRows');
+const OUTSIDE_RECENT_WINDOW = Symbol('outsideRecentWindow');
+const ARCHIVE_VERIFICATION = Symbol('archiveVerification');
 const unavailable = () => new AppError('日 K 缺失或与已核验行情不符，已暂停依赖该标的行情的功能', { code: 'data_unavailable', status: 502 });
 const differsFromReference = (price, reference, kind) => Math.abs(price - reference) > priceTick(kind) / 2 + 1e-8;
 
@@ -88,6 +93,12 @@ function equalPrices(a, b, tolerance = 0) {
   return PRICE_FIELDS.every(key => Math.abs(a[key] - b[key]) <= tolerance + 1e-8);
 }
 
+const priceConflictKey = (mode, date) => `${mode}:${date}`;
+
+function dailyWindowSize(limit, previous, recent) {
+  return Math.min(MAX_DAILY_BARS, recent ? limit : Math.max(limit, previous?.requestedCount ?? 0));
+}
+
 function priorQuoteBar(bars, date) {
   return date ? bars.findLast(bar => bar.date < date) : null;
 }
@@ -105,7 +116,7 @@ function finalizedPricesConsistent({ raw }, quote, symbol) {
 }
 
 function finalizedBarPricesConsistent(bar, previous, quote, symbol) {
-  if (!hasValidOhlc(bar) || !hasValidDailyVolume(bar)) return false;
+  if (!hasValidOhlc(bar) || !hasValidDailyVolume(bar) || !hasPossibleDailyPriceRange(bar, symbol)) return false;
   const observed = quote?.quoteDate === bar.date ? quote : { quoteDate: bar.date, name: quote?.name };
   const finalized = withFinalBarPrices(observed, bar);
   if (!(finalized.prevClose > 0) && previous && symbol.kind !== 'index') finalized.prevClose = previous.close;
@@ -136,15 +147,34 @@ function historicalExRightEvidence(bar, previous, rawCandidates, adjustedCandida
   }
   const confirmed = [...evidence].filter(([, proof]) => proof.marked && proof.vendors.size >= 2);
   if (confirmed.length) return confirmed.length === 1 ? { reference: confirmed[0][0] } : null;
-  const matchedRebase = rebased.some(a => a.marked && rebased.some(b => b.id !== a.id &&
+  const markedRebase = rebased.find(a => a.marked && rebased.some(b => b.id !== a.id &&
     equalPrices(a.adjusted, b.adjusted, tolerance) && equalPrices(a.prior, b.prior, tolerance)));
-  if (!matchedRebase) return null;
+  if (!markedRebase) return null;
   const rawVendors = new Set(rawCandidates.filter(({ bars }) => {
     const index = bars.findIndex(item => item.date === bar.date);
     const prior = bars[index - 1];
     return prior?.date === previous.date && equalPrices(bars[index], bar, tolerance) && equalPrices(prior, previous, tolerance);
   }).map(({ id }) => id));
-  return rawVendors.size >= 2 ? { boundary: true } : null;
+  if (rawVendors.size < 2) return null;
+  const adjustedVendors = [...new Set(rebased.filter(row => equalPrices(row.adjusted, markedRebase.adjusted, tolerance) &&
+    equalPrices(row.prior, markedRebase.prior, tolerance)).map(({ id }) => id))];
+  return { boundary: true, rawVendors: [...rawVendors], adjustedVendors, rebase: markedRebase };
+}
+
+/** 只复用同一断点的原价和复权证据。已经返回的相反证据必须重新仲裁。 */
+function reuseExRightBoundary(proof, bar, prior, adjusted, priorAdjusted, rawCandidates, adjustedCandidates, tick) {
+  if (!proof || !prior || !priorAdjusted || !adjusted || proof.priorDate !== prior.date ||
+      new Set(proof.rawVendors).size < 2 || new Set(proof.adjustedVendors).size < 2 ||
+      proof.key !== priceBasisBreakEvidence(bar.date, [prior, bar], [priorAdjusted, adjusted]).key) return false;
+  const disagrees = (candidates, previous, current) => candidates.some(({ bars }) =>
+    bars.some(row => (row.date === previous.date && !equalPrices(row, previous, tick / 2)) ||
+      (row.date === current.date && !equalPrices(row, current, tick / 2))));
+  return !disagrees(rawCandidates, prior, bar) && !disagrees(adjustedCandidates, priorAdjusted, adjusted);
+}
+
+function sameRetainedTail(bars, boundaryIndex, previousRaw, tick) {
+  const overlap = bars.slice(boundaryIndex + 1).filter(bar => previousRaw.has(bar.date));
+  return overlap.length > 0 && overlap.every(bar => equalPrices(bar, previousRaw.get(bar.date), tick / 2));
 }
 
 /** 找到供应商重写前复权价的最后一柱，识别迟到的换口径及其影响日期。 */
@@ -194,8 +224,9 @@ function preservesDates(previous, next, limit) {
 function calculateRevisions(previous, next) {
   const price = new Set();
   const volume = new Set();
+  const restoredDates = new Set();
   const high = [];
-  if (!previous) return { price, volume, high };
+  if (!previous) return { price, volume, restoredDates, high };
   for (const mode of ['raw', 'adjusted']) {
     const oldBars = snapshotBars(previous, mode);
     const baseline = new Map(oldBars.map(bar => [bar.date, bar]));
@@ -207,7 +238,10 @@ function calculateRevisions(previous, next) {
         price.add(bar.date);
       }
       const fillsGap = !old && bar.date >= oldBars[0]?.date && bar.date <= oldBars.at(-1)?.date;
+      // 前段曾被裁掉，补回时没有旧值可供比较，依赖该区间的结果需要重新核验。
+      const restoredPrefix = !old && previous.coverageRevision > 0 && bar.date < oldBars[0]?.date;
       if (fillsGap) price.add(bar.date);
+      if (restoredPrefix) restoredDates.add(bar.date);
       if (old && (old.volume ?? null) !== (bar.volume ?? null)) volume.add(bar.date);
       // 正成交、确认零成交和待核验之间的变更会改变保护线的可推进范围。
       if (mode === 'raw' && old && ((old.volume > 0) !== (bar.volume > 0) ||
@@ -220,16 +254,17 @@ function calculateRevisions(previous, next) {
   for (const date of nextBoundaries) if (!previousBoundaries.has(date)) price.add(date);
   const nextDates = new Set(snapshotBars(next).map(bar => bar.date));
   for (const date of previousBoundaries) if (nextDates.has(date)) price.add(date);
-  return { price, volume, high };
+  return { price, volume, restoredDates, high };
 }
 
 /** 管理持久化日 K 窗口，每个上海日期首次访问整段对账，成功后各调用方共享一个版本。 */
 export class MarketHistory {
-  constructor(store, now, sources = dailySources, { evictIntradayCache, sourceDomain = 'sandbox' } = {}) {
+  constructor(store, now, sources = dailySources, { evictIntradayCache, onArchiveVerification, sourceDomain = 'sandbox' } = {}) {
     this.store = store;
     this.now = now;
     this.sources = sources;
     this.evictIntradayCache = evictIntradayCache;
+    this.onArchiveVerification = onArchiveVerification;
     this.sourceDomain = sourceDomain;
     this.pending = new Map();
   }
@@ -289,8 +324,9 @@ export class MarketHistory {
     });
   }
 
+  /** 长窗失败时，只能通过独立验过的近窗继续发布，当前收盘或报价冲突仍走原门禁。 */
   async #read(context, symbol, limit, { quote: observedQuote, force = false, requireCurrent = false,
-    requireDualSource = false, volumeFrom } = {}) {
+      requireDualSource = false, volumeFrom, recent = false, fallbackLimit = 0, deferArchiveRetry = false } = {}) {
     const now = this.now();
     const time = getShanghaiTime(now);
     const day = time.dateStr;
@@ -328,10 +364,16 @@ export class MarketHistory {
         volumeQuote: observedVolume, volumeResolution: null });
       this.publish(symbol, previous);
     }
+    const requestedCount = dailyWindowSize(limit, previous, recent);
+    const retryRecent = !force && fallbackLimit > 0 && fallbackLimit < requestedCount;
+    const incompleteArchive = previous?.archiveLimited || (retryRecent && previous?.archiveRequestedCount >= requestedCount);
+    const reuseRecent = deferArchiveRetry && incompleteArchive && previous.archiveRequestedCount >= requestedCount &&
+      previous.raw.length >= fallbackLimit && now < previous.retryCoverageAt;
     let volumeRetry = false;
     if (!force && !ref?.conflict && !quoteRequiresRefresh && !invalidPrevious && previous?.valid && latest >= requiredThrough &&
         previous.kind === symbol.kind && previous.checkedDate === day &&
-        (previous.raw.length >= limit || (previous.requestedCount >= limit && now < previous.retryCoverageAt)) &&
+        (previous.raw.length >= limit || reuseRecent ||
+          (!incompleteArchive && previous.requestedCount >= limit && now < previous.retryCoverageAt)) &&
         closeChecked && (!requiresFinalProof || hasFinalizedProof(previous, requiredThrough))) {
       const latestBar = previous.raw.at(-1);
       const volume = latestBar.volume == null && !latestBar.volumeConflict && observedVolume?.volume > 0 ? observedVolume.volume : null;
@@ -342,20 +384,73 @@ export class MarketHistory {
       }
       volumeRetry = true;
     }
-    const next = await this.stage(context, symbol, limit, { quote: verifiedQuote, requireCurrent, requireDualSource, force, volumeFrom }).catch(error => {
-      if (volumeRetry && error[NO_SOURCE_ROWS]) {
+    const stageOptions = { quote: verifiedQuote, requireCurrent, requireDualSource, force, volumeFrom, recent, fallbackLimit };
+    const next = await this.stage(context, symbol, limit, stageOptions).then(result => {
+      const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = result;
+      if (!verification) return snapshot;
+      if (retryRecent && snapshot.raw.length < fallbackLimit) {
+        const error = unavailable();
+        error[OUTSIDE_RECENT_WINDOW] = { ...verification, candidate: snapshot };
+        throw error;
+      }
+      this.onArchiveVerification?.(verification.verificationError);
+      return snapshot;
+    }).catch(async error => {
+      const noNewLongRows = error[NO_SOURCE_ROWS] || error[ONLY_CACHED_ROWS];
+      const fallback = error[OUTSIDE_RECENT_WINDOW];
+      if (retryRecent && (noNewLongRows || fallback)) {
+        if (fallback?.verificationError) this.onArchiveVerification?.(fallback.verificationError);
+        let staged;
+        try {
+          staged = await this.stage(context, symbol, fallbackLimit, { ...stageOptions, recent: true, fallbackLimit: 0,
+            priorObservations: fallback?.observations });
+        } catch (recentError) {
+          // 补取没有得到新行情时，仍可使用本轮较早核验过的同日候选。
+          if (recentError[NO_SOURCE_ROWS] && fallback?.candidate && this.#isStageCurrent(fallback.candidate, stageOptions)) {
+            return fallback.candidate;
+          }
+          error = recentError;
+        }
+        if (staged) {
+          if (this.#keepsBroaderWindow(symbol, fallback?.candidate, staged, stageOptions)) return fallback.candidate;
+          const excludedDate = fallback?.date;
+          const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = staged;
+          if (verification && !fallback?.verificationError) this.onArchiveVerification?.(verification.verificationError);
+          const limited = { ...snapshot, archiveLimited: true, archiveRequestedCount: requestedCount, archiveUnavailableThrough: excludedDate,
+            archiveVerificationRequired: Boolean(fallback?.verificationError || verification) };
+          // 仅在撤下已发布的历史时额外换版。近窗自身的变更已由 stage 核算。
+          if (!excludedDate || !snapshotBars(previous).some(bar => bar.date <= excludedDate)) return limited;
+          return { ...limited, revisionDates: [...new Set([...staged.revisionDates, excludedDate])].sort(),
+            priceRevision: Math.max(staged.priceRevision, (previous?.priceRevision ?? 0) + 1) };
+        }
+      }
+      const previousStart = snapshotBars(previous)[0]?.date;
+      const remoteOnly = fallback?.cachedRowsAgree && fallback.date < previousStart;
+      const noNewRecentRows = error[NO_SOURCE_ROWS] || error[ONLY_CACHED_ROWS];
+      const cachedRecent = retryRecent && (noNewLongRows || remoteOnly) && noNewRecentRows &&
+        !ref?.conflict && !quoteRequiresRefresh && !newVolumeConflict && !invalidPrevious && closeChecked &&
+        previous?.kind === symbol.kind && previous.checkedDate === day && previous.raw.length >= fallbackLimit &&
+        latest >= requiredThrough && (!requiresFinalProof || hasFinalizedProof(previous, requiredThrough));
+      if (cachedRecent || (volumeRetry && error[NO_SOURCE_ROWS] && (noNewLongRows || remoteOnly))) {
         const finishedAt = this.now();
         const calendarNow = parseHolidays(this.store.settings().holidays);
         const sameClosingDate = latestCompletedTradingDate(finishedAt, calendarNow) === latestCompleted;
         const evidence = tradingDateEvidence([], calendarNow);
         const validDates = snapshotBars(previous).every(bar => tradingDateState(bar.date, evidence) !== 'closed');
         if (sameClosingDate && validDates && this.store.readMarketHistory(marketKey, { sourceDomain: this.sourceDomain })?.valid) {
+          const nearVerification = error.code === MARKET_VERIFICATION_REQUIRED ? error : null;
+          if (cachedRecent && nearVerification && !fallback?.verificationError) this.onArchiveVerification?.(nearVerification);
           return { ...previous, revisionDates: [], highRevisionDates: [], calendarRevisionDates: [],
+            archiveLimited: previous.archiveLimited || (cachedRecent && previous.raw.length < limit),
+            archiveRequestedCount: cachedRecent ? requestedCount : previous.archiveRequestedCount,
+            archiveUnavailableThrough: (cachedRecent && fallback?.date) || previous.archiveUnavailableThrough,
+            archiveVerificationRequired: previous.archiveVerificationRequired ||
+              Boolean(cachedRecent && (fallback?.verificationError || nearVerification)),
             retryCoverageAt: finishedAt + HISTORY_RETRY_MS };
         }
       }
       if (previous && (!requireDualSource || this.sourceDomain === 'gateway')) this.store.invalidateMarketHistory(marketKey);
-      throw error;
+      throw noNewRecentRows && fallback?.verificationError ? fallback.verificationError : error;
     });
     this.publish(symbol, next);
     return next;
@@ -428,27 +523,43 @@ export class MarketHistory {
 
   /** 回测、重建和实时采集共用定稿校验，跨越收盘定稿界线时重新读取窗口。 */
   async stage(context, symbol, limit, options = {}) {
-    const current = snapshot => {
-      const now = this.now();
-      const holidays = parseHolidays(this.store.settings().holidays);
-      const requiredDate = latestCompletedTradingDate(now, holidays);
-      const requiresFinalProof = this.sourceDomain === 'gateway' || options.requireDualSource;
-      const calendar = tradingDateEvidence([], holidays);
-      return snapshotBars(snapshot).every(bar => tradingDateState(bar.date, calendar) !== 'closed') &&
-        (!(options.requireCurrent || requiresFinalProof) || snapshot.raw.at(-1).date >= requiredDate) &&
-        (!requiresFinalProof || hasFinalizedProof(snapshot, requiredDate));
-    };
     let next = await this.#stageWindow(context, symbol, limit, options);
-    if (!current(next)) {
+    if (!this.#isStageCurrent(next, options)) {
       next = await this.#stageWindow(context, symbol, limit, options);
-      if (!current(next)) throw unavailable();
+      if (!this.#isStageCurrent(next, options)) throw unavailable();
     }
     return next;
   }
 
+  #isStageCurrent(snapshot, { requireCurrent, requireDualSource }) {
+    const now = this.now();
+    const holidays = parseHolidays(this.store.settings().holidays);
+    const requiredDate = latestCompletedTradingDate(now, holidays);
+    const requiresFinalProof = this.sourceDomain === 'gateway' || requireDualSource;
+    const calendar = tradingDateEvidence([], holidays);
+    return snapshotBars(snapshot).every(bar => tradingDateState(bar.date, calendar) !== 'closed') &&
+      (!(requireCurrent || requiresFinalProof) || snapshot.raw.at(-1).date >= requiredDate) &&
+      (!requiresFinalProof || hasFinalizedProof(snapshot, requiredDate));
+  }
+
+  /** 较短的补查结果只在覆盖一致且无未决争议时沿用更完整的候选。 */
+  #keepsBroaderWindow(symbol, candidate, recent, options) {
+    if (!candidate || candidate.raw.length <= recent.raw.length || !this.#isStageCurrent(candidate, options)) return false;
+    if (recent.stockRebaseDate && recent.stockRebaseDate !== candidate.stockRebaseDate) return false;
+    if (recent.unverifiedBoundaryDates?.some(date => !candidate.unverifiedBoundaryDates?.includes(date))) return false;
+    const raw = snapshotBars(candidate);
+    const conflicts = this.store.marketPriceConflicts(symbol.tencentCode, this.sourceDomain);
+    if (conflicts.some(({ date }) => date >= raw[0].date && date <= raw.at(-1).date)) return false;
+    return ['raw', 'adjusted'].every(mode => {
+      const fresh = snapshotBars(recent, mode);
+      return isDeepStrictEqual(snapshotBars(candidate, mode).slice(-fresh.length), fresh);
+    });
+  }
+
   /** 试同源原始/前复权配对，再用已验证过身份和日期的独立原始来源对照。 */
   async #stageWindow(context, symbol, limit, { quote, previous: suppliedPrevious,
-    requireCurrent = false, requireDualSource = false, force = false, rotationReplay = false, volumeFrom } = {}) {
+      requireCurrent = false, requireDualSource = false, force = false, rotationReplay = false, volumeFrom,
+      recent = false, fallbackLimit = 0, priorObservations = [] } = {}) {
     const { previous, initialRevision, knownStockRebaseDate, knownPriceBasisBreak } = this.#previousWindow(symbol, suppliedPrevious);
     const observedAt = this.now();
     const time = getShanghaiTime(observedAt);
@@ -463,7 +574,7 @@ export class MarketHistory {
     const requiredThrough = requireCurrent || requiresFinalProof ? latestCompleted : '';
     const openDate = bar => tradingDateState(bar.date, calendar) !== 'closed';
     const expectsClose = time.minutesOfDay >= 905 && symbol.kind === 'index' && tradingDateState(checkedDate, calendar) !== 'closed';
-    const requestedCount = Math.min(MAX_DAILY_BARS, Math.max(limit, previous?.requestedCount ?? 0));
+    const requestedCount = dailyWindowSize(limit, previous, recent);
     const observedReference = this.#quoteReference(symbol, quote, previous);
     if (observedReference && !observedReference.conflict) {
       this.store.saveMarketReference(symbol.tencentCode, observedReference.date, observedReference, false, this.sourceDomain);
@@ -484,26 +595,184 @@ export class MarketHistory {
     const validationCount = requestedCount + 1;
     const fetchCount = validationCount + Number(checkedDate > latestCompleted);
     let verificationError;
+    const historicalVerification = new Map();
     let sawSourceRows = false;
-    const read = async (source, mode) => {
-      const bars = await source.bars(context, symbol, { mode, limit: fetchCount, day: checkedDate, adjustedDates }).catch(error => {
-        if (error.code === MARKET_VERIFICATION_REQUIRED) verificationError ??= error;
+    let missingArchiveCoverage = false;
+    let sawAlignedPair = false;
+    const hasRecentFallback = fallbackLimit > 0 && fallbackLimit < requestedCount;
+    const allowsRecentRetry = !force && hasRecentFallback;
+    const tolerance = priceTick(symbol.kind) / 2;
+    const cachedRaw = !force && !rotationReplay && previous?.valid ? snapshotBars(previous) : [];
+    const cachedStart = cachedRaw[0]?.date;
+    const cachedRows = cachedStart && {
+      raw: new Map(cachedRaw.map(bar => [bar.date, bar])),
+      qfq: new Map(snapshotBars(previous, 'adjusted').map(bar => [bar.date, bar]))
+    };
+    let cachedRowsAgree = Boolean(cachedRows);
+    let sawOlderRows = false;
+    const marketKey = symbol.tencentCode;
+    const pending = new Map(this.store.marketPriceConflicts(marketKey, this.sourceDomain)
+      .map(conflict => [priceConflictKey(conflict.mode, conflict.date), conflict]));
+    const observations = [];
+    const prices = new Map();
+    const observedDates = new Set();
+    const finalizedReports = new Map();
+    const needsFinalAnchor = !rotationReplay && !quote && symbol.kind !== 'index';
+    const finalRawKey = priceConflictKey('raw', latestCompleted);
+    let deferredAdjustedReports = [];
+    const matchingSources = (key, bar, cutoff) => [...(prices.get(key)?.values() ?? [])]
+      .filter(observed => observed.fresh && observed.cutoff === cutoff && equalPrices(observed.bar, bar, tolerance)).length;
+    // 长窗保留冲突线索。恢复发布只认本次窗口重新取得的独立报价。
+    const observe = ({ id, mode, bars, finalRaw, cutoff }, fresh) => {
+      if (finalRaw?.date === latestCompleted) {
+        finalizedReports.set(id, { bar: finalRaw, accepted: bars.at(-1) === finalRaw });
+      }
+      const conflicts = [];
+      for (const bar of bars) {
+        if (!hasValidOhlc(bar)) continue;
+        observedDates.add(bar.date);
+        const key = priceConflictKey(mode, bar.date);
+        const vendors = prices.get(key) ?? new Map();
+        if (!pending.has(key) && [...vendors].some(([vendor, other]) =>
+          vendor !== id && other.cutoff === cutoff && !equalPrices(other.bar, bar, tolerance))) {
+          const conflict = { date: bar.date, mode };
+          pending.set(key, conflict);
+          conflicts.push(conflict);
+        }
+        vendors.set(id, { bar, fresh, cutoff });
+        prices.set(key, vendors);
+      }
+      this.store.recordMarketPriceConflicts(symbol, this.sourceDomain, conflicts);
+    };
+    const recordObservation = observation => {
+      if (allowsRecentRetry) observations.push(observation);
+      observe(observation, true);
+    };
+    for (const observation of priorObservations) observe(observation, false);
+    // 长窗已核验的原价成交可以提出反证，解除冲突仍需要本轮近窗的独立来源。
+    const priorVolumeSources = priorObservations.filter(({ mode }) => mode === 'raw').map(({ id, bars }) => ({
+      id, byDate: new Map(bars.map(bar => [bar.date, bar]))
+    }));
+    const rawVolumeSources = [];
+    const sourceFailed = (error, through) => {
+      if (error?.code === MARKET_VERIFICATION_REQUIRED) {
+        if (through) historicalVerification.set(through, error);
+        else verificationError ??= error;
+      }
+      return [];
+    };
+    const read = async (source, mode, received) => {
+      const bars = await source.bars(context, symbol, { mode, limit: fetchCount, day: checkedDate, adjustedDates }).catch(sourceFailed);
+      if (!bars.length) return [];
+      if (bars.at(-1).date > checkedDate || !bars.every(openDate)) {
+        sawSourceRows = true;
+        cachedRowsAgree = false;
         return [];
-      });
-      if (bars.length) sawSourceRows = true;
-      if (!bars.length || bars.at(-1).date > checkedDate || !bars.every(openDate)) return [];
-      const completed = filterCompletedDailyBars(bars, observedAt).slice(-validationCount);
-      const retained = snapshotBars(previous, mode === 'raw' ? 'raw' : 'adjusted').filter(openDate);
+      }
+      const finalized = filterCompletedDailyBars(bars, observedAt);
+      if (finalized.length) sawSourceRows = true;
+      // 只比较定稿柱。盘中新前复权若改写了旧柱，仍会在这里阻止复用。
+      if (cachedRowsAgree) {
+        sawOlderRows ||= finalized.some(bar => bar.date < cachedStart);
+        cachedRowsAgree = finalized.every(bar => bar.date < cachedStart ||
+          confirmsCachedBar(bar, cachedRows[mode].get(bar.date), tolerance));
+      }
+      const completed = finalized.slice(-validationCount);
+      received[mode] = completed;
+      // 当日柱尚未定稿时也可能已改变历史前复权的口径。
+      if (mode === 'qfq') received.adjustmentCutoff = bars.at(-1).date;
+      const saved = snapshotBars(previous, mode === 'raw' ? 'raw' : 'adjusted').filter(openDate);
+      const retained = recent ? saved.slice(-requestedCount) : saved;
       // 只有来源维持原窗口长度时，新增交易日和盘中占位才可解释首日滚出。
       const hiddenBoundaries = new Set(previous?.unverifiedBoundaryDates ?? []);
       const boundarySlots = completed.filter(bar => hiddenBoundaries.has(bar.date)).length;
       const capacity = bars.length >= retained.length ? completed.length - boundarySlots : requestedCount;
-      if (!completed.length || completed.at(-1).date < requiredThrough ||
-          (!rotationReplay && !preservesDates(retained, completed, capacity))) return [];
+      if (!completed.length || completed.at(-1).date < requiredThrough) return [];
+      if (!rotationReplay && !preservesDates(retained, completed, capacity)) {
+        missingArchiveCoverage ||= allowsRecentRetry && completed.length >= fallbackLimit;
+        return [];
+      }
       return completed;
+    };
+    // 原价跨窗口统一登记，补查前复权只用于核验该除权日的参考前收或断点。
+    const observeSource = (id, { raw = [], qfq = [], adjustmentCutoff }, through) => {
+      const adjustedByDate = new Map(qfq.map(bar => [bar.date, bar]));
+      const rejected = new Set();
+      const lastAdjusted = qfq.at(-1);
+      const quoteAnchorsTail = lastAdjusted && (lastAdjusted.date === quote?.quoteDate ||
+        (lastAdjusted.date === latestCompleted && quote?.quoteDate > latestCompleted));
+      // 盘中用盘口前收核验前复权尾柱，收盘后不接收停在旧截止日的前复权证据。
+      let adjustedWindowTrustworthy = (through || !requiredThrough || !lastAdjusted || lastAdjusted.date >= requiredThrough) &&
+        (!quoteAnchorsTail || quoteMatchesClose(qfq, quote, tolerance * 2));
+      const acceptedRaw = raw.filter((bar, index) => {
+        const finalQuote = quote?.quoteDate === bar.date ? quote : null;
+        const reference = confirmedByDate.get(bar.date);
+        const adjusted = adjustedByDate.get(bar.date);
+        // 补查截止日已知可能除权，不能仅凭原价上一柱否决该日。
+        const sameBasis = bar.date !== through && adjusted && equalPrices(adjusted, bar, tolerance) && !adjusted.exRightPreviousDate;
+        const verifiedRange = (finalQuote || reference || sameBasis) && finalizedBarPricesConsistent(
+          reference ? { ...bar, ...reference } : bar, raw[index - 1], quote, symbol);
+        if (!hasPossibleDailyPriceRange(bar, symbol) || (finalQuote && !matchesFinalQuote(finalQuote, bar, tolerance * 2)) ||
+            ((finalQuote || reference) && !verifiedRange)) {
+          rejected.add(bar.date);
+          if (adjusted) adjustedWindowTrustworthy = false;
+          return false;
+        }
+        if (sameBasis && !verifiedRange) {
+          rejected.add(bar.date);
+          return false;
+        }
+        return true;
+      });
+      const acceptedAdjusted = adjustedWindowTrustworthy ? qfq.filter(bar => !rejected.has(bar.date)) : [];
+      let deferredAdjusted;
+      for (const [mode, bars] of [['raw', acceptedRaw], ['qfq', acceptedAdjusted]]) {
+        const finalRaw = mode === 'raw' ? raw.at(-1) : undefined;
+        if (!bars.length && !finalRaw) continue;
+        // 原价不随观察截止日改变；前复权只和同一截止日的窗口比较。
+        const observation = { id, mode, bars, finalRaw, cutoff: mode === 'qfq' ? adjustmentCutoff : undefined };
+        if (mode === 'qfq') {
+          if (through) continue;
+          if (needsFinalAnchor && lastAdjusted.date === latestCompleted) {
+            deferredAdjusted = { observation, lastBar: lastAdjusted };
+            continue;
+          }
+        }
+        recordObservation(observation);
+      }
+      return { raw: acceptedRaw, qfq: acceptedAdjusted, rejected, adjustedWindowTrustworthy, deferredAdjusted };
     };
     const rawCandidates = [];
     const adjustedCandidates = [];
+    // 无独立盘口时，先用可采信原价确定定稿口径，再登记前复权的价格证据。
+    const finalAdjustedAnchor = () => {
+      const rawVotes = [...(prices.get(finalRawKey)?.values() ?? [])].filter(({ fresh }) => fresh);
+      const confirmed = rawVotes.filter(({ bar }) => matchingSources(finalRawKey, bar) >= 2);
+      if (confirmed.length) {
+        const anchor = confirmed[0].bar;
+        return confirmed.every(({ bar }) => equalPrices(bar, anchor, tolerance)) ? anchor : null;
+      }
+      if (force || pending.has(finalRawKey)) return null;
+      const cached = previous?.valid && hasFinalizedProof(previous, latestCompleted) ? previous.raw.at(-1) : null;
+      if (cached && rawVotes.every(({ bar }) => equalPrices(bar, cached, tolerance))) return cached;
+      if (requiresFinalProof) return null;
+      // 无分歧且允许单源时保留同源快路径。
+      const first = rawVotes[0]?.bar;
+      return first && deferredAdjustedReports.every(({ lastBar }) => equalPrices(lastBar, first, tolerance)) ? first : null;
+    };
+    const releaseAdjustedReports = (anchor, exhausted = false) => {
+      if (!anchor && !exhausted) return;
+      const remaining = [];
+      for (const report of deferredAdjustedReports) {
+        if (anchor && !equalPrices(report.lastBar, anchor, tolerance)) {
+          if (!exhausted) remaining.push(report);
+          continue;
+        }
+        recordObservation(report.observation);
+        if (report.candidate) adjustedCandidates.push(report.candidate);
+      }
+      deferredAdjustedReports = remaining;
+    };
     const historicalRaw = [];
     const historicalAdjusted = [];
     const retryPrefix = (r, a, date) => pair({ ...r, bars: r.bars.filter(bar => bar.date < date) },
@@ -513,6 +782,7 @@ export class MarketHistory {
     let allowRotationPrefix = false;
     const rotationBoundaries = new Set(previous?.unverifiedBoundaryDates ?? []);
     const previousRaw = new Map(snapshotBars(previous).map(bar => [bar.date, bar]));
+    const previousProofs = previous?.kind === symbol.kind ? previous.exRightBoundaryProofs ?? {} : {};
     const recheckSettledVolume = force && [...previousRaw.values()].some(bar => bar.volumeResolution);
     const tick = priceTick(symbol.kind);
     const pair = (r, a, { beforeBoundary = false } = {}) => {
@@ -532,6 +802,7 @@ export class MarketHistory {
       const retainedRaw = raw.slice(-requestedCount);
       const lastRaw = raw.at(-1), lastAdjusted = adjusted.at(-1);
       if (raw.some((bar, i) => bar.date !== adjusted[i].date)) return null;
+      sawAlignedPair = true;
       const correctedReferences = [];
       for (const bar of retainedRaw) {
         const reference = confirmedByDate.get(bar.date);
@@ -575,26 +846,46 @@ export class MarketHistory {
         recordedReferences.set(date, { referencePrevClose, limitUp, limitDown });
       }
       const historicalReferences = [];
+      const freshBoundaryDates = new Set();
+      const boundaryProofs = Object.fromEntries(Object.entries(previousProofs).filter(([date, proof]) =>
+        openDate({ date }) && openDate({ date: proof.priorDate }) && date <= raw[0].date));
       let excludedThrough = '';
       const boundaryDates = [];
       for (const [i, bar] of raw.entries()) {
         const ref = recordedReferences.get(bar.date);
         if (ref) raw[i] = { ...bar, ...ref };
         const priorVolumeBar = previousRaw.get(bar.date);
-        const volumeSources = volumeStart && (bar.date >= volumeStart || priorVolumeBar?.volumeConflict ||
+        const volumeSources = volumeStart && (bar.date >= volumeStart || priorVolumeSources.length || priorVolumeBar?.volumeConflict ||
           priorVolumeBar?.volumeQuote || priorVolumeBar?.volumeResolution || volumesDisagree(bar.volume, priorVolumeBar?.volume))
-          ? rawCandidates : null;
-        const volumeEvidence = reconcileDailyVolume(bar, verifiedQuote, priorVolumeBar, volumeSources, tick);
+          ? rawVolumeSources : null;
+        const volumeEvidence = reconcileDailyVolume(bar, verifiedQuote, priorVolumeBar, volumeSources, tick, priorVolumeSources);
         if (volumeEvidence) raw[i] = { ...raw[i], ...volumeEvidence };
         const priorBar = raw[i - 1];
         if (finalizedBarPricesConsistent(raw[i], priorBar, quote, symbol)) continue;
-        const evidence = !ref && symbol.kind !== 'index' && quote?.quoteDate !== bar.date &&
-          historicalExRightEvidence(bar, priorBar, rawCandidates.concat(historicalRaw), adjustedCandidates.concat(historicalAdjusted), tick);
+        const canCheckBoundary = !ref && symbol.kind !== 'index' && quote?.quoteDate !== bar.date;
+        const rawEvidence = rawCandidates.concat(historicalRaw);
+        const adjustedEvidence = adjustedCandidates.concat(historicalAdjusted);
+        const savedProof = previousProofs[bar.date];
+        const disputedBoundary = [bar, priorBar].some(row => row &&
+          (pending.has(priceConflictKey('raw', row.date)) || pending.has(priceConflictKey('qfq', row.date))));
+        const reuse = canCheckBoundary && !force && !rotationReplay && !disputedBoundary && hasValidOhlc(bar) && hasValidDailyVolume(bar) &&
+          reuseExRightBoundary(savedProof, bar, priorBar, adjusted[i], adjusted[i - 1], rawEvidence,
+            adjustedCandidates.filter(candidate => candidate.cutoff === a.cutoff), tick) &&
+          sameRetainedTail(raw, i, previousRaw, tick);
+        const evidence = canCheckBoundary && !reuse &&
+          historicalExRightEvidence(bar, priorBar, rawEvidence, adjustedEvidence, tick);
         const recovered = evidence?.reference;
-        if (evidence?.boundary && i < raw.length - 1) {
+        if ((reuse || evidence?.boundary) && i < raw.length - 1) {
           // 两路均证实除权断点，单标接口仍保留后段，同时在快照中保留断点前已核验分段供轮动回放零前视使用。
           excludedThrough = bar.date;
           boundaryDates.push(bar.date);
+          if (reuse) boundaryProofs[bar.date] = savedProof;
+          else if (equalPrices(adjusted[i], evidence.rebase.adjusted, tick / 2) &&
+              equalPrices(adjusted[i - 1], evidence.rebase.prior, tick / 2)) {
+            freshBoundaryDates.add(bar.date);
+            boundaryProofs[bar.date] = { ...priceBasisBreakEvidence(bar.date, [priorBar, bar], [adjusted[i - 1], adjusted[i]]),
+              priorDate: priorBar.date, rawVendors: evidence.rawVendors, adjustedVendors: evidence.adjustedVendors };
+          }
           continue;
         }
         if (!recovered || !finalizedBarPricesConsistent({ ...raw[i], referencePrevClose: recovered }, priorBar, quote, symbol)) {
@@ -658,14 +949,31 @@ export class MarketHistory {
       const firstRetained = Math.max(raw.length - requestedCount, raw.findLastIndex(bar => bar.date <= excludedThrough) + 1);
       raw.splice(0, firstRetained);
       adjusted.splice(0, firstRetained);
+      // 近窗覆盖起点后移时更新回测版本，避免补回旧日期后重用已失效的绑定凭证。
+      const previousStart = previous?.raw[0]?.date;
+      const coverageRevision = (previous?.coverageRevision ?? 0) + Number(Boolean(previousStart && raw[0].date > previousStart));
       const next = { raw, adjusted, kind: symbol.kind, checkedDate, checkedAfterClose: time.minutesOfDay >= 905,
         requestedCount, sources: [r.id, a.id], valid: true, retryCoverageAt: observedAt + HISTORY_RETRY_MS,
+        coverageRevision,
         lastPriceBasisBreak,
+        exRightBoundaryProofs: Object.keys(boundaryProofs).length ? boundaryProofs : undefined,
         verifiedSegments: boundaryDates.length ? verifiedSegments : undefined,
         unverifiedBoundaryDates: boundaryDates.length ? [...new Set(boundaryDates)].sort() : undefined,
         historicalExcludedThrough: excludedThrough || (previous?.historicalExcludedThrough && raw[0].date > previous.historicalExcludedThrough
           ? previous.historicalExcludedThrough : undefined) };
-      const { price, volume, high } = calculateRevisions(previous, next);
+      // 除权断点的成交柱被裁掉，但本轮双源确认的断点仍可解除同日价格争议。
+      const resolvedPriceConflicts = [];
+      const first = verifiedSegments[0]?.raw[0]?.date ?? raw[0].date;
+      for (const [key, conflict] of pending) {
+        if (conflict.date < first || conflict.date > lastRaw.date) continue;
+        if (openDate(conflict) && !freshBoundaryDates.has(conflict.date)) {
+          const mode = conflict.mode === 'raw' ? 'raw' : 'adjusted';
+          const bar = snapshotBars(next, mode).find(row => row.date === conflict.date);
+          if (!bar || matchingSources(key, bar, mode === 'adjusted' ? a.cutoff : undefined) < 2) return null;
+        }
+        resolvedPriceConflicts.push(conflict);
+      }
+      const { price, volume, restoredDates, high } = calculateRevisions(previous, next);
       const removedClosedDates = snapshotBars(previous).filter(bar => !openDate(bar)).map(bar => bar.date);
       for (const date of removedClosedDates) price.add(date);
       const removedUnverified = (previous?.raw ?? []).filter(bar => bar.date <= excludedThrough);
@@ -679,9 +987,10 @@ export class MarketHistory {
       const lastStockRebaseDate = stockRebaseDate ?? knownStockRebaseDate;
       if (stockRebaseDate) price.add(stockRebaseDate);
       return { ...next, stockRebaseDate, lastStockRebaseDate,
+        resolvedPriceConflicts,
         confirmedReference, correctedReferences: correctedReferences.filter(ref => ref.date >= raw[0].date),
         historicalReferences: historicalReferences.filter(ref => ref.date >= raw[0].date),
-        revisionDates: [...price].sort(), highRevisionDates: high, calendarRevisionDates,
+        revisionDates: [...price].sort(), restoredHistoryDates: [...restoredDates], highRevisionDates: high, calendarRevisionDates,
         priceRevision: initialRevision + Number(Boolean(price.size || volume.size || (previous && previous.kind !== symbol.kind))) };
     };
     let best = null;
@@ -695,7 +1004,8 @@ export class MarketHistory {
       sawCorrection ||= revised;
       if (revised || observedReference?.conflict) {
         const changes = JSON.stringify(candidate.correctedReferences.map(ref => [ref.date, ref.closePrice]));
-        const proof = corrections.get(changes) ?? { raw: new Set(), paired: new Set() };
+        const proof = corrections.get(changes) ?? { raw: new Set(), paired: new Set(),
+          dates: candidate.correctedReferences.map(ref => ref.date) };
         proof.raw.add(rawSource);
         if (rawSource === adjustedSource) proof.paired.add(rawSource);
         corrections.set(changes, proof);
@@ -705,13 +1015,18 @@ export class MarketHistory {
         // 定稿价格证明独立于成交证明。相同 OHLC 的零成交矛盾由日 K 柱保留为待核验。
         const final = candidate.raw.at(-1);
         if (final.date !== latestCompleted) return false;
-        const vendors = new Set(rawCandidates.filter(({ bars }) => {
-          const bar = bars.at(-1);
-          return bar.date === latestCompleted && equalPrices(bar, final, tick / 2);
-        }).map(({ id }) => id));
+        // 整窗候选保留原始行供配对校验，定稿只能用该来源已通过校验的尾柱投票。
+        const supportsFinal = id => {
+          const report = finalizedReports.get(id);
+          return report?.accepted && equalPrices(report.bar, final, tolerance);
+        };
+        const vendors = new Set(rawCandidates.filter(({ id, bars }) =>
+          bars.at(-1).date === latestCompleted && supportsFinal(id)).map(({ id }) => id));
         // 已核验的同一收盘柱跨日仍保有独立证据，改价时重新取得双源确认。
         if (previous?.valid && hasFinalizedProof(previous, final.date) && equalPrices(previous.raw.at(-1), final, tick / 2)) {
-          for (const vendor of previous.finalizedVendors) vendors.add(vendor);
+          for (const vendor of previous.finalizedVendors) {
+            if (!finalizedReports.has(vendor) || supportsFinal(vendor)) vendors.add(vendor);
+          }
         }
         if (vendors.size < 2) return false;
         candidate.finalizedDate = final.date;
@@ -720,6 +1035,7 @@ export class MarketHistory {
       if (rotationReplay) {
         const bars = snapshotBars(candidate);
         const proof = {};
+        let allProofFresh = true;
         for (const bar of bars) {
           const matchingSources = new Set();
           let conflicting = false;
@@ -730,9 +1046,12 @@ export class MarketHistory {
             if (agreement === true) matchingSources.add(source.id);
             if (agreement === false) conflicting = true;
           }
-          if (!conflicting && previous?.rotationProof?.[bar.date] &&
+          if (matchingSources.size < 2 && !conflicting && previous?.rotationProof?.[bar.date] &&
               rotationBarAgreement(previousRaw.get(bar.date), bar, tick) === true) {
-            for (const source of previous.rotationProof[bar.date]) matchingSources.add(source);
+            allProofFresh = false;
+            for (const vendor of previous.rotationProof[bar.date]) {
+              if (!rawCandidates.some(source => source.id === vendor && source.rejected.has(bar.date))) matchingSources.add(vendor);
+            }
           }
           if (matchingSources.size >= 2) proof[bar.date] = [...matchingSources].sort();
         }
@@ -743,7 +1062,8 @@ export class MarketHistory {
         if (count > bestDates.length || (count === bestDates.length && Object.keys(proof).at(-1) > bestDates.at(-1))) {
           best = candidate;
         }
-        return count === bars.length && candidate.raw.length >= requestedCount && candidate.raw.at(-1).date === latestCompleted;
+        return allProofFresh && count === bars.length && candidate.raw.length >= requestedCount &&
+          candidate.raw.at(-1).date === latestCompleted;
       }
       const latest = candidate.raw.at(-1).date;
       const bestLatest = best?.raw.at(-1).date;
@@ -759,12 +1079,10 @@ export class MarketHistory {
       return bestVolumeGaps === 0 && (!sawCorrection || best.correctedReferences.length) && best.raw.length >= requestedCount &&
         (!expectsClose || best.raw.at(-1).date === checkedDate);
     };
-    // 新窗口可能补齐旧组合缺少的独立证据，同源配对也需要重验。
+    // 新证据可能确认或撤销旧组合的结论，每次按当前观测重新选窗。
     const evaluatePairs = () => {
-      if (rotationReplay || recheckSettledVolume) {
-        best = null;
-        bestVolumeGaps = Infinity;
-      }
+      best = null;
+      bestVolumeGaps = Infinity;
       for (const r of rawCandidates) {
         for (const a of adjustedCandidates) {
           if (r.id === a.id && consider(pair(r, a))) return true;
@@ -787,14 +1105,28 @@ export class MarketHistory {
       const boundaries = [...new Set([...existing, ...extra])].sort();
       return boundaries.length === existing.length ? snapshot : { ...snapshot, unverifiedBoundaryDates: boundaries };
     };
+    const waitForAllSources = needsFinalAnchor && force;
     for (const source of this.sources) {
-      const rawRequest = read(source, 'raw');
-      const [raw, adjusted] = await Promise.all([rawRequest, symbol.kind === 'index' ? rawRequest : read(source, 'qfq')]);
-      if (raw.length) rawCandidates.push({ id: source.id, bars: raw,
-        byDate: new Map(raw.map(bar => [bar.date, bar])) });
-      if (adjusted.length) adjustedCandidates.push({ id: source.id, bars: adjusted });
-      // 强制重建要重新查看已有争议结论的供应商，常规更新可直接沿用已核验结果。
-      if ((raw.length || adjusted.length) && evaluatePairs() && !recheckSettledVolume) return withRotationBoundaries(best);
+      const received = {};
+      const rawRequest = read(source, 'raw', received);
+      const [raw, adjusted] = await Promise.all([rawRequest, symbol.kind === 'index' ? rawRequest : read(source, 'qfq', received)]);
+      const accepted = observeSource(source.id, received);
+      const byDate = new Map(accepted.raw.map(bar => [bar.date, bar]));
+      // 即使整窗不足，通过校验的单柱仍可核验成交。配对继续要求窗口覆盖。
+      if (byDate.size) rawVolumeSources.push({ id: source.id, byDate });
+      if (raw.length) rawCandidates.push({ id: source.id, bars: raw, rejected: accepted.rejected, byDate });
+      const candidate = adjusted.length && accepted.adjustedWindowTrustworthy
+        ? { id: source.id, bars: adjusted, cutoff: received.adjustmentCutoff } : null;
+      if (accepted.deferredAdjusted) deferredAdjustedReports.push({ ...accepted.deferredAdjusted, candidate });
+      else if (candidate) adjustedCandidates.push(candidate);
+      if (!waitForAllSources && deferredAdjustedReports.length) releaseAdjustedReports(finalAdjustedAnchor());
+      if (!waitForAllSources && (raw.length || adjusted.length || byDate.size || pending.size) && evaluatePairs() && !recheckSettledVolume) {
+        return withRotationBoundaries(best);
+      }
+    }
+    if (waitForAllSources || deferredAdjustedReports.length) {
+      releaseAdjustedReports(finalAdjustedAnchor(), true);
+      if (evaluatePairs() && !recheckSettledVolume) return withRotationBoundaries(best);
     }
     if (!best && needsHistoricalEvidence) {
       // 长窗备用请求可能不可用，已标记的除权日可用只含相邻两日的数据另行核对。
@@ -809,15 +1141,21 @@ export class MarketHistory {
         for (const source of this.sources.filter(candidate => candidate.supportsHistoricalThrough)) {
           const recovered = recoveredModes.get(source.id) ?? new Set();
           recoveredModes.set(source.id, recovered);
-          const adjacent = mode => source.bars(context, symbol, { mode, day: checkedDate, through, limit: 2, adjustedDates }).catch(() => []);
-          await Promise.all([['raw', historicalRaw], ['qfq', historicalAdjusted]].map(async ([mode, candidates]) => {
-            if (recovered.has(mode)) return;
-            const bars = await adjacent(mode);
-            if (bars.length && bars.at(-1).date === through && bars.every(openDate)) {
+          const adjacent = async mode => {
+            if (recovered.has(mode)) return [];
+            const bars = await source.bars(context, symbol, { mode, day: checkedDate, through, limit: 2, adjustedDates })
+              .catch(error => sourceFailed(error, through));
+            return bars.at(-1)?.date === through && bars.every(openDate) ? bars : [];
+          };
+          const [raw, qfq] = await Promise.all([adjacent('raw'), adjacent('qfq')]);
+          const accepted = observeSource(source.id, { raw, qfq }, through);
+          for (const [mode, candidates] of [['raw', historicalRaw], ['qfq', historicalAdjusted]]) {
+            const bars = accepted[mode];
+            if (bars.at(-1)?.date === through && bars.length === 2) {
               candidates.push({ id: source.id, bars });
               recovered.add(mode);
             }
-          }));
+          }
         }
       }
       evaluatePairs();
@@ -825,32 +1163,104 @@ export class MarketHistory {
     if (rotationReplay) {
       allowRotationPrefix = true;
       evaluatePairs();
-      if (!best && previous && !verificationError && !sawCorrection) {
+      if (!best && previous) {
         const tick = priceTick(symbol.kind);
-        const conflictsWithPrevious = rawCandidates.some(source => [...source.byDate.values()].some(bar => {
-          const prior = previousRaw.get(bar.date);
-          return prior && rotationBarAgreement(bar, prior, tick) === false;
-        }));
-        if (!conflictsWithPrevious) return withRotationBoundaries(previous);
+        const conflictsWithPrevious = rawCandidates.some(source =>
+          [...source.rejected].some(date => previous.rotationProof?.[date]?.includes(source.id)) ||
+          [...source.byDate.values()].some(bar => {
+            const prior = previousRaw.get(bar.date);
+            return prior && rotationBarAgreement(bar, prior, tick) === false;
+          }));
+        if (conflictsWithPrevious) this.store.invalidateRotationHistory(marketKey, this.sourceDomain);
+        else if (!verificationError && !sawCorrection && this.store.readRotationHistory(marketKey, this.sourceDomain)) {
+          return withRotationBoundaries(previous);
+        }
       }
     }
-    if (!best && observedReference?.conflict) throw verificationError ?? new AppError('当日参考前收与已核验记录冲突，等待独立行情源确认', { code: 'data_unavailable', status: 502 });
-    if (!best && sawCorrection) throw verificationError ?? new AppError('历史收盘价更正尚未获得两家独立行情源确认', { code: 'data_unavailable', status: 502 });
-    if (!best && requiresFinalProof && rawCandidates.length && !unverifiedBarDate) {
-      throw verificationError ?? new AppError(`${latestCompleted} 定稿日 K 尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
+    const blockedArchiveDate = [...historicalVerification.keys()].sort().at(-1);
+    const archiveVerificationError = verificationError ?? historicalVerification.get(blockedArchiveDate);
+    const markRecentRetry = (error, date) => {
+      error[OUTSIDE_RECENT_WINDOW] = { date, observations, cachedRowsAgree, verificationError: archiveVerificationError };
+      return error;
+    };
+    const isolateArchive = (error, affectedDate, nearStart) => {
+      const date = blockedArchiveDate > affectedDate ? blockedArchiveDate : affectedDate;
+      if (!allowsRecentRetry || !(date < nearStart)) return false;
+      markRecentRetry(error, date);
+      return true;
+    };
+    const isolateRawWindowArchive = (error, date) => rawCandidates.some(({ bars }) =>
+      isolateArchive(error, date, bars.at(-fallbackLimit - 1)?.date));
+    if (!best && pending.size) {
+      const dates = [...observedDates].sort();
+      const start = dates[0] ?? snapshotBars(previous)[0]?.date;
+      const conflicts = [...pending].filter(([key, { date }]) => {
+        if (!(date >= start && date <= latestCompleted && openDate({ date }))) return false;
+        return ![...(prices.get(key)?.values() ?? [])].some(({ bar, fresh, cutoff }) => fresh && matchingSources(key, bar, cutoff) >= 2);
+      });
+      const date = conflicts.map(([, conflict]) => conflict.date).sort().at(-1);
+      if (date) {
+        const affectedDate = unverifiedBarDate > date ? `，${unverifiedBarDate} 日 K 仍待核验` : '';
+        const error = new AppError(`${date} 日 K 行情源价格冲突，等待两家独立行情源确认${affectedDate}`, { code: 'data_unavailable', status: 502 });
+        if (!sawSourceRows) error[NO_SOURCE_ROWS] = true;
+        const excludedDate = unverifiedBarDate > date ? unverifiedBarDate : date;
+        if (isolateArchive(error, excludedDate, dates.at(-fallbackLimit))) throw error;
+        throw archiveVerificationError ?? error;
+      }
+    }
+    if (!best && observedReference?.conflict) {
+      throw archiveVerificationError ?? new AppError('当日参考前收与已核验记录冲突，等待两家独立行情源确认', { code: 'data_unavailable', status: 502 });
+    }
+    if (!best && sawCorrection) {
+      const pendingCorrection = [...corrections.values()].filter(proof => proof.raw.size < 2)
+        .flatMap(proof => proof.dates).sort().at(-1);
+      if (pendingCorrection) {
+        const date = unverifiedBarDate > pendingCorrection ? unverifiedBarDate : pendingCorrection;
+        const error = new AppError(`${pendingCorrection} 历史收盘价更正尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
+        if (isolateRawWindowArchive(error, date)) throw error;
+        throw archiveVerificationError ?? error;
+      }
+    }
+    if (!best && requiresFinalProof && sawAlignedPair && !unverifiedBarDate) {
+      const error = new AppError(`${latestCompleted} 定稿日 K 尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
+      if (allowsRecentRetry && verificationError) throw markRecentRetry(error);
+      throw archiveVerificationError ?? error;
     }
     if (!best) {
-      const error = verificationError ?? (unverifiedBarDate
+      const error = unverifiedBarDate
         ? new AppError(`${unverifiedBarDate} 日 K 无法核验成交量或参考前收，已暂停依赖该标的行情的功能`, { code: 'data_unavailable', status: 502 })
-        : unavailable());
+        : unavailable();
       if (!sawSourceRows) error[NO_SOURCE_ROWS] = true;
-      throw error;
+      if (sawSourceRows && cachedRowsAgree && !sawOlderRows && !unverifiedBarDate) error[ONLY_CACHED_ROWS] = true;
+      if (allowsRecentRetry) {
+        if (unverifiedBarDate && isolateRawWindowArchive(error, unverifiedBarDate)) {
+          throw error;
+        } else if (!unverifiedBarDate && (verificationError || missingArchiveCoverage || !sawAlignedPair)) {
+          throw markRecentRetry(error);
+        }
+      }
+      if ((error[NO_SOURCE_ROWS] || error[ONLY_CACHED_ROWS]) && archiveVerificationError) {
+        throw Object.assign(new AppError(archiveVerificationError.message, { code: MARKET_VERIFICATION_REQUIRED, status: archiveVerificationError.status }),
+          { verificationUrl: archiveVerificationError.verificationUrl,
+            [NO_SOURCE_ROWS]: error[NO_SOURCE_ROWS], [ONLY_CACHED_ROWS]: error[ONLY_CACHED_ROWS] });
+      }
+      throw archiveVerificationError ?? error;
+    }
+    if (!rotationReplay && best.raw.length < requestedCount) {
+      if (!force && archiveVerificationError) {
+        return { ...best, archiveLimited: true, archiveRequestedCount: requestedCount, archiveVerificationRequired: true,
+          [ARCHIVE_VERIFICATION]: { observations, verificationError: archiveVerificationError } };
+      }
+      // 有近窗可用的长窗请求和手动重建都记下实际覆盖，供后续复核判断。
+      if (hasRecentFallback) return { ...best, archiveRequestedCount: requestedCount };
     }
     return withRotationBoundaries(best);
   }
 
+  /** 提交日线和归档，并把最终行情版本同步给调用方的快照。 */
   publish(symbol, snapshot, archives = []) {
-    const { domainChanged, ...result } = this.store.publishMarketHistory(symbol, snapshot, archives, { sourceDomain: this.sourceDomain });
+    const { domainChanged, priceRevision, ...result } = this.store.publishMarketHistory(symbol, snapshot, archives, { sourceDomain: this.sourceDomain });
+    snapshot.priceRevision = priceRevision;
     return { ...result, cacheEvicted: snapshot.stockRebaseDate || domainChanged ? this.evictIntradayCache?.(symbol) ?? 0 : 0 };
   }
 }
@@ -859,6 +1269,14 @@ export class MarketHistory {
 function hasFinalizedProof(snapshot, date) {
   return snapshot?.raw.at(-1)?.date === date && (snapshot.finalizedDate ?? date) === date &&
     new Set(snapshot.finalizedVendors).size >= 2;
+}
+
+/** 同一日期缺量不构成新证据；成交性质、除权或限价变化都要重新核验。 */
+function confirmsCachedBar(bar, cached, tolerance) {
+  if (!cached || !hasValidOhlc(bar) || !hasValidDailyVolume(bar) || !equalPrices(bar, cached, tolerance)) return false;
+  if (bar.volume != null && dailyTradeState(bar) !== dailyTradeState(cached)) return false;
+  return ['exRightPreviousDate', 'referencePrevClose', 'limitUp', 'limitDown']
+    .every(key => bar[key] == null || bar[key] === cached[key]);
 }
 
 /** 盘口通过时间和价格核验后，可以检查收盘成交事实。 */
@@ -915,16 +1333,18 @@ function sameVolumeEvidence(a, b) {
   return a && b && !volumesDisagree(a.volume, b.volume) && a.vendor === b.vendor;
 }
 
-/** 价格口径不变时保留已核验的成交结论，新的反证才要求重新核验。 */
-function reconcileDailyVolume(bar, quote, prior, sources, tick) {
+/** 价格口径不变时保留成交结论。长窗只补充反证，近窗来源负责确认。 */
+function reconcileDailyVolume(bar, quote, prior, sources, tick, priorSources) {
   const observed = closingVolumeEvidence(bar, quote, tick);
   const retained = volumeAtSamePrice(bar, prior, tick);
   const samePriorBar = prior && equalPrices(bar, prior, tick / 2);
   const volumeQuote = observed ?? (samePriorBar ? prior.volumeQuote : null);
   const reports = rawVolumeReports(bar, sources ?? [], tick);
+  const priorReports = sources ? rawVolumeReports(bar, priorSources, tick) : new Map();
   const settled = retained != null && !prior.volumeConflict ? prior.volumeResolution : null;
   const newQuoteOpposition = observed && volumesDisagree(retained, observed.volume) && !sameVolumeEvidence(prior?.volumeQuote, observed);
-  const newRawOpposition = settled && [...reports].some(([vendor, volumes]) =>
+  const allReports = [...reports, ...priorReports];
+  const newRawOpposition = settled && allReports.some(([vendor, volumes]) =>
     volumes.some(volume => volumesDisagree(volume, retained)) && !settled.dissentingRawVendors.includes(vendor));
   if (settled && !newQuoteOpposition && !newRawOpposition) {
     const amount = confirmedVolumeAmount(reports, observed, retained);
@@ -932,19 +1352,19 @@ function reconcileDailyVolume(bar, quote, prior, sources, tick) {
       volumeResolution: amount == null ? settled : refreshVolumeResolution(settled, reports, retained) };
   }
 
-  const rawVolumes = [...reports.values()].flat();
+  const rawVolumes = allReports.flatMap(([, volumes]) => volumes);
   const reportedVolumes = volumeQuote ? rawVolumes.concat(volumeQuote.volume) : rawVolumes;
   const disagreement = (sources && reportedVolumes.some(volume => volume === 0) && reportedVolumes.some(volume => volume > 0)) ||
     (sources && rawVolumes.some(volume => volumesDisagree(retained, volume))) ||
     (sources && volumeQuote && volumesDisagree(retained, volumeQuote.volume)) || newRawOpposition || newQuoteOpposition;
   if (prior?.volumeConflict || disagreement) {
-    const resolution = confirmVolume(reports, volumeQuote);
+    const resolution = confirmVolume(reports, volumeQuote, allReports);
     return { volume: resolution?.volume ?? null, volumeConflict: !resolution, volumeQuote,
       volumeResolution: resolution?.evidence ?? null };
   }
   if (samePriorBar && prior.volumeQuote) return { volume: bar.volume ?? retained, volumeQuote };
   if (bar.volume != null) return null;
-  const volume = (observed?.volume > 0 ? observed.volume : null) ?? retained ?? rawVolumes[0];
+  const volume = (observed?.volume > 0 ? observed.volume : null) ?? retained ?? reports.values().next().value?.[0];
   return volume == null ? null : { volume };
 }
 
@@ -962,7 +1382,7 @@ function rawVolumeReports(bar, sources, tick) {
 }
 
 /** 仅在一侧有两家独立证据时定性，保存支持方及已知反向原始报告。 */
-function confirmVolume(reports, quote) {
+function confirmVolume(reports, quote, allReports) {
   const raw = [...reports].filter(([, volumes]) => volumes.every(volume => !volumesDisagree(volumes[0], volume)));
   const confirmed = [false, true].map(traded => {
     const matching = raw.filter(([, [volume]]) => (volume > 0) === traded);
@@ -973,8 +1393,8 @@ function confirmVolume(reports, quote) {
   }).filter(Boolean);
   if (confirmed.length !== 1) return null;
   const { volume, vendors } = confirmed[0];
-  const dissentingRawVendors = [...reports].filter(([, values]) => values.some(value => volumesDisagree(value, volume)))
-    .map(([vendor]) => vendor).sort();
+  const dissentingRawVendors = [...new Set(allReports.filter(([, values]) => values.some(value => volumesDisagree(value, volume)))
+    .map(([vendor]) => vendor))].sort();
   return { volume, evidence: { vendors, dissentingRawVendors } };
 }
 
@@ -1067,7 +1487,7 @@ export function extractSegmentedHistory(snapshot, { listedDate = null, requireDa
 export function marketHistoryVersion(snapshot, requiredThrough = '', { requireDualSource = false } = {}) {
   if (!snapshot?.valid || !snapshot.raw.length || snapshot.raw.at(-1).date < requiredThrough) return null;
   if (requireDualSource && !hasFinalizedProof(snapshot, requiredThrough || snapshot.raw.at(-1).date)) return null;
-  return JSON.stringify([snapshot.kind, snapshot.priceRevision, snapshot.raw[0].date, snapshot.raw.at(-1).date]);
+  return JSON.stringify([snapshot.kind, snapshot.priceRevision, snapshot.raw[0].date, snapshot.raw.at(-1).date, snapshot.coverageRevision ?? 0]);
 }
 
 /** 绑定校验覆盖本次回测实际使用的标的、基准与休市设置。 */
