@@ -33,7 +33,7 @@
 
 #### 1.2 修改文件与精确变更点
 1. **`src/store.js`**：
-   - 删除 `intradayKlines.js` 导入、`VALID_INTRADAY_ROW` 常量，以及所有分钟 K 读写方法（`saveIntradayBars`、`readIntradayBars`、`intradayArchiveRevision`、`intradayArchiveStats`、`clearIntradayBars` 等）。
+   - 删除 `intradayKlines.js` 导入、`VALID_INTRADAY_ROW` 常量，以及所有分钟 K 读写方法（`saveIntradayBars`、`readIntradayBars`、`listIntradayBars`、`reconcileIntradayBars`、`replaceIntradayArchives`、`#replaceIntradayArchives`、`intradayArchiveRevision`、`intradayArchiveStats`、`clearIntradayBars` 等）。
    - **真实日线发布写入路径与老库兼容铁律（必查 `store.js` `publishMarketHistory` 事务）**：
      - 从新库 `schema` 中移除建表 `intraday_bars`、`intraday_revisions` 与三个 `intraday_revision_*` 触发器，**不要执行 `DROP TABLE`**；
      - **关键修复 1（`DELETE FROM intraday_bars`）**：`publishMarketHistory` 中原有 `if (stockRebaseDate || domainChanged) this.db.prepare('DELETE FROM intraday_bars WHERE secid=?').run(symbol.secid)` 必须改为**先探测 `sqlite_master` 是否存在 `intraday_bars` 表**：
@@ -41,7 +41,7 @@
        - **老库**（仍残留 `intraday_bars` 表）：在 `stockRebaseDate || domainChanged` 时继续清空该 `secid` 的陈旧分钟行（若回退到旧版本程序，也须明确约定：旧程序重新启用分钟归档前必须重新核验口径/重建分钟 K，避免读取到跨除权或跨行情域的陈旧分钟柱）。
      - **关键修复 2（`#replaceIntradayArchives` 与返回值契约）**：同步移除 `publishMarketHistory` 尾部的 `this.#replaceIntradayArchives(symbol.secid, archives)` 调用及其 `archives` 参数（返回值收敛为 `{ domainChanged, priceRevision }`），并清理 `src/market/history.js` 中的 `evictIntradayCache` 钩子与 `publish(symbol, snapshot)` 的 `archives` 参数，全仓审计所有调用方的解构字段。
 2. **`src/marketData.js`**：
-   - 移除 `collectIntradayBacktestHistory`、`fetchIntradayKlines`、以及 `collectTargetBundle` 中 `min30Kline` / `trends` 的分钟级抓取分支；
+   - 移除 `collectIntradayBacktestHistory`、`fetchIntradayKlines`、`#collectLiveMinutes`、`#collectAndArchiveMinutes`、`archiveIntradaySnapshot`、`#evictIntradayCache`、`fetchIntradaySnapshotCached`，以及 `collectTargetBundle` 中 `min30Kline` / `trends` 的分钟级抓取分支；
    - `rebuildTargetKlines(sym)` 仅重建日 K（移除 `periods` 分钟周期参数）。
 3. **`src/main.js`**：
    - 移除 `compareIntradayStrategies`、`MINUTE_PRICES_ENABLED`、`requireMinutePrices`、`filterCompletedIntradayBars` 导入与导出；
@@ -162,9 +162,10 @@
      1. `llm.baseUrl / apiKey / model` = **公共 AI 接口连接凭据**（供信号复核与盘后复盘共用，填好即对所有已启用功能生效）；
      2. `llm.enabled` & `llm.triggerOnAlert` = **仅控制信号页手工「AI 复核」按钮与盘中自动复核**，**绝不阻塞每日盘后复盘**；
      3. `dailyReview.enabled` = **独立控制每日盘后复盘**（仅校验 `dailyReview.enabled && baseUrl && apiKey && effectiveModel`，即使 `llm.enabled === false` 仍可独立运行盘后复盘）。
-   - **`triggerOnAlert` 兼容策略（明确无歧义）**：
+   - **`triggerOnAlert` 兼容策略（明确无歧义，必改 `src/main.js` 保存逻辑）**：
      - 全新出厂配置默认 `triggerOnAlert: false`（盘中默认纯定量秒推，手动点击「AI 复核」仍可用）；
-     - 既有 `config.json` 中若已存在布尔字段 `llm.triggerOnAlert: true`，`mergeSettings()` **必须保留其 `true`**，绝不静默改写既有用户配置；仅当字段缺失时采用新默认值 `false`。
+     - 既有 `config.json` 中若已存在布尔字段 `llm.triggerOnAlert: true`，`mergeSettings()` **必须保留其 `true`**，绝不静默改写既有用户配置；仅当字段缺失时采用新默认值 `false`；
+     - **关键修复**：`src/main.js` 中 `/api/settings/save` 原有的 `triggerOnAlert: l.triggerOnAlert !== false` 会把局部请求省略 `triggerOnAlert` 的情况静默翻成 `true`，**必须改为** `triggerOnAlert: l.triggerOnAlert !== undefined ? Boolean(l.triggerOnAlert) : Boolean(current.llm?.triggerOnAlert)`，并补测局部保存不改变已有默认值。
    - **`reviewSignalWithLLM` 出站与脱敏边界**：单标信号复核仅发送当前单只标的的价格、评分、技术指标理由与参考价位（不含账户总市值、总成本与精确股数），所有异常同样经 `sanitizeErrorMessage()` 脱敏后再返回或落库。
    - **老 `config.json` 宽容读取（红队 RT-3）**：`mergeSettings()` 静默忽略旧配置中残留的 `dailyReview.cliPath`、`dailyReview.cliPathError`、`dailyReview.effort`、`dailyReview.allowWebSearch`，**绝不因历史残留字段导致启动校验失败**。
    - **单一共享端点与密钥解析函数 `resolveAiEndpointConfig(inputLlm, currentLlm, reviewModelOverride)`**：
@@ -260,13 +261,15 @@
 1. **守住逐断点双源指纹校验（严禁退化为日期范围放行）**：
    - 保持 `reuseExRightBoundary()` 与 `sameRetainedTail()` 逐断点验证不变：按具体断点日期保存双源证据，核对断点当日与前一日原价、复权价及 `priceBasisBreakEvidence` 指纹，且确认无候选源给出相反价格；
    - 严禁出现 `bar.date <= historicalExcludedThrough` 这类跨日期范围放行逻辑。
-2. **确认 `OUTSIDE_RECENT_WINDOW`（`archiveLimited`）近窗保活闭环**：
-   - 当长窗口（如 360 日）远端历史除权（如一年前的除权日）因备用源限流/超时暂时无法双源核验，但该日期严格早于近窗（`fallbackLimit`）及持仓保护起点（`chandelierHistoryStart`）时，确认系统自动降级为 `archiveLimited: true` 并保留 100% 双源核验的近窗：
+2. **确认并修复 `OUTSIDE_RECENT_WINDOW`（`archiveLimited`）近窗保活闭环（含 `force: true` 死区修复）**：
+   - **源码级死区修复（`src/market/history.js`）**：当前 `const retryRecent = !force && fallbackLimit > 0 && fallbackLimit < requestedCount` 把 `marketData.js` 专门为强制重建持仓长窗计算的 `fallbackLimit: dispute || (force && usesChandelier) ? LIVE_HISTORY_BARS : 0` 变成了死逻辑，导致用户点「重建日 K」（`force: true`）遇到远期历史除权缺备源时反而把已核验近窗作废（`valid = 0`）。
+   - **精确改法**：将 `retryRecent` 与 `cachedRecent` 解耦——`retryRecent = fallbackLimit > 0 && fallbackLimit < requestedCount`（允许 `force: true` 在 `OUTSIDE_RECENT_WINDOW` 时对 `fallbackLimit` 做**全新实时双源近窗核验**），仅在 `cachedRecent`（复用旧缓存分支）保留 `!force` 门禁，确保强制重建绝不复用陈旧缓存、也不会因远期备源超时误杀已核验近窗。
+   - 当长窗口（如 360 日）远端历史除权因备用源限流/超时暂时无法双源核验，但该日期严格早于近窗（`fallbackLimit`）及持仓保护起点（`chandelierHistoryStart`）时，确认系统自动降级为 `archiveLimited: true` 并保留 100% 双源核验的近窗：
      - **实盘盯盘、评分、吊灯止损与卖出告警推送保持正常不静音**（因为依赖的全部近窗数据均为 100% 双源已核验）；
      - **跨越 `archiveUnavailableThrough` 的长周期回测与实盘绑定凭证（`bindingToken`）继续严格拦截**，直至备用源恢复补齐长窗双源证据。
 3. **必补回归测试（`test/market-history.test.js`）**：
    - 测试 1（逐断点防背书）：同一窗口内，在已确认除权断点之前另有未经确认的异常旧日期，必须拒收该长窗，不得借用晚于它的已确认断点放行；
-   - 测试 2（远期除权近窗保活闭环）：模拟类似 `300627` `2025-06-20` 的远期除权日备用源超时，验证自动退回 `archiveLimited` 近窗后：① 当日实盘盯盘与吊灯止损卖出推送正常触发；② 跨断点的 300 日回测仍明确受限、不签发无效绑定凭证；③ 备用源次日恢复后自动解除 `archiveLimited` 并恢复完整长窗；
+   - 测试 2（远期除权近窗保活与 `force: true` 重建闭环）：模拟远期除权日备用源超时（同时覆盖常规读取与 `force: true` 手动重建日 K），验证自动退回全新核验的 `archiveLimited` 近窗后：① 当日实盘盯盘与吊灯止损卖出推送正常触发；② 跨断点的 300 日回测仍明确受限、不签发无效绑定凭证；③ 备用源次日恢复后自动解除 `archiveLimited` 并恢复完整长窗；
    - 测试 3（持仓预热窗口不可降级）：若未核验除权日落在 `chandelierHistoryStart(basisAt, holidays)` 与最新定稿日之间，不得降级放行，必须暂停并提示核验。
 
 ---
