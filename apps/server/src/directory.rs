@@ -103,18 +103,25 @@ pub fn prepare_shadow(
 }
 
 pub(crate) fn open_shadow(root: &Path) -> Result<LedgerWriter, LedgerWriteError> {
+    open_ledger(root, false)
+}
+
+pub(crate) fn open_ledger(
+    root: &Path,
+    allow_production: bool,
+) -> Result<LedgerWriter, LedgerWriteError> {
     let path = root.join(LEDGER);
-    require_plain_file(&path).map_err(|_| LedgerWriteError::Invalid("缺少隔离账本文件"))?;
+    require_plain_file(&path).map_err(|_| LedgerWriteError::Invalid("缺少账本文件"))?;
     let writer = LedgerWriter::open_existing(path)?;
-    if !writer.is_shadow_copy()? {
+    if !allow_production && !writer.is_shadow_copy()? {
         return Err(LedgerWriteError::Invalid(
-            "原生控制台只允许写入已创建的隔离账本",
+            "原生控制台默认只允许写入已创建的隔离账本（正式账本需在完成 5 日影子验收后显式开启）",
         ));
     }
     Ok(writer)
 }
 
-fn copy_archive(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_archive(source: &Path, target: &Path) -> io::Result<()> {
     let stat = fs::symlink_metadata(source)?;
     if stat.is_dir() && !is_link(&stat) {
         fs::create_dir(target)?;
@@ -129,7 +136,7 @@ fn copy_archive(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn require_plain_file(path: &Path) -> io::Result<()> {
+pub(crate) fn require_plain_file(path: &Path) -> io::Result<()> {
     let stat = fs::symlink_metadata(path)?;
     if !stat.is_file() || is_link(&stat) {
         return Err(io::Error::new(

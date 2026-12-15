@@ -1,3 +1,4 @@
 [workspace]
 members = ["crates/finsoft-core", "crates/finsoft-market", "crates/finsoft-storage", "crates/finsoft-ai", "crates/finsoft-engine", "apps/server"]
+exclude = ["apps/tauri-app/src-tauri"]
 resolver = "3"

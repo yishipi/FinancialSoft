@@ -856,3 +856,123 @@ async fn backtest_run_issues_hmac_binding_token_and_rejects_tampering() {
 
     app.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn cutover_backup_and_rollback_guard_preserve_post_cutover_edits_for_node() {
+    use finsoft_server::{
+        RollbackPolicy, ServerOptions, create_cutover_backup, prepare_rollback,
+        verify_data_directory,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node-prod");
+    let fixture = node("seed", &source);
+
+    // 1. 一致性打包备份原生产目录（SQLite VACUUM INTO + config.json + reviews/ + 清单）
+    let backup = temp.path().join("cutover-backup");
+    let manifest = create_cutover_backup(&source, &backup).unwrap();
+    assert!(manifest.verification.sqlite_integrity_ok);
+    assert!(!manifest.verification.is_shadow_copy);
+    assert!(manifest.verification.watchlist_count >= 1);
+    assert!(manifest.verification.holding_count >= 1);
+    assert!(!manifest.verification.review_dates.is_empty());
+    assert!(backup.join("cutover-manifest.json").is_file());
+
+    // 2. 复制一份独立演练目录，先确认默认 ShadowConsole 拒绝打开非影子正式库
+    let drill = temp.path().join("drill-prod");
+    let _ = create_cutover_backup(&source, &drill).unwrap();
+    assert!(ShadowConsole::start(&drill, 0).await.is_err());
+
+    // 3. 显式允许生产账本在隔离演练目录启动，执行新增自选、配置修改与新增复盘归档
+    let app = ShadowConsole::start_with_options(
+        &drill,
+        0,
+        ServerOptions {
+            allow_production_ledger: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let added = app
+        .invoke_api(
+            "POST",
+            "/api/watchlist/save",
+            json!({
+                "code": "SH600519",
+                "name": "贵州茅台",
+                "preferredStrategy": "vp_mean_reversion",
+                "note": "切换后新增标的"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added["code"], "600519");
+    let saved_cfg = app
+        .invoke_api("POST", "/api/settings/save", json!({"buyThreshold": 72}))
+        .await
+        .unwrap();
+    assert_eq!(saved_cfg["buyThreshold"], 72);
+
+    // 模拟切换后新增一篇盘后复盘归档
+    let new_rev = drill.join("reviews").join("2026-12-16");
+    std::fs::create_dir_all(&new_rev).unwrap();
+    std::fs::write(
+        new_rev.join("report.json"),
+        json!({"version":"cutover-test-v1","reviewDate":"2026-12-16","title":"切换后复盘"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(new_rev.join("review.md"), "# 切换后复盘\n新增内容").unwrap();
+
+    app.close().await.unwrap();
+
+    // 4. 严格覆盖模式必须拒绝静默丢弃切换后改动
+    let strict_restore = temp.path().join("restore-strict");
+    let strict_err = prepare_rollback(
+        &backup,
+        &drill,
+        &strict_restore,
+        RollbackPolicy::StrictRestoreRejectIfDirty,
+    )
+    .unwrap_err();
+    assert_eq!(strict_err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(!strict_restore.exists());
+
+    // 5. 保留切换后变更模式生成干净回退目录，确认旧版 Node 完整读取原持仓、原复盘及新增标的/配置/复盘
+    let preserved = temp.path().join("restore-preserved");
+    let report = prepare_rollback(
+        &backup,
+        &drill,
+        &preserved,
+        RollbackPolicy::PreservePostCutover,
+    )
+    .unwrap();
+    assert!(report.preserved_post_cutover);
+    assert!(report.diff.added_watch_secids.contains(&"1.600519".to_owned()));
+    assert!(report.diff.config_changed);
+    assert_eq!(report.diff.new_review_dates, vec!["2026-12-16".to_owned()]);
+    assert!(!report.verification.is_shadow_copy);
+    assert!(report.verification.review_dates.contains(&"2026-12-16".to_owned()));
+    assert_eq!(
+        verify_data_directory(&preserved).unwrap().watchlist_count,
+        manifest.verification.watchlist_count + 1
+    );
+
+    // 6. 旧版 Node 启动检查恢复后的目录，原有持仓、送达回执、原复盘与新配置全部完好
+    let node_view = node("inspect", &preserved);
+    assert_eq!(node_view["watch"]["holdingShares"], 300);
+    assert_eq!(
+        node_view["receipts"],
+        json!([{"channel":"smtp","signalId":fixture["signalId"]}])
+    );
+    assert!(
+        node_view["review"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("保留这份归档")
+    );
+    assert!(preserved.join("reviews/2026-12-16/review.md").is_file());
+    let cfg_json: Value =
+        serde_json::from_slice(&std::fs::read(preserved.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_json["buyThreshold"], 72);
+}

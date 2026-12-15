@@ -1,11 +1,46 @@
-use crate::{LedgerWriteError, LedgerWriter, open_connection};
+use crate::{LedgerReader, LedgerWriteError, LedgerWriter, open_connection};
 use rusqlite::{OpenFlags, OptionalExtension};
 use std::path::Path;
 
 const MARKER: &str = "rustShadowLedger";
 const VERIFICATION_URL_KEY: &str = "marketVerificationUrl";
 
+impl LedgerReader {
+    /// 执行 SQLite `PRAGMA quick_check` 验证账本页结构完整性（用于切换前备份与回退验收）。
+    pub fn quick_check(&self) -> rusqlite::Result<bool> {
+        let result: String = self
+            .connection
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        Ok(result.eq_ignore_ascii_case("ok"))
+    }
+}
+
 impl LedgerWriter {
+    /// 对任意现存 SQLite 账本做一致性 `VACUUM INTO` 备份（不删除表、不写入影子标记），
+    /// 供正式切换前备份及回退恢复使用。目标路径必须是尚不存在的新文件。
+    pub fn backup_consistent(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<(), LedgerWriteError> {
+        let destination = destination.as_ref();
+        let path = destination
+            .to_str()
+            .ok_or(LedgerWriteError::Invalid("备份账本路径无效"))?;
+        if destination.exists() {
+            return Err(LedgerWriteError::Invalid("备份账本目标已存在"));
+        }
+        let read = open_connection(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        read.execute("VACUUM INTO ?", [path])?;
+        Ok(())
+    }
+
+    /// 清除影子账本标记，供将 Rust 演练目录还原为普通 Node 兼容账本时使用。
+    pub fn clear_shadow_marker(&mut self) -> Result<(), LedgerWriteError> {
+        self.connection
+            .execute("DELETE FROM settings WHERE key=?", [MARKER])?;
+        Ok(())
+    }
+
     /// 用 SQLite 的一致性备份创建独立账本。原文件只读，生成文件由调用方指定且必须是新文件。
     pub fn create_shadow_copy(
         source: impl AsRef<Path>,

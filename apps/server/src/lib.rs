@@ -3,6 +3,7 @@
 
 mod assets;
 mod backtest_api;
+pub mod cutover;
 mod directory;
 mod review_api;
 mod session;
@@ -21,8 +22,12 @@ use backtest_api::{
     style_history_version_token, verify_binding_token,
 };
 use chrono::{DateTime, SecondsFormat};
+pub use cutover::{
+    CutoverManifest, DirectoryVerification, HoldingDiff, PostCutoverDiff, RollbackPolicy,
+    RollbackReport, create_cutover_backup, prepare_rollback, verify_data_directory,
+};
 pub use directory::prepare_shadow;
-use directory::{CONFIG, DirectoryLease, LEDGER, open_shadow};
+use directory::{CONFIG, DirectoryLease, LEDGER, open_ledger, open_shadow};
 use finsoft_ai::AiClient;
 use finsoft_core::exchange::Kind;
 use finsoft_engine::{
@@ -76,13 +81,15 @@ const ALLOWED_BENCHMARKS: &[&str] = &[
 ];
 type StartupError = Box<dyn Error + Send + Sync>;
 
-/// 服务端启动选项：默认仅绑本机 `127.0.0.1`，开启非回环绑定须显式提供高熵远程令牌。
+/// 服务端启动选项：默认仅绑本机 `127.0.0.1` 且只允许写入影子账本。
+/// 非回环绑定须显式提供高熵远程令牌；正式账本须在 5 日影子验收与一致性备份后显式开启 `allow_production_ledger`。
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub bind_ip: IpAddr,
     pub remote_token: Option<String>,
     pub auto_schedule: bool,
     pub public_dir: Option<PathBuf>,
+    pub allow_production_ledger: bool,
 }
 
 impl Default for ServerOptions {
@@ -92,6 +99,7 @@ impl Default for ServerOptions {
             remote_token: None,
             auto_schedule: false,
             public_dir: None,
+            allow_production_ledger: false,
         }
     }
 }
@@ -141,7 +149,7 @@ impl ShadowConsole {
         let lease = DirectoryLease::acquire(&root)?;
         let env_mode = std::env::var("FINSOFT_MARKET_MODE").ok();
         Config::load(&root.join(CONFIG), None, env_mode.as_deref())?;
-        let ledger = Arc::new(Mutex::new(open_shadow(&root)?));
+        let ledger = Arc::new(Mutex::new(open_ledger(&root, options.allow_production_ledger)?));
         let listener = TcpListener::bind((options.bind_ip, port)).await?;
         let host = listener.local_addr()?.to_string();
         let allow_any_host = !options.bind_ip.is_loopback();
