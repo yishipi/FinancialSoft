@@ -1,18 +1,14 @@
 import { AppError, busyError, hasValidOhlc, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol, requireListedSymbolName } from './input.js';
-import { aggregateIntradayByDay, findDailyMismatchDates, intradayCloseTimes, isCompleteIntradayDay } from './intradayKlines.js';
 import { matchesFinalQuote, priceTick } from './priceBasis.js';
-import { expectedTradingDates, filterCompletedIntradayBars, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { expectedTradingDates, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence } from './tradingClock.js';
 import { CHANDELIER_ATR_LOOKBACK, chandelierHistoryStart, hasChandelierCheckpoint, holdingValuationStatus, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { MarketHistory, extractSegmentedHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
 import { resolveStyleBenchmarkSpec } from './market/styleBenchmark.js';
-import { MINUTE_PRICES_ENABLED, requireMinutePrices } from './market/features.js';
 import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
 import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
 import { hasBreadthCounts, marketCoverage, quoteDependency } from './market/snapshot.js';
-import { createGatewayDailySources, createGatewayMinuteSources, normalizeGatewayQuote } from './market/gatewaySources.js';
-import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuote, isTencentMarketUrl, matchesEastmoneySecurity, minuteSources, readApiResponse, toNum } from './market/sources.js';
-
-export { parseIntradayBarRow } from './market/sources.js';
+import { createGatewayDailySources, normalizeGatewayQuote } from './market/gatewaySources.js';
+import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuote, isTencentMarketUrl, matchesEastmoneySecurity, readApiResponse, toNum } from './market/sources.js';
 
 const BENCHMARK = { code: '000001', market: 'SH', secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
 const LIVE_HISTORY_BARS = 260;
@@ -35,22 +31,20 @@ export class SandboxMarketCollector {
 
   constructor(sandboxRuntime, store, {
     now = Date.now,
-    minutePricesEnabled = MINUTE_PRICES_ENABLED,
     marketMode = 'sandbox',
     gatewayClient = null,
-    gatewayAvailable = () => true
+    gatewayAvailable = () => true,
+    captureShadowEvidence = false
   } = {}) {
     this.sandboxRuntime = sandboxRuntime;
     this.store = store;
     const verificationUrl = store.marketVerificationUrl();
     if (isTencentMarketUrl(verificationUrl)) this.#verificationUrl = verificationUrl;
     this.now = now;
-    this.minutePricesEnabled = minutePricesEnabled;
-    this.klineCache = new Map(); // `${tencentCode}:${period}:${limit}` -> { fetchedAt, bars }
+    this.captureShadowEvidence = captureShadowEvidence;
     this.annCache = new Map();   // code -> { fetchedAt, items }
     this.emCooldownUntil = 0;
     this.history = new MarketHistory(store, now, dailySources, {
-      evictIntradayCache: symbol => this.#evictIntradayCache(symbol),
       onArchiveVerification: error => this.#recordVerification(error),
       sourceDomain: 'sandbox'
     });
@@ -70,15 +64,9 @@ export class SandboxMarketCollector {
     const historySources = this.marketMode === 'sandbox' || !this.gatewayClient
       ? dailySources
       : [...createGatewayDailySources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...dailySources];
-    this.minuteSources = this.marketMode !== 'sandbox' && this.gatewayClient && this.minutePricesEnabled
-      ? [...createGatewayMinuteSources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...minuteSources]
-      : minuteSources;
     this.history.configure({ sources: historySources, sourceDomain: this.sourceDomain });
     this.emCooldownUntil = 0;
-    if (domainChanged) {
-      this.klineCache.clear();
-      this.annCache.clear();
-    }
+    if (domainChanged) this.annCache.clear();
   }
 
   /** 混合模式只在直连请求真正需要浏览器时打开沙盒。 */
@@ -183,6 +171,7 @@ export class SandboxMarketCollector {
           (index.secid !== BENCHMARK.secid || benchmark.daily.aligned && alignLatestDailyBar(shKline, em, BENCHMARK).aligned === true);
         const breadthQuote = usableBreadth ? { price: em.price, quoteDate: em.quoteDate, quoteObservedAt: em.quoteObservedAt,
           upCount: em.upCount, downCount: em.downCount, flatCount: em.flatCount } : null;
+        if (breadthQuote && this.captureShadowEvidence) breadthQuote.evidence = em.breadthEvidence;
         return { ...index, quoteUnverified, breadthQuote };
       });
       if (!indices.length) throw new AppError('大盘指数返回为空，请检查网络或打开沙盒核验', { code: 'data_unavailable', status: 502 });
@@ -224,7 +213,7 @@ export class SandboxMarketCollector {
     }
     if (isMarketQuoteCurrent(quote, this.now(), holidays)) {
       const pair = await this.#collectTargetHistory(context, BENCHMARK, quote, tencent, holidays,
-        { withMinutes: false, quoteCandidates: [eastmoney, tencent] });
+        { quoteCandidates: [eastmoney, tencent] });
       if (pair.error?.code === MARKET_VERIFICATION_REQUIRED) throw pair.error;
       return pair;
     }
@@ -263,17 +252,15 @@ export class SandboxMarketCollector {
       const compatible = kind === 'stock' ? quote => hasObservedName(quote, code) : undefined;
       const initialQuote = await this.fetchQuoteWithFallback(context, secid, tencentCode, compatible ? '' : watchItem.name, prefetchedQuote, compatible);
       // 即使日 K 失败，也等辅助采集结束再释放扫盘锁，避免旧请求在切换后写入缓存。
-      const [flowResult, historyResult, trendsResult, announcementsResult, benchmarkResult] = await Promise.allSettled([
+      const [flowResult, historyResult, announcementsResult, benchmarkResult] = await Promise.allSettled([
         this.fetchMainFlow(context, secid),
         this.#collectTargetHistory(context, watchItem, initialQuote, prefetchedQuote, holidays, { compatible, deferArchiveRetry }),
-        this.minutePricesEnabled ? this.fetchTrends(context, tencentCode, kind) : null,
         kind === 'stock' ? this.fetchAnnouncementsCached(context, code, 1800_000, tencentCode) : [],
         this.history.read(context, BENCHMARK, LIVE_HISTORY_BARS, { requireCurrent: true, recent: true })
       ]);
       if (historyResult.status === 'rejected') throw historyResult.reason;
       const fflow = flowResult.value ?? null;
       const history = historyResult.value;
-      const trends = trendsResult.value ?? null;
       const announcements = announcementsResult.value ?? [];
       const benchmarkSnapshot = benchmarkResult.value ?? null;
       const benchmark = benchmarkSnapshot?.raw ?? [];
@@ -289,7 +276,7 @@ export class SandboxMarketCollector {
         watchItem = savedItem;
       }
       const positionTimestamp = positionBasisTimestamp(watchItem);
-      const { snapshot, daily, dailyKlineError, minuteBars, verificationRequired } = history;
+      const { snapshot, daily, dailyKlineError, verificationRequired } = history;
       const quote = { ...history.quote };
       const finalizedBar = snapshot.raw.at(-1);
       if (daily.aligned && finalizedBar?.date === quote.quoteDate) {
@@ -323,12 +310,9 @@ export class SandboxMarketCollector {
       const chandelierBasisPending = finalizedBar && adjustedFinal?.date === finalizedBar.date &&
         finalizedBar.date < quote.quoteDate && Math.abs(finalizedBar.close - adjustedFinal.close) > priceTick(kind) / 2 + 1e-8;
       const historyDomain = snapshot.sourceDomain ?? this.history.sourceDomain;
-      const chandelierDisputeDate = this.store.chandelierPriceConflict(watchItem, quote.quoteDate, holidays, historyDomain);
+      const chandelierDisputeDate = this.store.chandelierUnverifiedDate(watchItem, quote.quoteDate, holidays, historyDomain);
       const chandelierDailyKline = watchItem.preferredStrategy === 'atr_vol_trend' && !chandelierBasisPending && !chandelierDisputeDate
         ? finalizedReplay?.windowAt(lastFinalizedIndex, Infinity) ?? [] : [];
-      const minuteAnchor = this.minutePricesEnabled && !quoteUnverified && requiredMinuteClose(quote.quoteDate, 'm30', observedAt);
-      const minuteKlineError = minuteAnchor && !dailyKlineError && !minuteBars.some(bar => bar.ts === minuteAnchor)
-        ? `30 分钟 K 缺少 ${minuteAnchor} 的已核验行情` : '';
       const positionSince = toShanghaiDateStr(positionTimestamp);
       const tracksPosition = watchItem.positionStatus === 'holding' || watchItem.positionStatus === 'sold_watch';
       const historyRevision = `${historyDomain}:${snapshot.priceRevision}`;
@@ -344,13 +328,10 @@ export class SandboxMarketCollector {
       const holdingPeakEvidence = watchItem.positionStatus === 'holding' && !positionBasisUnverified && !quoteUnverified
         ? checkedHoldingPeaks(snapshot, verificationStart, quote, watchItem, { complete: !canResumeChandelier }) : null;
       this.store.updateSandboxStatus('eastmoney', 'ok');
-      const currentTrends = !quoteUnverified && !trends?.quoteUnverified && trends?.quoteDate === quote.quoteDate &&
-        isMarketQuoteCurrent(trends, observedAt, holidays) ? trends : null;
-      if (this.minutePricesEnabled && currentTrends?.avgPrice > 0) quoteDependencies.push(quoteDependency(currentTrends));
       return {
         capturedAt: new Date(observedAt).toISOString(), source: quote.source, watchItem, quote,
         quoteUnverified, verificationRequired, quoteDependencies,
-        dailyKline: continuous.bars, dailyKlineAligned: daily.aligned === true, dailyKlineError, minuteKlineError,
+        dailyKline: continuous.bars, dailyKlineAligned: daily.aligned === true, dailyKlineError,
         dailyHistoryGap: continuous.break ?? (snapshot.historicalExcludedThrough &&
           { date: snapshot.historicalExcludedThrough, type: 'unverified_ex_right' }),
         marketHistoryInvalidated: snapshot.invalidated,
@@ -365,35 +346,32 @@ export class SandboxMarketCollector {
         positionBasisUnverified,
         valuationPauseReason,
         holdingPeakEvidence,
-        min30Kline: quoteUnverified ? [] : minuteBars, trends: currentTrends, announcements
+        announcements
       };
     });
   }
 
   /** 报价和日 K 作为一组核验，遇到口径冲突再尝试其它报价源。 */
   async #collectTargetHistory(context, symbol, first, prefetched, holidays, {
-    limit = LIVE_HISTORY_BARS, withMinutes = this.minutePricesEnabled, quoteCandidates = [], compatible, deferArchiveRetry = false
+    limit = LIVE_HISTORY_BARS, quoteCandidates = [], compatible, deferArchiveRetry = false
   } = {}) {
     const required = this.#liveHistoryRequirements(this.store.findWatchBySecid(symbol.secid) ?? symbol, holidays);
     const read = async quote => {
       const now = this.now();
       const current = isMarketQuoteCurrent(quote, now, holidays);
       if (compatible && current && !isTradableSymbol({ ...symbol, name: quote.name })) {
-        return { quote, snapshot: { raw: [] }, daily: { bars: [], aligned: false }, minuteBars: [],
+        return { quote, snapshot: { raw: [] }, daily: { bars: [], aligned: false },
           dailyKlineError: '标的已变为 ST 或退市股票，已暂停扫描与推送' };
       }
       return this.history.read(context, symbol, Math.max(limit, required.limit), {
         quote: current ? quote : null, requireCurrent: current, recent: true, volumeFrom: required.volumeFrom,
         fallbackLimit: required.fallbackLimit, deferArchiveRetry,
-        useSnapshot: async snapshot => {
+        useSnapshot: snapshot => {
           const daily = alignLatestDailyBar(snapshot.adjusted, quote, symbol);
           if (current && daily.aligned !== true) {
             throw new AppError('实时报价与日 K 尚未对齐', { code: 'data_unavailable', status: 502 });
           }
-          const minutes = current && withMinutes
-            ? await this.#collectLiveMinutes(context, symbol, snapshot.raw, requiredMinuteClose(quote.quoteDate, 'm30', now))
-            : { minuteBars: [] };
-          return { quote, snapshot, daily, ...minutes, dailyKlineError: '' };
+          return { quote, snapshot, daily, dailyKlineError: '' };
         }
       });
     };
@@ -433,7 +411,7 @@ export class SandboxMarketCollector {
       }
       const verificationRequired = this.#recordVerification(verification);
       return { quote: first, snapshot: { raw: [], invalidated: Boolean(this.store.readMarketHistory(symbol.tencentCode)) },
-        daily: { bars: [], aligned: false }, minuteBars: [], error: verification ?? error, verificationRequired, dailyKlineError: (verification ?? error).message };
+        daily: { bars: [], aligned: false }, error: verification ?? error, verificationRequired, dailyKlineError: (verification ?? error).message };
     }
   }
 
@@ -443,7 +421,7 @@ export class SandboxMarketCollector {
     const basis = positionBasisTimestamp(item);
     const usesChandelier = item.positionStatus === 'holding' && item.preferredStrategy === 'atr_vol_trend';
     const lastDate = latestCompletedTradingDate(this.now(), holidays);
-    const dispute = usesChandelier && this.store.chandelierPriceConflict(item, lastDate, holidays, this.sourceDomain);
+    const dispute = usesChandelier && this.store.chandelierUnverifiedDate(item, lastDate, holidays, this.sourceDomain);
     const saved = usesChandelier ? this.store.readMarketHistory(item.tencentCode, { sourceDomain: this.sourceDomain }) : null;
     const revision = !force && !dispute && saved?.valid ? `${saved.sourceDomain}:${saved.priceRevision}` : null;
     const volumeFrom = holdingVolumeStart(item, holidays, revision);
@@ -455,19 +433,7 @@ export class SandboxMarketCollector {
     const positionBars = since ? expectedTradingDates(since, lastDate, holidays).length + 1 : 0;
     const atrWarmup = resume ? CHANDELIER_ATR_LOOKBACK : 0;
     return { limit: Math.max(LIVE_HISTORY_BARS, positionBars + atrWarmup), volumeFrom,
-      // 强制重建可能首次发现争议，落库近窗时也要登记尚需补齐的持仓长窗。
-      fallbackLimit: dispute || (force && usesChandelier) ? LIVE_HISTORY_BARS : 0 };
-  }
-
-  /** 只向实盘交付已收完的分钟柱，断网时可复用当前日期已核验的本地归档。 */
-  async #collectLiveMinutes(context, symbol, raw, anchor) {
-    const { snapshot, sourceError } = await this.#collectAndArchiveMinutes(context, symbol, 'm30', 48, 90_000, raw, anchor);
-    if (snapshot) return { minuteBars: snapshot.finalized };
-    const bars = filterCompletedIntradayBars(this.store.listIntradayBars(symbol.secid, 'm30', 48), this.now());
-    const mismatches = findDailyMismatchDates(bars, raw, 'm30');
-    const minuteBars = bars.filter(bar => !mismatches.has(bar.date));
-    const verificationRequired = Boolean(anchor && !minuteBars.some(bar => bar.ts === anchor) && this.#recordVerification(sourceError));
-    return { minuteBars, verificationRequired };
+      fallbackLimit: dispute ? LIVE_HISTORY_BARS : 0 };
   }
 
   /** 读取第 9 套风格基准并保留验证状态，科创50 缺双源时回退中证1000。 */
@@ -559,119 +525,22 @@ export class SandboxMarketCollector {
     });
   }
 
-  /** 分钟回测使用已定稿分钟归档与成对的日 K，排除与新版日 K 锚点冲突的日期。 */
-  async collectIntradayBacktestHistory(sym, period = 'm60') {
-    requireMinutePrices(this.minutePricesEnabled);
-    const validPeriod = ['m15', 'm30', 'm60'].includes(period) ? period : 'm60';
-    return await this.#withPrimarySandbox(async ({ context }) => {
-      const { quote, name } = await this.#fetchBacktestIdentity(context, sym);
-      const [history, benchmark] = await Promise.all([
-        this.history.read(context, sym, 300, {
-          quote, requireCurrent: true,
-          useSnapshot: async daily => {
-            const minutes = await this.#collectAndArchiveMinutes(context, sym, validPeriod, 320, 60_000, daily.raw);
-            return { ...minutes, daily, bars: this.store.listIntradayBars(sym.secid, validPeriod, 4000),
-              archiveStats: this.store.intradayArchiveStats(sym.secid, validPeriod),
-              archiveRevision: this.store.intradayArchiveRevision(sym.secid, validPeriod) };
-          }
-        }),
-        this.history.read(context, BENCHMARK, 300, { requireCurrent: true }).catch(() => null)
-      ]);
-      const { daily, snapshot, archived, bars, archiveStats, archiveRevision, sourceError } = history;
-      const marketDailyBars = benchmark?.raw ?? [];
-      const rejected = findDailyMismatchDates(bars, daily.raw, validPeriod);
-      const intradayBars = filterCompletedIntradayBars(bars, this.now()).filter(bar => !rejected.has(bar.date));
-      const expectedClose = `${daily.raw.at(-1).date} 15:00`;
-      if (!intradayBars.some(bar => bar.ts === expectedClose)) {
-        if (sourceError?.code === MARKET_VERIFICATION_REQUIRED) throw sourceError;
-        throw new AppError(`${sym.code} 的 ${validPeriod} 分钟 K 缺少已核验的最新收盘行情，已暂停回测`, { code: 'data_unavailable', status: 502 });
-      }
-      return {
-        symbol: sym, name, period: validPeriod, intradayBars,
-        dailyBars: daily.adjusted, rawDailyBars: daily.raw, marketDailyBars,
-        historyEvidence: { marketDailyBars }, historyVersion: marketHistoryVersion(daily), benchmarkVersion: marketHistoryVersion(benchmark),
-        dailyPriceBasis: sym.kind === 'index' ? 'raw' : 'qfq',
-        reconcileReport: archived?.reconcileReport ?? (snapshot ? null : { upstreamUnavailable: true }),
-        fetchedCount: snapshot?.bars.length ?? 0,
-        archiveStats, archiveRevision
-      };
-    });
-  }
-
-  /** 在日线版本的同一写入队列内校验并归档分钟数据。 */
-  async #collectAndArchiveMinutes(context, symbol, period, limit, ttl, raw, requiredLastTs) {
-    let sourceError;
-    const snapshot = await this.fetchIntradaySnapshotCached(context, symbol, period, limit, ttl, raw, requiredLastTs).catch(error => {
-      sourceError = error;
-      return null;
-    });
-    const archived = snapshot ? this.archiveIntradaySnapshot(symbol.secid, period, snapshot, raw) : null;
-    return { snapshot, archived, sourceError };
-  }
-
-  /** 先按不复权日 K 核验上游，局部数据仅合并，跨区间的旧归档保留。 */
-  archiveIntradaySnapshot(secid, period, snapshot, completedRaw) {
-    requireMinutePrices(this.minutePricesEnabled);
-    const byDay = aggregateIntradayByDay(snapshot.finalized, period);
-    const rejectedDates = findDailyMismatchDates(snapshot.finalized, completedRaw, period, byDay);
-    const bars = snapshot.finalized.filter(bar => !rejectedDates.has(bar.date));
-    let reconcileReport = null;
-    if (bars.length && typeof this.store.reconcileIntradayBars === 'function') {
-      const verifiedDates = new Set(completedRaw.filter(day => {
-        const minutes = byDay.get(day.date);
-        if (!minutes || rejectedDates.has(day.date)) return false;
-        return isCompleteIntradayDay(minutes, period) ||
-          (day.high === day.low && minutes.high === day.high && minutes.low === day.low);
-      }).map(day => day.date));
-      reconcileReport = this.store.reconcileIntradayBars(secid, period, bars, {
-        verified: false,
-        verifiedDates,
-        replaceRange: snapshot.complete
-      });
-    } else if (bars.length && typeof this.store.upsertIntradayBars === 'function') {
-      this.store.upsertIntradayBars(secid, period, bars);
-    }
-    if (rejectedDates.size) reconcileReport = { ...reconcileReport, rejectedDates: [...rejectedDates] };
-    return { bars, reconcileReport };
-  }
-
-  /** 手动重建沿用同一日线校验，日线及指定分钟周期通过后才提交。 */
-  async rebuildTargetKlines(sym, { periods = this.minutePricesEnabled ? ['m60', 'm30', 'm15'] : [] } = {}) {
-    const validPeriods = [...new Set(periods.filter(period => ['m15', 'm30', 'm60'].includes(period)))];
-    if (validPeriods.length) requireMinutePrices(this.minutePricesEnabled);
+  /** 在标的写入锁内核验并发布重建的日 K。 */
+  async rebuildTargetKlines(sym) {
     return await this.#withPrimarySandbox(({ context }) => this.history.withSymbolWrite(sym, async () => {
       const quote = await this.#fetchCurrentQuote(context, sym);
       const holidays = parseHolidays(this.store.settings().holidays);
       const holding = this.store.findWatchBySecid(sym.secid);
       const required = this.#liveHistoryRequirements(holding, holidays, { force: true });
       const daily = await this.history.stage(context, sym, Math.max(360, required.limit), {
-        quote, requireCurrent: true, force: true, volumeFrom: required.volumeFrom, fallbackLimit: required.fallbackLimit
+        quote, requireCurrent: true, force: true, volumeFrom: required.volumeFrom, fallbackLimit: LIVE_HISTORY_BARS
       });
-      const archives = await Promise.all(validPeriods.map(async period => {
-        const { finalized } = await this.#fetchIntradaySnapshot(context, sym, period, 320, this.now(), daily.raw, { rebuild: true });
-        return [period, finalized];
-      })).catch(error => {
-        if (!daily.stockRebaseDate) throw error;
-        this.history.publish(sym, daily);
-        if (error.code === MARKET_VERIFICATION_REQUIRED) throw error;
-        throw new AppError('已更新股票前复权日 K，分钟 K 暂无可核验窗口，请稍后重试', { code: 'data_unavailable', status: 502 });
-      });
-      const result = this.history.publish(sym, daily, archives);
-      const cacheEvicted = result.cacheEvicted || this.#evictIntradayCache(sym);
-      const unresolvedHoldingDisputeDate = this.store.chandelierPriceConflict(holding, daily.raw.at(-1).date, holidays, this.sourceDomain);
-      const intradayRanges = Object.fromEntries(archives.map(([period, bars]) =>
-        [period, { first: bars[0].date, last: bars.at(-1).date, count: bars.length }]));
-      return { symbol: sym, ...result, cacheEvicted, intradayRanges, dailyQfqCount: daily.adjusted.length,
-        dailyRawCount: daily.raw.length, unresolvedHoldingDisputeDate };
+      const result = this.history.publish(sym, daily);
+      const unresolvedHoldingDisputeDate = this.store.chandelierUnverifiedDate(holding, daily.raw.at(-1).date, holidays, this.sourceDomain);
+      return { symbol: sym, ...result, dailyQfqCount: daily.adjusted.length,
+        dailyRawCount: daily.raw.length, unresolvedHoldingDisputeDate, archiveLimited: Boolean(daily.archiveLimited),
+        archiveUnavailableThrough: daily.archiveUnavailableThrough, archiveVerificationRequired: Boolean(daily.archiveVerificationRequired) };
     }));
-  }
-
-  #evictIntradayCache(symbol) {
-    let count = 0;
-    for (const key of this.klineCache.keys()) {
-      if (key.startsWith(`${symbol.tencentCode}:`) && this.klineCache.delete(key)) count++;
-    }
-    return count;
   }
 
   /** 轮动回测专用：读取分段已核验历史与上市/停牌/断层证据（不破坏默认单标接口语义）。 */
@@ -707,7 +576,7 @@ export class SandboxMarketCollector {
       if (!isMarketQuoteCurrent(quote, this.now(), holidays) || isQuoteTradePending(quote)) {
         return { bars: [], aligned: false, quote: null };
       }
-      const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, { limit, withMinutes: false });
+      const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, { limit });
       if (pair.error) throw pair.error;
       if (!pair.daily.aligned || !isMarketQuoteCurrent(pair.quote, this.now(), holidays) || isQuoteTradePending(pair.quote)) {
         return { bars: [], aligned: false, quote: null };
@@ -918,6 +787,7 @@ export class SandboxMarketCollector {
       .catch(error => { if (!quotes.size) throw error; return null; });
     const rows = response?.data?.diff;
     if (!Array.isArray(rows)) return quotes;
+    const receivedAt = this.captureShadowEvidence ? this.now() : null;
     for (const row of rows) {
       const secid = eastmoneySecurityId(row?.f13, row?.f12);
       if (!secids.includes(secid) || !(toNum(row.f2) > 0)) continue;
@@ -927,6 +797,7 @@ export class SandboxMarketCollector {
       const hasBreadth = hasBreadthCounts(candidate), currentHasBreadth = hasBreadthCounts(current);
       if (!current || (quotePricesConsistent(candidate) && isMarketQuoteCurrent(candidate, now, holidays) &&
           (hasBreadth !== currentHasBreadth ? hasBreadth : candidate.quoteObservedAt >= current.quoteObservedAt))) {
+        if (this.captureShadowEvidence) candidate.breadthEvidence = { provider: 'eastmoney', receivedAt, row };
         quotes.set(secid, candidate);
       }
     }
@@ -985,7 +856,8 @@ export class SandboxMarketCollector {
             quoteDate: flow.quoteDate,
             quoteObservedAt: flow.quoteObservedAt,
             quoteUnverified: Boolean(flow.quoteUnverified),
-            mainNetInflow: flow.mainNetInflow
+            mainNetInflow: flow.mainNetInflow,
+            ...(this.captureShadowEvidence && flow.evidence ? { evidence: flow.evidence } : {})
           };
         }
       } catch {
@@ -1005,7 +877,8 @@ export class SandboxMarketCollector {
     return {
       quoteDate: time[1],
       quoteObservedAt: Date.parse(`${time[1]}T${time[2]}:00+08:00`),
-      mainNetInflow: toNum(cols[1])
+      mainNetInflow: toNum(cols[1]),
+      ...(this.captureShadowEvidence ? { evidence: { secid, receivedAt: this.now(), row: line } } : {})
     };
   }
 
@@ -1029,122 +902,6 @@ export class SandboxMarketCollector {
         leaderName: s.lzg?.name || ''
       };
     });
-  }
-
-  /** 缓存绑定已验证日线版本，跨定稿边界或日线修订时重新核验。 */
-  async fetchIntradaySnapshotCached(context, symbol, period, limit, ttlMs, raw = [], requiredLastTs = '') {
-    requireMinutePrices(this.minutePricesEnabled);
-    const key = `${symbol.tencentCode}:${period}:${limit}`;
-    const observedAt = this.now();
-    const cached = this.klineCache.get(key);
-    const calendar = tradingDateEvidence([], parseHolidays(this.store.settings().holidays));
-    const rawClose = raw.length ? `${raw.at(-1).date} 15:00` : '';
-    if (cached && observedAt - cached.fetchedAt < ttlMs &&
-        (!rawClose || cached.finalized.some(bar => bar.ts === rawClose)) &&
-        cached.bars.every(bar => tradingDateState(bar.date, calendar) !== 'closed') &&
-        (!requiredLastTs || cached.finalized.some(bar => bar.ts === requiredLastTs)) &&
-        filterCompletedIntradayBars(cached.bars, observedAt).length === cached.finalized.length &&
-        !findDailyMismatchDates(cached.finalized, raw, period).size) return cached;
-    const snapshot = await this.#fetchIntradaySnapshot(context, symbol, period, limit, observedAt, raw, { requiredLastTs });
-    this.klineCache.set(key, snapshot);
-    return snapshot;
-  }
-
-  /** 尝试不同供应商，按日 K 拒绝价格冲突的候选，归档替换须有完整交易日。 */
-  async #fetchIntradaySnapshot(context, symbol, period, limit, observedAt, raw, { rebuild = false, requiredLastTs = '' } = {}) {
-    const day = getShanghaiTime(observedAt).dateStr;
-    const eligibleRaw = rebuild ? raw.filter(bar => bar.volume !== 0) : raw;
-    const rawDates = new Set(eligibleRaw.map(bar => bar.date));
-    const lastRawDate = eligibleRaw.at(-1)?.date;
-    const rawClose = lastRawDate ? `${lastRawDate} 15:00` : '';
-    const expectedCount = eligibleRaw.length ? Math.min(limit, eligibleRaw.length * intradayCloseTimes(period).length) : limit;
-    let best = null;
-    let verificationError;
-    const calendar = tradingDateEvidence([], parseHolidays(this.store.settings().holidays));
-    for (const source of this.minuteSources) {
-      const rows = await source.bars(context, symbol, { period, mode: 'raw', limit, day }).catch(error => {
-        if (error.code === MARKET_VERIFICATION_REQUIRED) verificationError ??= error;
-        return [];
-      });
-      if (rows.at(-1)?.date > day || rows.some(bar => tradingDateState(bar.date, calendar) === 'closed')) continue;
-      // 重建只认可日 K 档案覆盖的交易日。上游停牌占位柱不会进入候选窗口。
-      const bars = rebuild ? rows.filter(bar => rawDates.has(bar.date)) : rows;
-      if (!bars.length || (lastRawDate && bars.at(-1).date < lastRawDate)) continue;
-      let finalized = filterCompletedIntradayBars(bars, observedAt);
-      if ((rawClose && !finalized.some(bar => bar.ts === rawClose)) ||
-          (requiredLastTs && !finalized.some(bar => bar.ts === requiredLastTs))) continue;
-      if (findDailyMismatchDates(finalized, eligibleRaw, period).size) continue;
-      if (rebuild) {
-        const completeDates = new Set([...aggregateIntradayByDay(finalized, period).values()]
-          .filter(group => isCompleteIntradayDay(group, period)).map(group => group.date));
-        const first = completeDates.values().next().value;
-        if (!first || [...rawDates].some(date => date >= first && !completeDates.has(date))) continue;
-        finalized = finalized.filter(bar => completeDates.has(bar.date));
-      }
-      const snapshot = { bars, finalized, fetchedAt: observedAt, complete: true, source: source.id };
-      if (bars.length >= expectedCount) return snapshot;
-      if (!best || finalized.length > best.finalized.length) best = snapshot;
-    }
-    if (best) return best;
-    throw verificationError ?? new AppError(`${period} K 线无完整且可核验的交易日数据`, { code: 'data_unavailable', status: 502 });
-  }
-
-  /** 分时走势与实时分时均价线（VWAP）。 */
-  async fetchTrends(context, tencentCode, kind) {
-    requireMinutePrices(this.minutePricesEnabled);
-    const url = `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${tencentCode}`;
-    const { ok, data: json } = await readApiResponse(context, url, QQ_HEADERS);
-    if (!ok) return null;
-    const data = json?.data?.[tencentCode]?.data;
-    const quoteDate = parseTencentQuoteDate(data?.date);
-    const rows = data?.data || [];
-    if (!rows.length) return null;
-
-    let aboveCount = 0;
-    let validCount = 0;
-    let lastPrice = null;
-    let lastAvg = null;
-    let firstTime = '';
-    let lastTime = '';
-    const points = [];
-
-    for (const line of rows) {
-      const [tm, priceStr, cumVolStr, cumAmtStr] = line.split(/\s+/);
-      const price = Number(priceStr);
-      const cumVol = Number(cumVolStr);
-      const cumAmt = Number(cumAmtStr);
-      if (!Number.isFinite(price)) continue;
-      if (!firstTime) firstTime = tm;
-      lastTime = tm;
-      lastPrice = price;
-
-      let vwap = null;
-      if (kind !== 'index' && cumVol > 0 && cumAmt > 0) {
-        const candidate = cumAmt / (cumVol * 100);
-        if (candidate > price * 0.5 && candidate < price * 1.5) vwap = candidate;
-      }
-      if (vwap != null) {
-        lastAvg = +vwap.toFixed(4);
-        validCount++;
-        if (price >= vwap) aboveCount++;
-        points.push({ time: tm, price, vwap: lastAvg });
-      }
-    }
-
-    if (lastPrice == null) return null;
-    const observedMinute = /^(\d{2})(\d{2})$/.exec(lastTime);
-    return {
-      quoteDate,
-      quoteObservedAt: observedMinute && quoteDate ? Date.parse(`${quoteDate}T${observedMinute[1]}:${observedMinute[2]}:00+08:00`) : null,
-      price: lastPrice,
-      count: rows.length,
-      firstTime,
-      lastTime,
-      lastPrice,
-      avgPrice: lastAvg,
-      aboveAvgRatio: validCount > 0 ? +(aboveCount / validCount * 100).toFixed(1) : 50,
-      points: points.slice(-60)
-    };
   }
 
   /** 缓存仅保留已核验证券身份和日期的公告，网关与直连共用完整证券键。 */
@@ -1216,12 +973,6 @@ function checkedAnnouncements(items, dateField) {
 }
 
 /** 实时分钟窗口至少应覆盖该行情日已结束的最近一柱。 */
-function requiredMinuteClose(date, period, now) {
-  const time = intradayCloseTimes(period).findLast(point => Date.parse(`${date}T${point}:00+08:00`) + 60_000 <= now);
-  return time ? `${date} ${time}` : '';
-}
-
-/** 将腾讯行情字段转换为带观测时点的报价。 */
 export function parseTencentQuotePayload(rawStr, fallbackName = '', expectedCode = '', kind) {
   const p = String(rawStr || '').split('~');
   const code = String(p[2] || '').trim();

@@ -3,7 +3,7 @@ import { calcKalmanTrend, calcRSRS, detectMarketRegimeHMM } from './shortTermMat
 
 const hasPositiveVolume = bar => Number.isFinite(bar?.volume) && bar.volume > 0;
 const hasKnownVolume = bar => Number.isFinite(bar?.volume) && bar.volume >= 0;
-export const VOLUME_PRICE_STRATEGIES = new Set(['market_vp_trend', 'vp_mean_reversion']);
+export const VOLUME_PRICE_STRATEGIES = new Set(['vp_mean_reversion']);
 export const ATR_STYLE_STRATEGIES = new Set(['atr_vol_trend']);
 
 function mean(values) {
@@ -230,7 +230,7 @@ export function prepareDailyStrategyFactors(history, marketDailyBars = [], style
   const subBars = history.slice(-120);
   const subCloses = subBars.map(bar => bar.close);
   return {
-    subBars, subCloses, ma10: sma(subCloses, 10), ma20: sma(subCloses, 20),
+    subBars, subCloses, ma20: sma(subCloses, 20),
     ma20Prev: sma(subCloses.slice(0, -5), 20), ma60: sma(subCloses, 60),
     hmm: detectMarketRegimeHMM(subBars), kf: calcKalmanTrend(subCloses),
     boll: calcBollinger(subCloses, 20, 2), rsi6: calcRSI(subCloses, 6), atr: calcATR(subBars, 14),

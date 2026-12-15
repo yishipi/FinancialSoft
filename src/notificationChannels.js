@@ -14,6 +14,21 @@ export function notificationConfig(settings, channel) {
   return channel === 'smtp' ? settings.smtp : settings.push?.[channel];
 }
 
+/** 上游错误可回显凭据。日志和调用方共用脱敏后的描述。 */
+export function notificationErrorMessage(channel, config, error) {
+  const field = CREDENTIAL_FIELDS[channel]?.[0];
+  const secret = config?.[field];
+  const message = String(error?.message || error);
+  if (typeof secret !== 'string' || !secret) return message;
+  const forms = new Set([secret, encodeURIComponent(secret.toWellFormed())]);
+  if (channel === 'smtp') {
+    forms.add(Buffer.from(secret).toString('base64'));
+    if (config.user) forms.add(Buffer.from(`\0${config.user}\0${secret}`).toString('base64'));
+  }
+  const ordered = [...forms].sort((a, b) => b.length - a.length);
+  return message.replace(new RegExp(ordered.map(RegExp.escape).join('|'), 'g'), '[REDACTED]');
+}
+
 export function enabledNotificationChannels(settings = {}) {
   return NOTIFICATION_CHANNELS.filter(channel => notificationConfig(settings, channel)?.enabled);
 }

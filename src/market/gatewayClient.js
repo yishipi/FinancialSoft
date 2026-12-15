@@ -140,24 +140,6 @@ export class MarketGatewayClient {
     };
   }
 
-  async intradayKline(symbol, { period = '30m', limit = 240, provider = 'auto' } = {}) {
-    const query = new URLSearchParams({
-      symbol,
-      period,
-      limit: String(Math.max(10, Math.min(800, Number(limit) || 240))),
-      provider
-    });
-    const payload = await this.#request(`/v1/kline/intraday?${query}`);
-    return {
-      source: payload.source,
-      upstreamVendor: payload.upstreamVendor,
-      tencentCode: payload.data?.tencentCode,
-      period: payload.data?.period,
-      lastTs: payload.data?.lastTs ?? '',
-      bars: Array.isArray(payload.data?.bars) ? payload.data.bars : []
-    };
-  }
-
   async marketOverview() {
     const payload = await this.#request('/v1/market/overview');
     return {

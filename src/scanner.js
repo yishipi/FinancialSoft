@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { analyzeMarket, analyzeTarget, targetDataPauseReason } from './analyzer.js';
-import { AppError, busyError, isSupportedTradingCode, isTradableSymbol, requireTradableSymbol, MARKET_VERIFICATION_REQUIRED } from './input.js';
+import { AppError, busyError, isSupportedTradingCode, isTradableSymbol, normalizeSymbol, requireTradableSymbol, MARKET_VERIFICATION_REQUIRED } from './input.js';
 import { nextCronTime } from './cron.js';
 import { marketDecisionDependencies, marketSnapshotDependencies, quoteDependenciesCurrent } from './market/snapshot.js';
 import { reviewSignalWithLLM } from './llm.js';
@@ -110,7 +110,7 @@ export class MarketScanner {
     };
   }
 
-  /** 实时页面、手动推送和复核只使用当前口径的大盘判断。 */
+  /** 实时页面和手动推送只使用当前口径的大盘判断。 */
   marketDecision(signal = this.store.latestMarketSnapshot()?.payload?.signal, settings = this.store.settings(), now = this.collector.now?.() ?? Date.now()) {
     const marketDataError = this.#marketPauseReason(settings, now);
     const marketDecisionError = signal ? this.#signalPauseReason(signal, settings, now, parseHolidays(settings.holidays)) : '';
@@ -681,7 +681,7 @@ export class MarketScanner {
     const quoteUnverified = Boolean(bundle.quoteUnverified);
     const quoteTradePending = isQuoteTradePending(quote);
     const checkedBundle = { ...bundle, quoteUnverified, quoteTradePending, positionQuotePending };
-    checkedBundle.chandelierDisputeDate = this.store.chandelierPriceConflict(current, quote?.quoteDate, holidays, bundle.marketHistorySourceDomain);
+    checkedBundle.chandelierDisputeDate = this.store.chandelierUnverifiedDate(current, quote?.quoteDate, holidays, bundle.marketHistorySourceDomain);
     const auxiliaryQuotes = bundle.quoteDependencies ?? [];
     const auxiliaryPause = quoteDependenciesCurrent(auxiliaryQuotes, now, holidays) ? '' : '个股评分依赖的行情已过期，请重新扫描';
     const isAtrStyle = current.preferredStrategy === 'atr_vol_trend';
@@ -776,6 +776,13 @@ export class MarketScanner {
       } : null);
     const independentExit = isChandelierExitSignal(signal);
     const decisionMarket = independentExit ? null : currentMarket;
+    // 复核可能发生在之后的交易日，量化输入随信号一同归档。
+    signal.levels.reviewEvidence = {
+      volumeRatio: signal.metrics.volumeRatio,
+      turnoverRate: signal.metrics.turnoverRate,
+      market: decisionMarket ? { action: decisionMarket.action, score: decisionMarket.score,
+        quoteObservedAt: decisionMarket.levels.quoteObservedAt } : null
+    };
     signal.levels.watchId = watchItem.id;
     signal.levels.scanSession = this.#scanSession;
     signal.levels.decisionRevision = watchItem.decisionRevision;
@@ -832,14 +839,37 @@ export class MarketScanner {
     if (!signal) throw new AppError('信号记录不存在', { status: 404, code: 'not_found' });
     const settings = this.store.settings();
     if (!settings.llm?.enabled || !settings.llm.apiKey) throw new AppError('请先在系统设置中启用并配置大模型 API Key');
+    const requireReviewable = holidays => {
+      if (this.canReviewSignal(signal, parseHolidays(holidays))) return;
+      throw new AppError('该信号的行情未核验、已暂停或已更新，无法进行 AI 复核', { status: 409, code: 'signal_review_unavailable' });
+    };
+    requireReviewable(settings.holidays);
     this.store.pinSignalToHistory(signal);
-    const latestMarket = isChandelierExitSignal(signal) ? null : this.marketDecision().currentMarketSignal;
-    const review = await this.llmReviewer(signal, latestMarket, settings.llm);
+    const review = await this.#reviewOriginalSignal(signal, settings.llm);
     if (!review) throw new AppError('请先在系统设置中配置大模型接口及模型');
     if (review.failed) throw new AppError(review.summary, { status: 502, code: 'llm_review_failed' });
+    requireReviewable(this.store.settings().holidays);
     const updated = this.store.attachSignalReview(signal.id, review, signal.action);
     if (!updated) throw new Error('AI 复核结果写入失败，请刷新后重试');
     return updated;
+  }
+
+  /** 历史复核核对生成时点的报价及仍有效的日 K 版本。没有日 K 凭证的旧记录沿用报价门禁。 */
+  canReviewSignal(signal, holidays) {
+    const capturedAt = Date.parse(signal.capturedAt);
+    if (!Number.isFinite(capturedAt) ||
+        !this.store.acceptsSignalQuote(signal, capturedAt, holidays, { allowLegacyObservation: true })) return false;
+    const levels = signal.levels ?? {};
+    if ([levels.marketHistoryRevision, levels.marketHistoryLastDate, levels.benchmarkHistoryRevision,
+      levels.styleBenchmarkHistoryRevision].every(value => value == null)) return true;
+    const key = signal.targetKey;
+    const symbol = key === 'MARKET' ? 'sh000001' : /^[01]\.\d{6}$/.test(key) ? normalizeSymbol(key).tencentCode : null;
+    return Boolean(symbol && this.store.acceptsSignalHistory(signal, symbol, capturedAt, holidays, { allowAdvancedLastDate: true }));
+  }
+
+  /** 只使用生成该信号时保存的大盘评分，旧信号缺少证据时省略大盘上下文。 */
+  #reviewOriginalSignal(signal, llmSettings) {
+    return this.llmReviewer(signal, signal.levels?.reviewEvidence?.market ?? null, llmSettings);
   }
 
   /** 普通扫盘只统计送达，简报补发使用同一队列的逐通道结果。 */
@@ -955,8 +985,8 @@ export class MarketScanner {
     // 若配置了 LLM 触发复核，在发信前执行一次 AI 二次交叉验证
     let enriched = signal;
     if (settings.llm?.enabled && settings.llm?.triggerOnAlert) {
-      const review = await this.llmReviewer(signal, marketSignal, settings.llm);
-      if (review && !review.failed) {
+      const review = await this.#reviewOriginalSignal(signal, settings.llm);
+      if (review && !review.failed && this.canReviewSignal(signal, parseHolidays(this.store.settings().holidays))) {
         enriched = this.store.attachSignalReview(signal.id, review, signal.action) || { ...signal, llmReview: review };
       }
     }

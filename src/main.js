@@ -9,18 +9,16 @@ import { pathToFileURL } from 'node:url';
 import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_BARS, compareAllStrategies } from './backtester.js';
 import { nextCronTime, parseCron, previewCron } from './cron.js';
 import { AppError, busyError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
-import { compareIntradayStrategies } from './intradayBacktester.js';
 import { MailService } from './mailer.js';
 import { backtestInputVersion, marketHistoryVersion } from './market/history.js';
 import { ALLOWED_BENCHMARK_CODES, currentStyleBenchmark, STYLE_BENCHMARK_LABELS, styleHistoryVersionKey } from './market/styleBenchmark.js';
 import { ATR_STYLE_STRATEGIES } from './strategyFactors.js';
 import { resolveTradingCosts } from './tradingCosts.js';
-import { MINUTE_PRICES_ENABLED, requireMinutePrices } from './market/features.js';
 import { MarketGatewayManager } from './market/gatewayManager.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
 import { prepareDailyReplay } from './market/replay.js';
 import { SandboxMarketCollector } from './marketData.js';
-import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret } from './notificationChannels.js';
+import { httpEndpoint, NOTIFICATION_CHANNELS, restoreNotificationConfig, restoreNotificationSecret } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
 import { MarketScanner } from './scanner.js';
@@ -29,11 +27,11 @@ import { isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from './sectorRadar.js';
 import { runRotationBacktest } from './rotationBacktester.js';
 import { DailyReviewService } from './dailyReview.js';
-import { DEFAULT_REVIEW_TIME, reviewScheduleMinutes, validateAgyCliPath } from './dailyReviewConfig.js';
-import { holdingValuationStatus } from './positionRisk.js';
+import { resolveAiEndpointConfig } from './llm.js';
 import { FinancialStore } from './store.js';
-import { filterCompletedDailyBars, filterCompletedIntradayBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
-export { filterCompletedDailyBars, filterCompletedIntradayBars };
+import { LEGACY_STRATEGY_LABELS } from './legacyStrategies.js';
+import { DEFAULT_REVIEW_TIME, filterCompletedDailyBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes } from './tradingClock.js';
+export { filterCompletedDailyBars };
 
 const GLOBAL_STRATEGY_LABELS = {
   balanced: '综合平衡模式',
@@ -44,6 +42,7 @@ const GLOBAL_STRATEGY_LABELS = {
 const ALLOWED_GLOBAL_STRATEGIES = Object.keys(GLOBAL_STRATEGY_LABELS);
 const ALLOWED_TARGET_STRATEGIES = [...new Set(['auto', ...ALLOWED_GLOBAL_STRATEGIES, ...BACKTEST_BOUND_IDS])];
 const STRATEGY_LABELS = {
+  ...LEGACY_STRATEGY_LABELS,
   ...Object.fromEntries(BACKTEST_STRATEGIES.map(({ id, name }) => [id, name])),
   ...GLOBAL_STRATEGY_LABELS,
   auto: '跟随全局策略'
@@ -189,14 +188,17 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const assertRunning = () => {
     if (runtime.closing) throw busyError('服务正在退出');
   };
+  const assertMarketAvailable = () => {
+    assertRunning();
+    if (runtime.modeChange) throw busyError('正在切换行情通道，请稍后再试');
+  };
   const assertMarketIdle = () => {
-    if (activeMarketOps > 0 || collector.history?.pending?.size > 0) {
-      throw busyError('当前有扫盘、回测或行情采集正在进行，请稍候完成后再切换行情通道');
+    if (activeMarketOps > 0 || collector.history?.pending?.size > 0 || runtime.dailyReview?.running) {
+      throw busyError('当前有扫盘、回测、复盘或行情采集正在进行，请稍候完成后再切换行情通道');
     }
   };
   const withMarketOp = async fn => {
-    assertRunning();
-    if (runtime.modeChange) throw busyError('正在切换行情通道，请稍后再试');
+    assertMarketAvailable();
     activeMarketOps++;
     try {
       return await fn();
@@ -212,6 +214,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     reviewsDir: join(directory, 'reviews'),
     now: () => collector.now?.() ?? Date.now(),
     withMarketOp,
+    assertMarketAvailable,
     ...dailyReviewOptions
   });
 
@@ -325,13 +328,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
 
       if (request.method === 'GET' && urlPath === '/api/backtest/version') {
         const params = new URL(request.url, origin).searchParams;
-        const timeframe = readBacktestTimeframe(params.get('timeframe'));
+        requireDailyTimeframe(params.get('timeframe'));
         const codes = params.getAll('code');
         const benchmarkParam = params.get('benchmarkCode');
         const now = collector.now?.() ?? Date.now();
-        const version = code => currentBacktestVersion(store, normalizeTradableSymbol(code), now, timeframe);
+        const version = code => currentBacktestVersion(store, normalizeTradableSymbol(code), now);
         const styleVersion = code => {
-          if (timeframe !== 'day') return null;
           const sym = normalizeTradableSymbol(code);
           const watched = store.findWatchBySecid(sym.secid);
           const cfg = benchmarkParam !== null ? readBenchmarkConfig(benchmarkParam) : (watched?.benchmarkCode ?? 'auto');
@@ -360,7 +362,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const holidays = parseHolidays(settings.holidays);
         const latestSignals = store.latestSignalsByTarget(now, holidays);
         const { currentMarketSignal, ...status } = scanner.status(latestSignals, now);
-        const watchlist = store.listWatchlist();
+        const watchlist = store.listWatchlist().map(item => {
+          if (item.positionStatus !== 'holding') return item;
+          const risk = store.holdingRiskStatus(item, now, holidays);
+          return { ...item, ...risk, stopEffectivePrice: risk.chandelierProtection?.stopEffectivePrice ?? null };
+        });
         const marketGateway = gatewayStatus(settings.marketMode);
         const params = new URL(request.url, origin).searchParams;
         if (params.get('health') === '1') {
@@ -379,13 +385,13 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         return sendJson(response, 200, {
           scanner: status,
           marketGateway,
-          minutePricesEnabled: MINUTE_PRICES_ENABLED,
           currentMarketSignal,
           marketSnapshot,
-          watchlist: watchlist.map(item => item.positionStatus === 'holding'
-            ? { ...item, ...holdingValuationStatus(item, store.readMarketHistory(item.tencentCode), today) } : item),
+          watchlist,
           latestSignals: displaySignals,
-          recentSignals: store.recentSignals({ limit: 80 }),
+          recentSignals: store.recentSignals({ limit: 80 }).map(signal => ({
+            ...signal, reviewAvailable: scanner.canReviewSignal(signal, holidays)
+          })),
           radar: currentRadarSnapshot(store.latestRadarSnapshot(), store, now, holidays),
           scorecard: summarizeScorecard(store),
           sandboxes,
@@ -567,6 +573,9 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       if (!saved.enabled) scanner.forgetTarget(saved.secid);
       return saved;
     })],
+    ['/api/watchlist/ack-migration', input => store.acknowledgeWatchStrategyMigration(
+      text(input.id, '标的ID', { max: 80 }), readWatchRevision(input)
+    )],
     ['/api/watchlist/open-position', input => store.openInitialStockPosition(text(input.id, '标的ID'), {
       expectedRevision: readWatchRevision(input),
       costPrice: decimal(input.costPrice, '建仓成交价', { min: 0.001, max: 100000 }),
@@ -686,7 +695,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       }
       const deliveredAt = collector.now?.() ?? Date.now();
       requireBacktestThroughLatestClose(completedSh, deliveredAt, holidays);
-      verifyBacktestInput(store, { tencentCode: 'sh000001' }, { historyVersion: benchmarkHist.historyVersion }, holidays, 'day');
+      verifyBacktestInput(store, { tencentCode: 'sh000001' }, { historyVersion: benchmarkHist.historyVersion }, holidays);
       for (const meta of RADAR_ETF_POOL) {
         const input = etfHistoryMap[meta.code];
         const symbol = normalizeTradableSymbol(meta.code, 'etf');
@@ -698,7 +707,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
               { status: 409, code: 'backtest_history_changed' });
           }
         } else if (input?.historyVersion) {
-          verifyBacktestInput(store, symbol, { historyVersion: input.historyVersion }, holidays, 'day');
+          verifyBacktestInput(store, symbol, { historyVersion: input.historyVersion }, holidays);
         }
       }
       return runRotationBacktest({
@@ -763,60 +772,19 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
     )],
     ['/api/kline/rebuild', input => withMarketOp(async () => {
       const sym = readSymbol(input);
-      const period = text(input.period ?? 'all', 'K线周期', { optional: true }) || 'all';
-      if (!['all', 'day', 'm60', 'm30', 'm15'].includes(period)) {
-        throw new AppError('K线周期仅支持 all / day / m60 / m30 / m15');
-      }
-      if (period !== 'all') readBacktestTimeframe(period);
-      const periods = period === 'all' ? (MINUTE_PRICES_ENABLED ? ['m60', 'm30', 'm15'] : []) : (period === 'day' ? [] : [period]);
-      return await collector.rebuildTargetKlines(sym, { periods });
+      // 旧客户端的 all 请求同样重建当前支持的日 K。
+      if (input.period !== 'all') requireDailyTimeframe(input.period);
+      return await collector.rebuildTargetKlines(sym);
     })],
     ['/api/backtest/run', input => withMarketOp(async () => {
       const sym = readSymbol(input);
       const watched = store.findWatchBySecid(sym.secid);
       if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
-      const timeframe = readBacktestTimeframe(input.timeframe);
+      requireDailyTimeframe(input.timeframe);
       const settings = store.settings();
       const initialCapital = decimal(input.initialCapital ?? 100_000, '初始资金', { min: 10000, max: 1e8 });
       const { commissionRate, minCommission, slippageRate } = resolveTradingCosts(input, settings);
       const holidays = parseHolidays(settings.holidays);
-
-      if (timeframe !== 'day') {
-        const hist = await collector.collectIntradayBacktestHistory(sym, timeframe);
-        requireListedSymbolName(sym, hist.name);
-        if (hist.dailyPriceBasis === 'unavailable') {
-          throw new AppError('前复权日K暂不可用，等待核验分钟回测的跨日价格口径', { code: 'data_unavailable', status: 502 });
-        }
-        const now = collector.now?.() ?? Date.now();
-        const completedIntraday = filterCompletedIntradayBars(hist.intradayBars, now);
-        const completedDaily = filterCompletedDailyBars(hist.dailyBars, now);
-        const completedRawDaily = filterCompletedDailyBars(hist.rawDailyBars || [], now);
-        requireBacktestThroughLatestClose(completedDaily, now, holidays);
-        if (hist.rawDailyBars) requireBacktestThroughLatestClose(completedRawDaily, now, holidays);
-        const result = compareIntradayStrategies({
-          intradayBars: completedIntraday,
-          dailyBars: completedDaily,
-          rawDailyBars: completedRawDaily,
-          marketDailyBars: filterCompletedDailyBars(hist.marketDailyBars || [], now),
-          holidays,
-          historyEvidence: hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null,
-          requireDailyBasis: hist.dailyPriceBasis !== undefined || completedRawDaily.length > 0,
-          reconcileReport: hist.reconcileReport || null,
-          symbol: sym,
-          name: hist.name,
-          timeframe,
-          archiveStats: hist.archiveStats,
-          initialCapital,
-          commissionRate,
-          minCommission,
-          slippageRate
-        });
-        const deliveredAt = collector.now?.() ?? Date.now();
-        requireBacktestThroughLatestClose(completedDaily, deliveredAt, holidays);
-        if (hist.rawDailyBars) requireBacktestThroughLatestClose(completedRawDaily, deliveredAt, holidays);
-        const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
-        return { historyVersion, ...result };
-      }
 
       const days = readInteger(input.days ?? 300, '回测周期(交易日)', 90, 550);
       const includeChart = input.includeChart === true;
@@ -855,11 +823,11 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       const deliveredAt = collector.now?.() ?? Date.now();
       requireBacktestThroughLatestClose(completedBars, deliveredAt, holidays);
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
-      const historyVersion = verifyBacktestInput(store, sym, hist, holidays, timeframe);
+      const historyVersion = verifyBacktestInput(store, sym, hist, holidays);
       const latestClose = latestCompletedTradingDate(deliveredAt, holidays);
       const canBind = Boolean(historyVersion && !hist.historyEvidence?.archiveLimited && !hist.historyEvidence?.benchmarkArchiveLimited &&
         result.period.tradingDays === days && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
-        currentBacktestVersion(store, sym, deliveredAt, 'day') === historyVersion);
+        currentBacktestVersion(store, sym, deliveredAt) === historyVersion);
       const collectedStyleVersion = styleBench?.effectiveCode
         ? styleHistoryVersionKey(historyVersion, {
           benchmarkConfig, effectiveStyleBenchmarkCode: styleBench.effectiveCode, styleBenchmarkVersion: styleBench.version
@@ -1009,15 +977,12 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
 
       if (input.llm != null) {
         const l = record(input.llm, '大模型配置');
-        const keyInput = text(l.apiKey ?? '', '大模型 API Key', { optional: true, max: 300 });
-        const baseUrl = text(l.baseUrl ?? '', '接口地址', { optional: true, max: 300 });
+        const { baseUrl, apiKey, model } = resolveAiEndpointConfig(l, current.llm);
         patch.llm = {
-          enabled: Boolean(l.enabled),
-          baseUrl: baseUrl ? httpEndpoint(baseUrl, '大模型接口地址') : '',
-          apiKey: restoreBoundSecret(keyInput, current.llm, { baseUrl }, 'apiKey', ['baseUrl']),
-          model: text(l.model ?? '', '模型名称', { optional: true, max: 100 }),
-          triggerOnAlert: l.triggerOnAlert !== false,
-          timeoutSeconds: readInteger(l.timeoutSeconds ?? 25, 'AI 超时秒数', 5, 120)
+          enabled: Boolean(l.enabled ?? current.llm.enabled),
+          baseUrl, apiKey, model,
+          triggerOnAlert: Boolean(l.triggerOnAlert ?? current.llm.triggerOnAlert),
+          timeoutSeconds: readInteger(l.timeoutSeconds ?? current.llm.timeoutSeconds, 'AI 超时秒数', 5, 120)
         };
       }
 
@@ -1025,19 +990,13 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
         const dr = record(input.dailyReview, '每日盘后复盘配置');
         const scheduleTime = text(dr.scheduleTime ?? current.dailyReview?.scheduleTime ?? DEFAULT_REVIEW_TIME, '复盘时间', { optional: true, max: 10 }) || DEFAULT_REVIEW_TIME;
         if (reviewScheduleMinutes(scheduleTime) == null) throw new AppError('复盘时间须为 15:05～23:59，格式为 HH:MM');
-        const rawCliPath = dr.cliPath ?? current.dailyReview?.cliPath;
-        const cliPath = validateAgyCliPath(rawCliPath === '' ? undefined : rawCliPath);
-        const effort = text(dr.effort ?? current.dailyReview?.effort ?? 'medium', '推理强度', { optional: true, max: 20 }) || 'medium';
-        if (!['low', 'medium', 'high'].includes(effort)) throw new AppError('推理强度仅支持 low / medium / high');
         patch.dailyReview = {
-          enabled: Boolean(dr.enabled),
+          enabled: Boolean(dr.enabled ?? current.dailyReview.enabled),
           scheduleTime,
-          cliPath,
-          model: text(dr.model ?? '', '复盘模型名称', { optional: true, max: 100 }),
-          effort,
-          allowWebSearch: dr.allowWebSearch !== false,
-          timeoutSeconds: readInteger(dr.timeoutSeconds ?? current.dailyReview?.timeoutSeconds ?? 180, '复盘超时秒数', 30, 600),
-          autoPush: dr.autoPush !== false
+          model: text(dr.model ?? current.dailyReview.model, '复盘模型名称', { optional: true, max: 100 }),
+          timeoutSeconds: readInteger(dr.timeoutSeconds ?? current.dailyReview.timeoutSeconds, '复盘超时秒数', 30, 300),
+          includeExactAmounts: (dr.includeExactAmounts ?? current.dailyReview.includeExactAmounts) === true,
+          autoPush: (dr.autoPush ?? current.dailyReview.autoPush) !== false
         };
       }
 
@@ -1067,15 +1026,13 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
     ['/api/review/daily/push', input => dailyReview.pushSavedReview(
       text(input.date ?? '', '复盘日期', { optional: true, max: 20 }) || ''
     )],
-    ['/api/review/daily/test', input => dailyReview.testCli(input.cliPath)]
+    ['/api/review/daily/test', input => dailyReview.testAi(input)]
   ]);
 }
 
-function readBacktestTimeframe(input) {
-  const timeframe = text(input, 'K线周期', { optional: true }) || 'day';
-  if (!['day', 'm60', 'm30', 'm15'].includes(timeframe)) throw new AppError('K线周期仅支持 day / m60 / m30 / m15');
-  if (timeframe !== 'day') requireMinutePrices();
-  return timeframe;
+function requireDailyTimeframe(input) {
+  if (input == null || input === 'day') return;
+  throw new AppError('当前版本仅支持日 K 回测', { code: 'invalid_request' });
 }
 
 /** 采集结束时复核完整收盘窗口，跨过 15:05 后必须包含当天日 K。 */
@@ -1086,46 +1043,41 @@ function requireBacktestThroughLatestClose(bars, now, holidays) {
   }
 }
 
-/** 回测交付前核对本次使用的日历、标的、基准及分钟归档版本。 */
-function verifyBacktestInput(store, symbol, input, holidays, timeframe) {
+/** 回测交付前核对本次使用的日历、标的和基准日线版本。 */
+function verifyBacktestInput(store, symbol, input, holidays) {
   const calendar = dates => JSON.stringify([...new Set(dates)].sort());
   const holidayChanged = calendar(holidays) !== calendar(parseHolidays(store.settings().holidays));
   const dailyChanged = input.historyVersion !== undefined &&
     input.historyVersion !== marketHistoryVersion(store.readMarketHistory(symbol.tencentCode));
   const benchmarkChanged = input.benchmarkVersion !== undefined &&
     input.benchmarkVersion !== marketHistoryVersion(store.readMarketHistory('sh000001'));
-  const minutesChanged = input.archiveRevision !== undefined &&
-    input.archiveRevision !== store.intradayArchiveRevision(symbol.secid, timeframe);
-  if (holidayChanged || dailyChanged || benchmarkChanged || minutesChanged) {
+  if (holidayChanged || dailyChanged || benchmarkChanged) {
     throw new AppError('回测期间交易日历或行情已更新，请重新运行回测', { status: 409, code: 'backtest_history_changed' });
   }
-  return backtestInputVersion(input.historyVersion, input.benchmarkVersion ?? null, holidays, input.archiveRevision);
+  return backtestInputVersion(input.historyVersion, input.benchmarkVersion ?? null, holidays);
 }
 
-/** 版本检查和策略绑定必须覆盖最近收盘，分钟结果还绑定对应周期归档。 */
-function currentBacktestVersion(store, symbol, now, timeframe = 'day') {
+/** 回测版本和策略绑定依赖覆盖最近收盘的连续日线。 */
+function currentBacktestVersion(store, symbol, now) {
   const history = store.readMarketHistory(symbol.tencentCode);
   if (history?.kind !== symbol.kind) return null;
   const holidays = parseHolidays(store.settings().holidays);
   const requiredDate = latestCompletedTradingDate(now, holidays);
-  const minutes = timeframe === 'day' ? undefined : store.intradayArchiveRevision(symbol.secid, timeframe);
   const benchmark = store.readMarketHistory('sh000001');
   const historyVersion = marketHistoryVersion(history, requiredDate);
   if (!historyVersion) return null;
   if (history.sourceDomain === 'gateway' && !store.acceptsMarketHistoryRevision(symbol.tencentCode,
     history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
-  if (timeframe === 'day') {
-    const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
-      marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind, allowCorporateActions: true });
-    const latest = replay.days.get(requiredDate);
-    if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
-  }
-  return backtestInputVersion(historyVersion, marketHistoryVersion(benchmark), holidays, minutes);
+  const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
+    marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind, allowCorporateActions: true });
+  const latest = replay.days.get(requiredDate);
+  if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
+  return backtestInputVersion(historyVersion, marketHistoryVersion(benchmark), holidays);
 }
 
 /** 第 9 套 atr_vol_trend 专属风格版本核验：在顶层版本之外额外覆盖风格基准配置、实际生效代码与版本。 */
 function currentStyleBacktestVersion(store, symbol, now, rawBenchmarkConfig = 'auto') {
-  const baseVersion = currentBacktestVersion(store, symbol, now, 'day');
+  const baseVersion = currentBacktestVersion(store, symbol, now);
   if (!baseVersion) return null;
   const holidays = parseHolidays(store.settings().holidays);
   const requiredDate = latestCompletedTradingDate(now, holidays);

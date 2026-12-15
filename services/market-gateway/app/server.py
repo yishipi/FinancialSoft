@@ -24,7 +24,8 @@ def main():
         if server is not None:
             server.should_exit = True
 
-    app = create_app(on_shutdown=trigger_shutdown, token=token)
+    capture_shadow_evidence = loopback and os.getenv("MARKET_GATEWAY_SHADOW_EVIDENCE") == "1"
+    app = create_app(on_shutdown=trigger_shutdown, token=token, capture_shadow_evidence=capture_shadow_evidence)
     config = uvicorn.Config(app, host=host, port=port, proxy_headers=False, log_level="warning")
     server = uvicorn.Server(config)
     server_ref["server"] = server

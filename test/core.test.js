@@ -1,3 +1,4 @@
+import { prepareExecutionFixture } from '../test-support/backtestFixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { publishTestHistory, testHistoryLevels, testSignalLevels } from '../test-support/publishedHistory.js';
@@ -10,10 +11,9 @@ import { BACKTEST_STRATEGIES, clampToExchangeLimits, compareAllStrategies, evalu
 import { nextCronTime, previewCron } from '../src/cron.js';
 import { computeTechnicalSnapshot } from '../src/indicators.js';
 import { AppError, normalizeSymbol } from '../src/input.js';
-import { compareIntradayStrategies, isIntradayBarGap, runIntradayBacktest } from '../src/intradayBacktester.js';
 import { MailService, shouldSendSignalAlert } from '../src/mailer.js';
 import { filterCompletedDailyBars, startApp } from '../src/main.js';
-import { parseIntradayBarRow, parseTencentQuoteDate, parseTencentQuotePayload, SandboxMarketCollector, syncLatestBar } from '../src/marketData.js';
+import { parseTencentQuoteDate, parseTencentQuotePayload, SandboxMarketCollector, syncLatestBar } from '../src/marketData.js';
 import { NotificationService } from '../src/notifier.js';
 import { BrowserSandboxRuntime, validateSafeHttpUrl } from '../src/sandbox.js';
 import { computeHoldingPeakCandidate, MarketScanner } from '../src/scanner.js';
@@ -28,7 +28,6 @@ import {
   calcPairsSpread,
   calcRBreaker,
   calcRSRS,
-  calcVwapZScore,
   detectMarketRegimeHMM,
   precomputeRSRSSeries,
   splitCompletedBars
@@ -231,6 +230,7 @@ test('HTTP /api/state, plaintext config.json, scan workflow, mail failure backof
   let failSmtp = false;
   let failCollector = false;
   let llmCalls = 0;
+  const targetReviews = [];
   const upBars = makeTrendBars(75, 20, 0.3, 12000);
   const quoteDate = '2026-11-27';
   const quoteObservedAt = Date.parse(`${quoteDate}T14:00:00+08:00`);
@@ -302,8 +302,9 @@ test('HTTP /api/state, plaintext config.json, scan workflow, mail failure backof
         }
       })
     },
-    llmReviewer: async (signal) => {
+    llmReviewer: async (signal, market) => {
       llmCalls++;
+      if (signal.targetKey !== 'MARKET') targetReviews.push({ evidence: signal.levels.reviewEvidence, market });
       return {
         model: 'mock-llm',
         reviewedAt: new Date().toISOString(),
@@ -387,6 +388,13 @@ test('HTTP /api/state, plaintext config.json, scan workflow, mail failure backof
     assert.ok(stockMail, 'expected at least one target email');
     assert.ok(stockMail.html.includes('大盘背景：') && !stockMail.html.includes('undefined'), 'target email must include market summary');
     assert.ok(stockMail.html.includes('AI 二次复核'));
+    assert.ok(targetReviews.length > 0);
+    for (const { evidence, market } of targetReviews) {
+      assert.equal(evidence.volumeRatio, 1.9);
+      assert.equal(evidence.turnoverRate, 2);
+      assert.deepEqual(market, evidence.market);
+      assert.equal(market.quoteObservedAt, quoteObservedAt);
+    }
 
     // 8. Scheduled scan failure inside tick() must NOT throw unhandled rejection (Critical #2 regression)
     failCollector = true;
@@ -441,13 +449,6 @@ test('Tier-1 and Tier-2 short-term mathematical algorithms and adaptive engine w
   const dt = calcDualThrust(bars, bars[bars.length - 1].open, bars[bars.length - 1].close);
   assert.ok(dt && dt.upper > dt.lower);
 
-  const vwapZ = calcVwapZScore({
-    avgPrice: 10.0,
-    lastPrice: 10.3,
-    points: Array.from({ length: 20 }, (_, i) => ({ time: `10${String(i).padStart(2, '0')}`, price: 10 + (i - 10) * 0.01, vwap: 10 }))
-  }, 10.3);
-  assert.ok(vwapZ && vwapZ.zScore > 2 && vwapZ.signal === 'overbought_t_sell');
-
   const ov = calcOvernightIntraday(bars, { prevClose: 10, open: 9.8, price: 10.05, high: 10.1, low: 9.75, volumeRatio: 1.6 });
   assert.equal(ov.signal, 'weak_to_strong');
 
@@ -475,7 +476,7 @@ test('Tier-1 and Tier-2 short-term mathematical algorithms and adaptive engine w
   assert.ok(tSt.score >= 0 && tSt.score <= 100 && tSt.t0Hint && tSt.algorithms.rsrs && tSt.algorithms.kalman);
 });
 
-test('local historical backtester enforces T+1, fees, and compares all 6 strategies including V3 asymmetric_reentry', () => {
+test('local historical backtester enforces T+1 and fees across the three supported strategies', () => {
   const bars = [];
   let price = 20;
   for (let i = 0; i < 220; i++) {
@@ -502,9 +503,9 @@ test('local historical backtester enforces T+1, fees, and compares all 6 strateg
     assert.ok(t.holdDays >= 1, 'T+1 constraint: holdDays must be >= 1');
   }
 
-  const comp = compareAllStrategies({ bars, symbol: { code: '600519', kind: 'stock' }, name: '测试标的' });
-  assert.equal(comp.results.length, 9);
-  assert.ok(comp.results.some(r => r.strategyId === 'market_vp_trend'));
+  const comp = compareAllStrategies({ bars, symbol: { code: '600519', kind: 'stock' }, name: '测试标的',
+    historyEvidence: { marketDailyBars: bars, styleMarketDailyBars: bars } });
+  assert.equal(comp.results.length, 3);
   assert.ok(comp.results.some(r => r.strategyId === 'vp_mean_reversion'));
   assert.ok(comp.results.some(r => r.strategyId === 'asymmetric_reentry'));
   assert.ok(comp.results.some(r => r.strategyId === 'atr_vol_trend'));
@@ -572,13 +573,14 @@ test('regression: HMM separation, splitCompletedBars, pairs NaN guard, high-pric
   assert.ok(compHp.results.every(r => r.sizingMode === 'whole_lot' && r.tradeCount === 0 && !r.openPosition));
 
   // 6. Insufficient bars throws AppError(400), not generic 500 Error
-  assert.throws(() => runBacktest({ bars: sampleBars, symbol: { code: '600519', kind: 'stock' } }), err => err instanceof AppError && err.status === 400);
+  assert.throws(() => runBacktest({ bars: sampleBars, symbol: { code: '600519', kind: 'stock' }, strategyId: 'asymmetric_reentry' }),
+    err => err instanceof AppError && err.status === 400);
 
   // 7. One-word limit-down carries sell order forward instead of silently dropping it
   const limitBars = [];
   for (let i = 0; i < 82; i++) {
     let open = 10, close = 10, high = 10.2, low = 9.8;
-    if (i === 61) { open = 10.1; close = 10.5; high = 10.6; low = 10.0; }       // triggers dual_thrust break_up -> buys on i=62 open (10.5)
+    if (i === 61) { open = 10.1; close = 10.5; high = 10.6; low = 10.0; } // signal day, fill at the next open
     else if (i >= 62 && i <= 65) { open = 10.5; close = 10.4; high = 10.6; low = 10.3; }
     else if (i === 66) { open = 10.3; close = 9.4; high = 10.3; low = 9.3; }   // -10.5% unrealized -> triggers stop-loss sell!
     else if (i === 67) { open = 8.46; close = 8.46; high = 8.46; low = 8.46; } // one-word limit-down (-10%, high==low) -> sell blocked, must carry over!
@@ -589,8 +591,44 @@ test('regression: HMM separation, splitCompletedBars, pairs NaN guard, high-pric
       open, close, high, low, volume: 10000
     });
   }
-  const limRes = runBacktest({ bars: limitBars, symbol: { code: '600000', kind: 'stock' }, strategyId: 'dual_thrust', initialCapital: 100_000 });
+  const limRes = runBacktest({ preparedMarket: prepareExecutionFixture(limitBars, 60, 61),
+    symbol: { code: '600000', kind: 'stock' }, strategyId: 'asymmetric_reentry', initialCapital: 100_000 });
   assert.ok(limRes.trades.some(t => t.reason.includes('跌停顺延') && t.exitDate === limitBars[68].date), 'sell blocked by limit-down must carry over to next tradable day');
+});
+
+test('通知上游回显密钥时，推送响应和通知日志均已脱敏', async t => {
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  const deviceKey = 'fixture-bark_A+B/key';
+  const pass = 'fixture-smtp_A+B/pass';
+  const user = 'sender@example.test';
+  const encodedKey = encodeURIComponent(deviceKey);
+  const encodedPass = Buffer.from(pass).toString('base64');
+  const plainAuth = Buffer.from(`\0${user}\0${pass}`).toString('base64');
+  store.saveSettings({
+    smtp: { enabled: true, host: 'smtp.example.test', user, pass, to: 'receiver@example.test' },
+    push: { bark: { enabled: true, deviceKey, serverUrl: 'https://bark.example.test' } }
+  });
+  const mail = new MailService(store, { createTransport: () => ({ async sendMail() {
+    throw new Error(`SMTP 拒绝 ${pass} ${encodedPass} ${plainAuth}`);
+  } }) });
+  const notifier = new NotificationService(store, mail, { fetchImpl: async (_url, init) => {
+    assert.equal(JSON.parse(init.body).device_key, deviceKey);
+    return Response.json({ code: 400, message: `Bark 拒绝 ${deviceKey} ${encodedKey}` }, { status: 400 });
+  } });
+  await assert.rejects(notifier.testChannel('bark'), { code: 'notify_failed', message: /Bark 拒绝 \[REDACTED\] \[REDACTED\]/ });
+  await assert.rejects(notifier.testChannel('smtp'), { code: 'mail_failed', message: /SMTP 拒绝 \[REDACTED\] \[REDACTED\] \[REDACTED\]/ });
+  const result = await notifier.sendDailyReview({ reviewDate: '2026-12-15', brief: '测试' });
+  assert.deepEqual(result.failed, [
+    'smtp:盘后复盘邮件发送失败：SMTP 拒绝 [REDACTED] [REDACTED] [REDACTED]',
+    'bark:Bark 拒绝 [REDACTED] [REDACTED]'
+  ]);
+  const logs = store.recentEmailLogs();
+  assert.equal(logs.length, 4);
+  assert.ok(logs.every(log => log.error.includes('[REDACTED]')));
+  for (const secret of [deviceKey, encodedKey, pass, encodedPass, plainAuth]) {
+    assert.equal(JSON.stringify(logs).includes(secret), false);
+  }
 });
 
 test('NotificationService dispatches Bark, WxPusher, PushPlus, ServerChan in parallel with partial-failure resilience', async () => {
@@ -834,8 +872,9 @@ test('Position ledger trailing-stop, post-sell dual-path reentry radar, per-targ
     const emptySummary = await post('/api/mail/summary');
     assert.equal(emptySummary.status, 409);
     assert.equal(pushed.length, sentBeforeSummary);
-    assert.ok(state.strategies.target.includes('rsrs'));
-    assert.ok(!state.strategies.global.includes('rsrs'));
+    assert.ok(state.strategies.target.includes('atr_vol_trend'));
+    assert.ok(!state.strategies.global.includes('atr_vol_trend'));
+    assert.ok(!state.strategies.target.includes('rsrs'));
 
     const id = bindRes.data.id;
     const peak = await post('/api/watchlist/position', { id, decisionRevision: posRes.data.decisionRevision, positionStatus: 'holding', peakPrice: 1.8 });
@@ -900,78 +939,26 @@ test('同一标的并发推送只发送一次，发送完成后才判断后续�
   }
 });
 
-test('Multi-timeframe intraday backtester enforces T+1 lock and SQLite minute-bar archive deduplicates cleanly', () => {
-  // 1. parseIntradayBarRow + SQLite archive deduplication
-  const parsed = parseIntradayBarRow(['202611271430', '4.10', '4.15', '4.18', '4.08', '50000']);
-  assert.deepEqual(parsed, { ts: '2026-11-27 14:30', date: '2026-11-27', time: '14:30', open: 4.1, close: 4.15, high: 4.18, low: 4.08, volume: 50000 });
-
-  const store = new FinancialStore(':memory:');
-  const intradayBars = [];
-  const dailyBars = [];
-  let price = 10;
-  const times = ['10:30', '11:30', '14:00', '15:00'];
-  for (let d = 0; d < 75; d++) {
-    const date = new Date(Date.UTC(2026, 0, 1 + d)).toISOString().slice(0, 10);
-    const dayOpen = price;
-    let dayHigh = -Infinity;
-    let dayLow = Infinity;
-    for (let k = 0; k < times.length; k++) {
-      const idx = d * 4 + k;
-      const delta = Math.sin(idx / 7) * 0.18 + 0.012;
-      const open = +price.toFixed(3);
-      const close = +(Math.max(4, price + delta)).toFixed(3);
-      const high = +(Math.max(open, close) + 0.08).toFixed(3);
-      const low = +(Math.min(open, close) - 0.07).toFixed(3);
-      dayHigh = Math.max(dayHigh, high);
-      dayLow = Math.min(dayLow, low);
-      intradayBars.push({ ts: `${date} ${times[k]}`, date, time: times[k], open, close, high, low, volume: 15000 });
-      price = close;
-    }
-    dailyBars.push({ date, open: dayOpen, close: price, high: dayHigh, low: dayLow, volume: 60000 });
-  }
-
-  store.upsertIntradayBars('1.510300', 'm60', intradayBars.slice(0, 150));
-  store.upsertIntradayBars('1.510300', 'm60', intradayBars.slice(100)); // overlapping upsert must dedupe cleanly
-  const restored = store.listIntradayBars('1.510300', 'm60', 1000);
-  assert.equal(restored.length, intradayBars.length);
-  const stats = store.intradayArchiveStats('1.510300', 'm60');
-  assert.equal(stats.count, intradayBars.length);
-  assert.equal(stats.tradingDays, 75);
-
-  const comp = compareIntradayStrategies({
-    intradayBars: restored,
-    dailyBars,
-    symbol: { code: '510300', kind: 'etf' },
-    name: '沪深300ETF',
-    timeframe: 'm60',
-    archiveStats: stats
-  });
-  assert.equal(comp.results.length, 4);
-  assert.ok(comp.bestStrategyId && comp.diagnosis.includes('60分钟K'));
-  for (const r of comp.results) {
-    for (const t of r.trades) {
-      assert.ok(t.exitDay > t.entryDay, `T+1 violation: bought ${t.entryDay}, sold ${t.exitDay}`);
-      assert.ok(t.holdDays >= 1);
-    }
-  }
-  store.close();
-});
-
 test('P1 review regressions: zero open-execution/sizing lookahead, intraday limits, strict OOS holdout, reentry/peak/scorecard/snapshot/sleep guards', async () => {
   // P1 #1: Changing only bar.low on a limit-up open day must NOT flip a blocked buy into an open fill
-  const mkLimitUpDay = (lowVal) => {
+  const mkLimitUpDay = (lowVal, opening) => {
     const arr = [];
     for (let i = 0; i < 80; i++) {
       let open = 10, close = 10, high = 10.2, low = 9.8;
       if (i === 61) { open = 10.1; close = 10.5; high = 10.6; low = 10.0; }
-      else if (i === 62) { open = 11.55; close = 11.55; high = 11.55; low = lowVal; } // +10% limit-up open
+      else if (i === 62) { open = opening; close = 11.55; high = 11.55; low = lowVal; } // +10% limit-up open
       else if (i > 62) { open = 11.55; close = 11.55; high = 11.6; low = 11.5; }
       arr.push({ date: new Date(Date.UTC(2025, 0, 1 + i)).toISOString().slice(0, 10), open, close, high, low, volume: 10000 });
     }
     return arr;
   };
-  const luLocked = runBacktest({ bars: mkLimitUpDay(11.55), symbol: { code: '600000', kind: 'stock' }, strategyId: 'dual_thrust' });
-  const luOpened = runBacktest({ bars: mkLimitUpDay(10.8), symbol: { code: '600000', kind: 'stock' }, strategyId: 'dual_thrust' });
+  const simulateLimitOpen = (low, open) => runBacktest({
+    preparedMarket: prepareExecutionFixture(mkLimitUpDay(low, open), 60, 61),
+    symbol: { code: '600000', kind: 'stock' }, strategyId: 'asymmetric_reentry'
+  });
+  const luLocked = simulateLimitOpen(11.55, 11.55);
+  const luOpened = simulateLimitOpen(10.8, 11.55);
+  assert.equal(simulateLimitOpen(10.8, 11).openPosition?.entryDate, mkLimitUpDay(10.8, 11)[62].date);
   assert.equal(luLocked.openPosition, null);
   assert.equal(luOpened.openPosition, null, 'open fill decision must not depend on post-close intraday low');
 
@@ -989,24 +976,11 @@ test('P1 review regressions: zero open-execution/sizing lookahead, intraday limi
     arr[arr.length - 1] = { ...arr[arr.length - 1], open: lastPrice, close: lastPrice, high: lastPrice, low: lastPrice };
     return arr;
   };
-  const s1 = runBacktest({ bars: mkSizingSeries(12), symbol: { code: '600000', kind: 'stock' }, strategyId: 'rsrs', initialCapital: 100_000 });
-  const s2 = runBacktest({ bars: mkSizingSeries(5000), symbol: { code: '600000', kind: 'stock' }, strategyId: 'rsrs', initialCapital: 100_000 });
-  assert.equal(s1.trades[0]?.netPnl, s2.trades[0]?.netPnl, 'final day price must never alter earlier trade sizing');
-
-  // P1 #4: Intraday backtester blocks buy on limit-up open and carries over sell on limit-down open
-  const intraBars = [];
-  const times = ['10:30', '11:30', '14:00', '15:00'];
-  for (let d = 0; d < 25; d++) {
-    const date = new Date(Date.UTC(2026, 0, 1 + d)).toISOString().slice(0, 10);
-    for (let k = 0; k < 4; k++) {
-      let o = 10, c = 10, h = 10.1, l = 9.9;
-      if (d === 10 && k === 3) { o = 10.1; c = 10.5; h = 10.55; l = 10.05; }
-      else if (d === 11) { o = 11.55; c = 11.55; h = 11.55; l = 11.55; } // limit-up (+10%)
-      intraBars.push({ ts: `${date} ${times[k]}`, date, time: times[k], open: o, close: c, high: h, low: l, volume: 10000 });
-    }
-  }
-  const intraLu = runIntradayBacktest({ intradayBars: intraBars, symbol: { code: '600000', kind: 'stock' }, strategyId: 'mtf_breakout' });
-  assert.equal(intraLu.trades.some(t => t.entryDate.startsWith('2026-01-12')), false, 'intraday must not buy at limit-up open');
+  const s1 = runBacktest({ bars: mkSizingSeries(12), symbol: { code: '600000', kind: 'stock' }, strategyId: 'asymmetric_reentry', initialCapital: 100_000 });
+  const s2 = runBacktest({ bars: mkSizingSeries(5000), symbol: { code: '600000', kind: 'stock' }, strategyId: 'asymmetric_reentry', initialCapital: 100_000 });
+  assert.ok(s1.trades.length && s2.trades.length, 'both price paths must make a real trade');
+  assert.equal(s1.trades[0].shares, s2.trades[0].shares, 'final day price must never alter earlier trade sizing');
+  assert.equal(s1.trades[0].netPnl, s2.trades[0].netPnl, 'final day price must never alter earlier execution');
 
   // P1 #5: Strict hold-out OOS — modifying trailing OOS bars must NOT change bestStrategyId ranking
   const oosBars = mkSizingSeries(15);
@@ -1123,7 +1097,7 @@ test('P1 review regressions: zero open-execution/sizing lookahead, intraday limi
   store.close();
 });
 
-test('P2 review regressions: RSRS 60-window, HMM log-space, DTW non-overlap, kalman_dtw, ADF pairs, quote/threshold/weak-market/notify/cooldown/probe', async () => {
+test('P2 review regressions: RSRS 60-window, HMM log-space, DTW non-overlap, ADF pairs, quote/threshold/weak-market/notify/cooldown/probe', async () => {
   // P2 #13: Non-constant-slope series -> calcRSRS must match precomputeRSRSSeries exactly (both 60 slopes)
   const variedBars = Array.from({ length: 120 }, (_, i) => {
     const low = 10 + Math.sin(i / 3) * 1.4 + i * 0.03;
@@ -1143,11 +1117,6 @@ test('P2 review regressions: RSRS 60-window, HMM log-space, DTW non-overlap, kal
   // P2 #15: DTW requires length >= 2*window + 15 so candidate & T+5 never overlap query window
   assert.equal(calcDTWAnalogues(variedBars.slice(0, 35), 12, 10), null);
 
-  // P2 #16: kalman_dtw must NOT buy when DTW is null
-  const shortUp = rocketBars.slice(0, 30);
-  const kdSig = evaluateStrategySignal('kalman_dtw', shortUp, shortUp.map(b => b.close), false, null, 0, {});
-  assert.equal(kdSig.action, 'hold');
-
   // P2 #17: Pairs spread includes Engle-Granger ADF t-stat and rejects diverging random-walk spread
   const rwTarget = Array.from({ length: 50 }, (_, i) => ({ date: new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10), close: 10 + i * 0.5 }));
   const rwBench = rwTarget.map(({ date }, i) => ({ date, close: 100 + Math.sin(i) }));
@@ -1159,17 +1128,6 @@ test('P2 review regressions: RSRS 60-window, HMM log-space, DTW non-overlap, kal
   const barsToday = [{ date: '2026-11-26', close: 10 }, { date: '2026-11-27', close: 11 }];
   assert.equal(filterCompletedDailyBars(barsToday, Date.parse('2026-11-27T11:00:00+08:00')).length, 1);
   assert.equal(filterCompletedDailyBars(barsToday, Date.parse('2026-11-27T15:10:00+08:00')).length, 2);
-
-  // P2 #21: Index intraday backtest uses stampDutyRate = 0 and fractionalSizing = true
-  const idxIntra = Array.from({ length: 60 }, (_, i) => {
-    const d = new Date(Date.UTC(2026, 0, 1 + Math.floor(i / 4))).toISOString().slice(0, 10);
-    const t = ['10:30', '11:30', '14:00', '15:00'][i % 4];
-    const p = 3200 + Math.sin(i / 5) * 40;
-    return { ts: `${d} ${t}`, date: d, time: t, open: p, close: p + 2, high: p + 5, low: p - 5, volume: 1e6 };
-  });
-  const idxComp = compareIntradayStrategies({ intradayBars: idxIntra, symbol: { code: '000001', kind: 'index' }, name: '上证指数' });
-  assert.equal(idxComp.costs.stampDutyRate, 0);
-  assert.equal(idxComp.results[0].fractionalSizing, true);
 
   // P2 #23: Invalid empty Tencent quote payload returns null (triggers Eastmoney fallback)
   assert.equal(parseTencentQuotePayload('~~~~~', ''), null);
@@ -1295,17 +1253,16 @@ test('Round-2 regressions: exchange limits, price, scorecard and API', async () 
   });
   flatBars[flatBars.length - 1] = { ...flatBars[flatBars.length - 1], open: 19.32, close: 19.28, high: 19.36, low: 19.10 };
   const rsrsVal = calcRSRS(flatBars, 18, 60);
-  assert.equal(evaluateStrategySignal('rsrs', flatBars, flatBars.map(b => b.close), false, rsrsVal, 0, {}).action, 'hold');
-  const boundRsrsHold = analyzeTarget({
+  assert.equal(evaluateStrategySignal('asymmetric_reentry', flatBars, flatBars.map(b => b.close), false, rsrsVal, 0, {}).action, 'hold');
+  const boundHold = analyzeTarget({
     capturedAt: '2026-11-27T14:30:00+08:00',
-    watchItem: { secid: '1.510300', code: '510300', name: '沪深300ETF', kind: 'etf', preferredStrategy: 'rsrs', positionStatus: 'sold_watch', lastSellPrice: 20.0 },
+    watchItem: { secid: '1.510300', code: '510300', name: '沪深300ETF', kind: 'etf', preferredStrategy: 'vp_mean_reversion', positionStatus: 'sold_watch', lastSellPrice: 20.0 },
     quote: { name: '沪深300ETF', price: 19.28, high: 19.36, low: 19.10, pctChange: -0.2, quoteDate: '2026-11-27' },
     dailyKline: flatBars,
-    min30Kline: [],
-    trends: null,
+    volumePriceDailyKline: flatBars,
     announcements: []
   }, { score: 55, action: 'hold', pctChange: 0 }, DEFAULT_SETTINGS);
-  assert.equal(boundRsrsHold.action, 'hold', 'bound rsrs strategy returning hold must not be overridden by generic dip_reentry');
+  assert.equal(boundHold.action, 'hold', 'bound strategy returning hold must not be overridden by generic dip_reentry');
 
   // 5. Weekday pre-open (09:10) Scorecard maps base day to previous Friday so Monday (+10%) is T+1, and forceRecalc overwrites stale error
   const scStore = new FinancialStore(':memory:');
@@ -1325,21 +1282,6 @@ test('Round-2 regressions: exchange limits, price, scorecard and API', async () 
   assert.equal(findCompletedBaseTradingDayIndex(preBars, '2026-11-23T09:10:00+08:00'), 0);
   const fixedSc = await evaluateSignalScorecard(scStore, { async collectDailyKline() { return preBars; } }, { nowMs: Date.parse('2026-11-24T15:10:00+08:00'), forceRecalc: true });
   assert.equal(fixedSc.buyStats.d1.avgReturn, 10, 'forceRecalc must repair stale +5% to true Monday T+1 +10%');
-
-  // 6. Intraday archive with 50 old bars + 20 new bars separated by 15-day gap must NOT cross gap
-  const gapBars = [];
-  const tSlots = ['10:30', '11:30', '14:00', '15:00'];
-  for (let i = 0; i < 50; i++) {
-    const d = new Date(Date.UTC(2026, 0, 1 + Math.floor(i / 4))).toISOString().slice(0, 10);
-    gapBars.push({ ts: `${d} ${tSlots[i % 4]}`, date: d, time: tSlots[i % 4], open: 10, close: 10.05, high: 10.1, low: 9.95, volume: 1000 });
-  }
-  for (let i = 0; i < 20; i++) {
-    const d = new Date(Date.UTC(2026, 1, 10 + Math.floor(i / 4))).toISOString().slice(0, 10); // >25 calendar days later
-    gapBars.push({ ts: `${d} ${tSlots[i % 4]}`, date: d, time: tSlots[i % 4], open: 12, close: 12.05, high: 12.1, low: 11.95, volume: 1000 });
-  }
-  const gapComp = compareIntradayStrategies({ intradayBars: gapBars, symbol: { code: '510300', kind: 'etf' }, name: '断层测试' });
-  assert.equal(gapComp.period.barCount, 50 - 30, 'must select single contiguous 50-bar segment and never cross gap into 20-bar segment');
-  assert.ok(gapComp.diagnosis.includes('严禁跨缺口拼接'));
 
   // 7. RSRS with constant lows in final 18 bars returns null in BOTH calcRSRS and precomputeRSRSSeries
   const constLowBars = Array.from({ length: 90 }, (_, i) => {
@@ -1420,7 +1362,6 @@ test('Round-3 regressions: limits, bound stop-loss, holiday recovery, AI, scorec
     normQfq.push({ date: d, open: o, close: c, high: h, low: l, volume: 10000 });
     normRaw.push({ date: d, open: o, close: c, high: h, low: l, volume: 10000 });
   }
-  // Intraday ex-dividend day: day 15 prev raw close 11.75 -> day 16 opens at 9.40 while qfq daily open gap is 0%
   // 4. Bound mean_reversion holding without manual stopLossPrice triggers automatic ATR/6.5% stop-loss (10 -> 9.30 = -7%)
   const mrBars = Array.from({ length: 75 }, (_, i) => {
     const c = +(10 + (i % 3) * 0.02).toFixed(3);
@@ -1429,7 +1370,7 @@ test('Round-3 regressions: limits, bound stop-loss, holiday recovery, AI, scorec
   mrBars[mrBars.length - 1] = { ...mrBars[mrBars.length - 1], open: 9.4, close: 9.3, high: 9.45, low: 9.25 };
   const mrStop = analyzeTarget({
     capturedAt: '2026-11-27T14:30:00+08:00',
-    watchItem: { secid: '1.600000', code: '600000', name: '止损同步测试', kind: 'stock', preferredStrategy: 'mean_reversion', positionStatus: 'holding', costPrice: 10.0, peakPrice: 10.0, positionOpenedAt: '2026-11-25T10:00:00+08:00' },
+    watchItem: { secid: '1.600000', code: '600000', name: '止损同步测试', kind: 'stock', preferredStrategy: 'asymmetric_reentry', positionStatus: 'holding', costPrice: 10.0, peakPrice: 10.0, positionOpenedAt: '2026-11-25T10:00:00+08:00' },
     quote: { name: '止损同步测试', price: 9.3, high: 9.45, low: 9.25, pctChange: -3.0, quoteDate: '2026-11-27' },
     dailyKline: mrBars,
     min30Kline: [],
@@ -1524,20 +1465,6 @@ test('Round-3 regressions: limits, bound stop-loss, holiday recovery, AI, scorec
   assert.equal(afterShort.evalRet3d, 6, 'existing T+3 must NOT be wiped to null when upstream stops at T+1');
   assert.equal(afterShort.evalRet5d, 9, 'existing T+5 must NOT be wiped to null when upstream stops at T+1');
 
-  // 8. Intraday 5-weekday outage gap (e.g. missing Mon-Fri = 5 weekdays) MUST split and report gap notice
-  const wkGapBars = [];
-  const slots = ['10:30', '11:30', '14:00', '15:00'];
-  // 13 weekdays (52 bars) in Jan 2026: Jan 5..9, 12..16, 19..21
-  const seg1Dates = ['2026-01-05','2026-01-06','2026-01-07','2026-01-08','2026-01-09','2026-01-12','2026-01-13','2026-01-14','2026-01-15','2026-01-16','2026-01-19','2026-01-20','2026-01-21'];
-  // Skip 5 weekdays (Jan 22, 23, 26, 27, 28) -> resume Jan 29..30, Feb 2..6 (28 bars)
-  const seg2Dates = ['2026-01-29','2026-01-30','2026-02-02','2026-02-03','2026-02-04','2026-02-05','2026-02-06'];
-  for (const d of [...seg1Dates, ...seg2Dates]) {
-    for (const tm of slots) wkGapBars.push({ ts: `${d} ${tm}`, date: d, time: tm, open: 10, close: 10.02, high: 10.05, low: 9.98, volume: 1000 });
-  }
-  const wkRes = compareIntradayStrategies({ intradayBars: wkGapBars, symbol: { code: '510300', kind: 'etf' }, name: '5工作日缺口测试' });
-  assert.equal(wkRes.period.barCount, seg1Dates.length * 4 - 30, '5-weekday outage must split segments and never stitch across gap');
-  assert.ok(wkRes.diagnosis.includes('严禁跨缺口拼接'));
-
   // 9. No-intercept second-stage Engle-Granger ADF matches statsmodels coint (maxlag=0, regression='n')
   // Construct 45-point stationary cointegrated pair with monotonic AR(1) mean-reversion (phi = 0.45 -> gamma ≈ -0.55)
   const cointBench = [];
@@ -1606,7 +1533,7 @@ test('Round-4 regressions: AI pinning, bound stop-loss, gaps, Scorecard and cost
   // 4. P1 #4: Bound strategy automatic 6.5% default stop-loss MUST still trigger when dailyKline fetch fails ([])
   const emptyKStop = analyzeTarget({
     capturedAt: '2026-11-27T14:30:00+08:00',
-    watchItem: { secid: '1.600000', code: '600000', name: '空日K止损测试', kind: 'stock', preferredStrategy: 'mean_reversion', positionStatus: 'holding', costPrice: 10.0, peakPrice: 10.0, positionOpenedAt: '2026-11-25T10:00:00+08:00' },
+    watchItem: { secid: '1.600000', code: '600000', name: '空日K止损测试', kind: 'stock', preferredStrategy: 'asymmetric_reentry', positionStatus: 'holding', costPrice: 10.0, peakPrice: 10.0, positionOpenedAt: '2026-11-25T10:00:00+08:00' },
     quote: { name: '空日K止损测试', price: 9.3, high: 9.45, low: 9.25, pctChange: -3.0, quoteDate: '2026-11-27' },
     dailyKline: [],
     min30Kline: [],
@@ -1615,22 +1542,6 @@ test('Round-4 regressions: AI pinning, bound stop-loss, gaps, Scorecard and cost
   }, { score: 50, action: 'hold', pctChange: 0 }, DEFAULT_SETTINGS);
   assert.equal(emptyKStop.action, 'sell', 'bound strategy default 6.5% stop-loss must trigger at -7% even when dailyKline is []');
   assert.ok(emptyKStop.reasons.some(r => r.includes('绑定策略动态止损')));
-
-  // 5. P2 #5: Intraday archive 5-weekday gap in Jan MUST still be split even when dailyBars starts in March
-  const slots = ['10:30', '11:30', '14:00', '15:00'];
-  const janSeg1 = ['2026-01-05','2026-01-06','2026-01-07','2026-01-08','2026-01-09','2026-01-12','2026-01-13','2026-01-14','2026-01-15','2026-01-16','2026-01-19','2026-01-20','2026-01-21'];
-  const janSeg2 = ['2026-01-29','2026-01-30','2026-02-02','2026-02-03','2026-02-04','2026-02-05','2026-02-06'];
-  const janIntra = [];
-  for (const d of [...janSeg1, ...janSeg2]) {
-    for (const tm of slots) janIntra.push({ ts: `${d} ${tm}`, date: d, time: tm, open: 10, close: 10.02, high: 10.05, low: 9.98, volume: 1000 });
-  }
-  const marchDaily = Array.from({ length: 22 }, (_, i) => {
-    const d = new Date(Date.UTC(2026, 2, 2 + i)).toISOString().slice(0, 10);
-    return { date: d, open: 10, close: 10.05, high: 10.1, low: 9.95, volume: 10000 };
-  });
-  const janGapRes = compareIntradayStrategies({ intradayBars: janIntra, dailyBars: marchDaily, symbol: { code: '510300', kind: 'etf' }, name: '早于日K覆盖缺口测试' });
-  assert.equal(janGapRes.period.barCount, janSeg1.length * 4 - 30, 'gap earlier than dailyBars range must still be split');
-  assert.ok(janGapRes.diagnosis.includes('严禁跨缺口拼接'));
 
   // 6. P2 #6: Scorecard forceRecalc=true includes old evaluated signals even when 505 newer unevaluated signals exist
   const oldEval = r4Store.saveSignalHistory({
@@ -1659,24 +1570,24 @@ test('Round-4 regressions: AI pinning, bound stop-loss, gaps, Scorecard and cost
 });
 
 test('Round-5 regressions: errors, minute gaps, push version pinning and null cost', async () => {
-  // 1. P1 #1: Bound RSRS with empty dailyKline & low buyThreshold=55 must NOT fall back to generic buy; scanner records dailyKline failure
+  // 1. P1 #1: Bound strategy with empty dailyKline & low buyThreshold=55 must NOT fall back to generic buy; scanner records dailyKline failure
   const emptyBuyRes = analyzeTarget({
     capturedAt: '2026-11-27T14:30:00+08:00',
-    watchItem: { secid: '1.600000', code: '600000', name: '缺数RSRS测试', kind: 'stock', preferredStrategy: 'rsrs', positionStatus: 'flat' },
-    quote: { name: '缺数RSRS测试', price: 10.5, high: 10.6, low: 10.0, pctChange: 4.5, volumeRatio: 2.5, mainNetInflow: 5e8, mainNetRatio: 15, peDynamic: 12, quoteDate: '2026-11-27' },
+    watchItem: { secid: '1.600000', code: '600000', name: '缺少日线测试', kind: 'stock', preferredStrategy: 'asymmetric_reentry', positionStatus: 'flat' },
+    quote: { name: '缺少日线测试', price: 10.5, high: 10.6, low: 10.0, pctChange: 4.5, volumeRatio: 2.5, mainNetInflow: 5e8, mainNetRatio: 15, peDynamic: 12, quoteDate: '2026-11-27' },
     dailyKline: [],
     dailyKlineError: '日K响应异常（主备接口均未返回有效数据）',
     min30Kline: [],
     trends: { lastPrice: 10.5, avgPrice: 10.2, aboveAvgRatio: 90 },
     announcements: []
   }, { score: 80, action: 'strong_buy', pctChange: 2.0 }, { ...DEFAULT_SETTINGS, buyThreshold: 55, strongBuyThreshold: 75 });
-  assert.equal(emptyBuyRes.action, 'hold', 'bound RSRS must stay hold when dailyKline is empty even with buyThreshold=55');
+  assert.equal(emptyBuyRes.action, 'hold', 'bound strategy must stay hold when dailyKline is empty even with buyThreshold=55');
   assert.ok(emptyBuyRes.score < 55, `score must be capped below buyThreshold 55, got ${emptyBuyRes.score}`);
   assert.ok(emptyBuyRes.risks.some(r => r.includes('日K采集失败')), 'must record dailyKlineError in risks');
   assert.ok(emptyBuyRes.risks.some(r => r.includes('暂停绑定策略')), 'must record bound strategy pause in risks');
 
   const r5Store = new FinancialStore(':memory:');
-  r5Store.saveWatchItem({ code: '600000', market: 'SH', secid: '1.600000', tencentCode: 'sh600000', name: '浦发银行', kind: 'stock', preferredStrategy: 'rsrs', enabled: true });
+  r5Store.saveWatchItem({ code: '600000', market: 'SH', secid: '1.600000', tencentCode: 'sh600000', name: '浦发银行', kind: 'stock', preferredStrategy: 'asymmetric_reentry', enabled: true });
   const fakeSb = { isManualOpen: () => false, isBusy: () => false, async sleepResident() { return true; } };
   const errCollector = {
     now: () => Date.parse('2026-11-27T14:00:00+08:00'),
@@ -1703,29 +1614,6 @@ test('Round-5 regressions: errors, minute gaps, push version pinning and null co
   const errScanner = new MarketScanner(r5Store, fakeSb, errCollector, { enabledChannels: () => [], async sendSignal() { return { sent: false }; } });
   const scanOut = await errScanner.scanNow({ trigger: 'manual' });
   assert.ok(scanOut.errors.some(e => e.error.includes('日K采集失败')), 'scan results.errors must record dailyKline fetch failures');
-
-  // 5. P2 #5: Missing single intraday bar (10:30 -> 14:00 missing 11:30 in m60) detected as gap & cancels pending order
-  assert.equal(isIntradayBarGap({ date: '2026-01-10', time: '10:30' }, { date: '2026-01-10', time: '14:00' }, 'm60'), true);
-  assert.equal(isIntradayBarGap({ date: '2026-01-10', time: '11:30' }, { date: '2026-01-10', time: '14:00' }, 'm60'), false);
-  const m60Slots = ['10:30', '11:30', '14:00', '15:00'];
-  const missingBarSeries = [];
-  for (let d = 0; d < 20; d++) {
-    const date = new Date(Date.UTC(2026, 0, 5 + d)).toISOString().slice(0, 10);
-    const wd = new Date(Date.UTC(2026, 0, 5 + d)).getUTCDay();
-    if (wd === 0 || wd === 6) continue;
-    for (const tm of m60Slots) {
-      // Drop 11:30 on 2026-01-22 (inside active region after warmup)
-      if (date === '2026-01-22' && tm === '11:30') continue;
-      const p = +(10 + d * 0.05 + (tm === '10:30' && date === '2026-01-22' ? 0.6 : 0)).toFixed(2);
-      missingBarSeries.push({ ts: `${date} ${tm}`, date, time: tm, open: p, close: +(p + 0.03).toFixed(2), high: +(p + 0.08).toFixed(2), low: +(p - 0.03).toFixed(2), volume: 2000 });
-    }
-  }
-  const directMissingRes = runIntradayBacktest({ intradayBars: missingBarSeries, symbol: { code: '510300', kind: 'etf' }, timeframe: 'm60', strategyId: 'mtf_breakout' });
-  assert.ok(directMissingRes.gapCount >= 1, 'direct intraday backtest must detect missing 11:30 bar');
-  assert.ok(directMissingRes.gapNotice.includes('数据断层'));
-  assert.ok(directMissingRes.trades.every(t => t.entryDate !== '2026-01-22 14:00'), 'order from 10:30 must NOT execute across missing 11:30 bar at 14:00');
-  const compMissingRes = compareIntradayStrategies({ intradayBars: missingBarSeries, symbol: { code: '510300', kind: 'etf' }, timeframe: 'm60', name: '日内缺根测试' });
-  assert.ok(compMissingRes.diagnosis.includes('严禁跨缺口拼接'), 'compareIntradayStrategies must split and warn on missing intraday bar');
 
   // 6. P2 #6: Push notification pins original 11元 BUY to history BEFORE async send so concurrent 9元 SELL overwrite never loses push status
   const pushItem = r5Store.saveWatchItem({ ...normalizeSymbol('sh603000'), name: '推送锁版测试' });
@@ -1836,6 +1724,7 @@ test('real Chrome browser sandbox probes live Eastmoney+Tencent data and runs re
     assert.equal(probe.ok, true);
     assert.match(probe.detail, /上证指数/);
 
+    const scanSession = getMarketSession();
     const scanRes = await fetch(`${app.origin}/api/scan/now`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${session}`, Origin: app.origin, 'Content-Type': 'application/json' },
@@ -1844,7 +1733,13 @@ test('real Chrome browser sandbox probes live Eastmoney+Tencent data and runs re
     const scan = await scanRes.json();
     assert.equal(scanRes.status, 200, JSON.stringify(scan));
     assert.ok(scan.market && scan.market.summary && scan.market.shortTerm?.regime);
-    assert.ok(scan.targets.length >= 1 && scan.targets[0].shortTerm?.algorithms?.rsrs);
+    assert.ok(scan.targets.length >= 1);
+    if ((scanSession.isPreOpen || getMarketSession().isPreOpen) && scan.market.levels?.quoteTradePending) {
+      const pending = scan.targets.filter(target => target.levels?.quoteTradePending);
+      assert.ok(pending.length > 0 && pending.every(target => target.action === 'hold' && !target.shortTerm));
+    } else {
+      assert.ok(scan.targets.some(target => target.shortTerm?.algorithms?.rsrs));
+    }
 
     // 实际可回测区间由行情和除权证据决定，返回预热后的天数与覆盖诊断。
     const btRes = await fetch(`${app.origin}/api/backtest/run`, {
@@ -1866,19 +1761,25 @@ test('real Chrome browser sandbox probes live Eastmoney+Tencent data and runs re
         body: JSON.stringify({ code: '510300', timeframe, initialCapital: 100000 })
       });
       const backtest = await res.json();
-      assert.equal(res.status, 409, JSON.stringify(backtest));
-      assert.equal(backtest.code, 'minute_prices_disabled');
+      assert.equal(res.status, 400, JSON.stringify(backtest));
+      assert.equal(backtest.code, 'invalid_request');
     }
 
-    // Live 18-ETF Sector Rotation Radar
+    // 集合竞价尚未成交时，轮动雷达应明确暂停。
     const radarRes = await fetch(`${app.origin}/api/radar/scan`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${session}`, Origin: app.origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
     const radar = await radarRes.json();
-    assert.equal(radarRes.status, 200, JSON.stringify(radar));
-    assert.ok(radar.scannedCount >= 15, `expected >= 15 ETFs scanned, got ${radar.scannedCount}`);
+    const radarSession = getMarketSession();
+    if (radarSession.isPreOpen && radarSession.time.minutesOfDay < 565 && scan.market.levels?.quoteTradePending) {
+      assert.equal(radarRes.status, 502, JSON.stringify(radar));
+      assert.equal(radar.code, 'data_unavailable');
+    } else {
+      assert.equal(radarRes.status, 200, JSON.stringify(radar));
+      assert.ok(radar.scannedCount >= 15, `expected >= 15 ETFs scanned, got ${radar.scannedCount}`);
+    }
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

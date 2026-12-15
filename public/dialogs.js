@@ -9,8 +9,15 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     editor.showModal();
   };
 
-  /** 只追踪自动预填，用户主动输入的成交价可以独立于实时行情登记。 */
+  /** 刷新保护线和自动预填行情，保留用户手动填写的成交价。 */
   function checkPositionPrefill(health) {
+    const protection = editorFields.querySelector('[data-chandelier-watch-id]');
+    if (protection) {
+      const watchlist = health ? health.watchlist : state.data?.watchlist;
+      const holding = watchlist?.find(item => item.id === protection.dataset.chandelierWatchId);
+      const signal = health && holding ? currentWatchSignal(holding, health.latestSignals[holding.secid]) : null;
+      protection.innerHTML = holding ? renderChandelierRisk(holding, signal, { offline: !health }) : '';
+    }
     const prefill = positionPrefill;
     if (!prefill?.field.isConnected) return true;
     const { item, quote, field } = prefill;
@@ -63,7 +70,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
             ${state.data.strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>${esc(strategyLabel(id))}</option>`).join('')}
           </select>
         </label>
-        <label class="full" data-watch-field="benchmark">风格基准指数（专供第 9 套 ATR 波动吊灯策略，原 8 套不受影响）
+        <label class="full" data-watch-field="benchmark">风格基准指数（用于 ATR 波动率定仓与吊灯止盈）
           <select name="benchmarkCode">
             ${benchCodes.map(code => `<option value="${esc(code)}" ${curBench === code ? 'selected' : ''}>${esc(benchLabels[code] || code)}</option>`).join('')}
           </select>
@@ -111,7 +118,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         if (!code) return;
         try {
           lookupBtn.disabled = true;
-          const info = await api('/api/watchlist/lookup', { code });
+          const info = await api.lookupSymbol({ code });
           if (!lookupIsActive(code)) return;
           nameField.value = info.name;
           notify(`已识别：${info.name}（现价 ${fmtPrice(info.price)}）`);
@@ -129,7 +136,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       const f = editorForm.elements;
       const pos = f.positionStatus.value;
       const optionalNumber = field => field.value === '' ? null : Number(field.value);
-      await api('/api/watchlist/save', {
+      await api.saveWatchItem({
         id: item?.id,
         decisionRevision: item?.decisionRevision,
         code: f.code.value.trim(),
@@ -180,7 +187,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       <div class="field-grid">
         ${needsBasisConfirmation ? '<p class="hint full">请填写实际持仓股数和成本，再勾选确认当前持仓基准。</p>' : ''}
         <label>买入成交价（元）<input name="costPrice" type="number" step="0.001" ${needsBasisConfirmation ? 'required' : alreadyHolding ? 'placeholder="留空保持未设置"' : 'required'} value="${needsBasisConfirmation ? '' : defaultPrice}"></label>
-        ${alreadyHolding && item.preferredStrategy === 'atr_vol_trend' ? '<div class="full">' + renderChandelierRisk(item, quote) + '</div>' : ''}
+        ${alreadyHolding && usesChandelier ? `<div class="full" data-chandelier-watch-id="${esc(item.id)}">${renderChandelierRisk(item, quote, { offline: state.offline })}</div>` : ''}
         <label>持仓股数${needsBasisConfirmation ? '' : '（选填）'}<input name="holdingShares" type="number" min="${needsBasisConfirmation ? 1 : 0}" step="1" ${needsBasisConfirmation ? 'required' : ''} value="${alreadyHolding && !needsBasisConfirmation ? item.holdingShares ?? '' : ''}"></label>
         <label class="check full"><input name="trimmedOnce" type="checkbox" ${item.positionStatus === 'holding' && item.trimmedOnce ? 'checked' : ''}> 已执行过一次减半止盈（保留底仓）</label>
         ${alreadyHolding ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 确认当前持仓基准，重新计算保护线，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
@@ -207,7 +214,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       const f = editorForm.elements;
       if (firstPosition) {
         const holdingShares = Number(f.holdingShares.value);
-        await api('/api/watchlist/open-position', {
+        await api.openPosition({
           id: item.id,
           decisionRevision: item.decisionRevision,
           costPrice: Number(f.costPrice.value),
@@ -223,7 +230,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         const trimmedOnce = Boolean(f.trimmedOnce.checked);
         const confirmCurrentBasis = Boolean(f.confirmCurrentBasis?.checked);
         if (needsBasisConfirmation && !confirmCurrentBasis) throw new Error('请勾选确认当前持仓基准');
-        await api('/api/watchlist/position', {
+        await api.updatePosition({
           id: item.id,
           decisionRevision: item.decisionRevision,
           positionStatus: 'holding',
@@ -238,7 +245,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         notify(`已更新持仓 ${item.name}（${costPrice != null ? `成本 ${costPrice}` : '未设成本'}${trimmedOnce ? '，已减半留底仓' : ''}）`);
       } else {
         const lastSellPrice = Number(f.lastSellPrice.value);
-        await api('/api/watchlist/position', {
+        await api.updatePosition({
           id: item.id,
           decisionRevision: item.decisionRevision,
           positionStatus: 'sold_watch',
@@ -289,7 +296,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       const expression = cronInput.value.trim();
       const isCurrent = () => editor.open && previewBox.isConnected && sequence === previewSequence;
       try {
-        const res = await api('/api/cron/preview', { expression, count: 3 });
+        const res = await api.previewCron({ expression, count: 3 });
         if (!isCurrent()) return;
         previewBox.textContent = `下次触发预览：${res.times.map(t => fmtTime(t)).join(' / ')}`;
       } catch (err) {
@@ -306,7 +313,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
 
     state.dialogSubmit = async () => {
       const f = editorForm.elements;
-      await api('/api/plans/save', {
+      await api.savePlan({
         id: plan?.id,
         label: f.label.value.trim(),
         cronExpression: f.cronExpression.value.trim(),

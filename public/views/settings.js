@@ -4,7 +4,7 @@ import { channelLabel, esc } from '../format.js';
 export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   const s = state.data.settings;
   const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
-  const dr = s.dailyReview || { enabled: false, scheduleTime: '15:30', cliPath: 'agy', model: '', effort: 'medium', allowWebSearch: true, timeoutSeconds: 180, autoPush: true };
+  const dr = s.dailyReview || {};
   state.settingsDirty = false;
   workspace.innerHTML = `
     <div class="page-heading sticky-heading">
@@ -183,9 +183,9 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       </section>
 
       <section class="section">
-        <div class="section-header"><h2>可选大模型（AI 二次复核）</h2></div>
+        <div class="section-header"><h2>AI 接口与信号复核</h2></div>
         <div class="section-body field-grid">
-          <label class="check full"><input name="llm.enabled" type="checkbox" ${s.llm.enabled ? 'checked' : ''}> 启用 OpenAI 兼容大模型二次复核</label>
+          <label class="check full"><input name="llm.enabled" type="checkbox" ${s.llm.enabled ? 'checked' : ''}> 启用信号的 AI 二次复核</label>
           <label class="check full"><input name="llm.triggerOnAlert" type="checkbox" ${s.llm.triggerOnAlert ? 'checked' : ''}> 触发买卖提醒推送前自动调用 AI 附带研判意见</label>
           <label class="full">API Base URL
             <input name="llm.baseUrl" value="${esc(s.llm.baseUrl)}" placeholder="https://api.deepseek.com/v1">
@@ -199,34 +199,24 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       <section class="section col-span-all">
         <div class="section-header">
           <div>
-            <h2>本地 AI 盘后复盘（独立调用本机 <code>agy</code> CLI）</h2>
-            <p>交易日定时先全量扫盘，再按日期目录导出 <code>snapshot.json</code> 并独立调用本地 <code>agy</code> CLI（允许联网消息面），复盘落盘至本地并推送简报，与主程序及盘中 API 完全隔离</p>
+            <h2>AI 盘后复盘（本地归档）</h2>
+            <p>使用上方的 OpenAI 兼容接口生成复盘。报告保存在本机。</p>
           </div>
-          <button type="button" class="small" id="btn-test-daily-cli">测试 agy 环境</button>
+          <button type="button" class="small" id="btn-test-daily-ai">测试 AI 复盘连通性</button>
         </div>
         <div class="section-body field-grid">
+          ${state.data.dailyReview?.aiConfigured === false ? '<p class="hint full" role="status">尚未配置 AI API，请先填写接口地址、模型与 API Key。</p>' : ''}
           <label class="check full"><input name="dailyReview.enabled" type="checkbox" ${dr.enabled ? 'checked' : ''}> 启用交易日定时自动复盘（错过定时窗口不自动补跑，可随时手动触发）</label>
           <label>每日触发时间（北京时间 HH:MM）
             <input name="dailyReview.scheduleTime" value="${esc(dr.scheduleTime || '15:30')}" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" placeholder="15:30">
           </label>
-          <label>本地 CLI 命令或路径
-            <input name="dailyReview.cliPath" value="${esc(dr.cliPath || 'agy')}" placeholder="agy">
-            ${dr.cliPathError ? `<span class="hint down">${esc(dr.cliPathError)}</span>` : ''}
+          <label>超时秒数（30~300）
+            <input name="dailyReview.timeoutSeconds" type="number" min="30" max="300" value="${dr.timeoutSeconds ?? 120}">
           </label>
-          <label>推理强度
-            <select name="dailyReview.effort">
-              <option value="low" ${dr.effort === 'low' ? 'selected' : ''}>低（最快）</option>
-              <option value="medium" ${(dr.effort || 'medium') === 'medium' ? 'selected' : ''}>中（推荐）</option>
-              <option value="high" ${dr.effort === 'high' ? 'selected' : ''}>高（更深入，耗时较长）</option>
-            </select>
+          <label class="full">复盘专用模型（留空复用上方模型）
+            <input name="dailyReview.model" value="${esc(dr.model || '')}">
           </label>
-          <label>超时秒数（30~600）
-            <input name="dailyReview.timeoutSeconds" type="number" min="30" max="600" value="${dr.timeoutSeconds ?? 180}">
-          </label>
-          <label class="full">可选模型名称（留空使用 agy 默认模型）
-            <input name="dailyReview.model" value="${esc(dr.model || '')}" placeholder="留空走 CLI 默认模型">
-          </label>
-          <label class="check full"><input name="dailyReview.allowWebSearch" type="checkbox" ${dr.allowWebSearch !== false ? 'checked' : ''}> 允许 agy 联网检索当日板块催化与新闻（所有价格与持仓仍以本地 snapshot.json 为准）</label>
+          <label class="check full"><input name="dailyReview.hideExactAmounts" type="checkbox" ${dr.includeExactAmounts !== true ? 'checked' : ''}> 向 AI 隐藏精确持仓金额和股数，并省略上一份复盘</label>
           <label class="check full"><input name="dailyReview.autoPush" type="checkbox" ${dr.autoPush !== false ? 'checked' : ''}> 复盘完毕后自动向已启用通道推送简报与归档路径</label>
         </div>
       </section>
@@ -312,11 +302,9 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
     dailyReview: {
       enabled: form.elements['dailyReview.enabled'].checked,
       scheduleTime: form.elements['dailyReview.scheduleTime'].value.trim() || '15:30',
-      cliPath: form.elements['dailyReview.cliPath'].value.trim() || 'agy',
       model: form.elements['dailyReview.model'].value.trim(),
-      effort: form.elements['dailyReview.effort'].value,
       timeoutSeconds: Number(form.elements['dailyReview.timeoutSeconds'].value),
-      allowWebSearch: form.elements['dailyReview.allowWebSearch'].checked,
+      includeExactAmounts: !form.elements['dailyReview.hideExactAmounts'].checked,
       autoPush: form.elements['dailyReview.autoPush'].checked
     }
   });
@@ -334,23 +322,25 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   saveBtn.onclick = async () => {
     if (!form.reportValidity()) return;
     const submittedRevision = state.settingsEditRevision;
-    const ok = await runAction('/api/settings/save', collectSettings(), '系统设置已保存', { button: saveBtn, busyText: '保存中…' });
+    const ok = await runAction('saveSettings', collectSettings(), '系统设置已保存', { button: saveBtn, busyText: '保存中…' });
     if (ok && form.isConnected && submittedRevision === state.settingsEditRevision) {
       state.settingsDirty = false;
       if (dirtyTag) dirtyTag.hidden = true;
     }
   };
-  const testCliBtn = document.getElementById('btn-test-daily-cli');
-  if (testCliBtn) {
-    testCliBtn.onclick = () => runAction('/api/review/daily/test', { cliPath: form.elements['dailyReview.cliPath'].value.trim() || 'agy' }, res => `本机 CLI 可用：${res?.cliPath || 'agy'}（支持结构化 JSON 输出）`, { refreshAfter: false, button: testCliBtn, busyText: '检测中…' });
-  }
+  const testAiBtn = document.getElementById('btn-test-daily-ai');
+  testAiBtn.onclick = () => {
+    const { llm, dailyReview } = collectSettings();
+    return runAction('testReviewAi', { llm, model: dailyReview.model }, res => `AI 接口已连通 · ${res.model}`,
+      { refreshAfter: false, button: testAiBtn, busyText: '检测中…' });
+  };
   const testMailBtn = document.getElementById('btn-test-mail');
-  testMailBtn.onclick = () => runAction('/api/mail/test', { smtp: collectSettings().smtp }, '测试邮件已发送，请查收收件箱', { refreshAfter: false, button: testMailBtn, busyText: '发送中…' });
+  testMailBtn.onclick = () => runAction('testMail', { smtp: collectSettings().smtp }, '测试邮件已发送，请查收收件箱', { refreshAfter: false, button: testMailBtn, busyText: '发送中…' });
   workspace.querySelectorAll('[data-test-push]').forEach(btn => {
     btn.onclick = () => {
       const ch = btn.dataset.testPush;
       const cfg = collectSettings().push[ch];
-      runAction('/api/push/test', { channel: ch, config: cfg }, `${channelLabel(ch)} 测试推送已发送，请查看手机通知`, { refreshAfter: false, button: btn, busyText: '发送中…' });
+      runAction('testPush', { channel: ch, config: cfg }, `${channelLabel(ch)} 测试推送已发送，请查看手机通知`, { refreshAfter: false, button: btn, busyText: '发送中…' });
     };
   });
 }

@@ -1,8 +1,7 @@
 import { marketHistoryVersion } from './history.js';
 
 /**
- * 风格分基准大盘闸门注册表与映射规则（专供第 9 套策略 atr_vol_trend 使用，
- * 原有 8 套日 K 策略保持 sh000001 输入不变）。
+ * ATR 吊灯的风格基准大盘闸门注册表与映射规则。
  */
 
 export const STYLE_BENCHMARKS = {

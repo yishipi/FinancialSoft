@@ -23,23 +23,17 @@ export function invalidateAtrBacktest(data) {
     if (data.bestStrategyId === atr.strategyId || !data.bestStrategyId) {
       const [first, second] = data.results.filter(row => !row.inSampleUnavailableReason && Number.isFinite(row.inSampleRankScore))
         .sort((a, b) => b.inSampleRankScore - a.inSampleRankScore);
-      data.bestStrategyId = first && first.inSampleRankScore !== second?.inSampleRankScore ? first.strategyId : null;
+      data.bestStrategyId = first && second && first.inSampleRankScore !== second.inSampleRankScore ? first.strategyId : null;
       data.diagnosis = '第 9 套风格基准已变更，旧统计仅供查看。';
     }
   }
 }
 
-/** 9 套日K回测策略的规范展示顺序（与后端 BACKTEST_STRATEGIES 保持一致）。 */
+/** 单标日线回测策略的矩阵展示顺序，与后端目录保持一致。 */
 export const DAILY_STRATEGY_IDS = [
-  'market_vp_trend',
+  'atr_vol_trend',
   'vp_mean_reversion',
-  'asymmetric_reentry',
-  'adaptive_short',
-  'rsrs',
-  'dual_thrust',
-  'kalman_dtw',
-  'mean_reversion',
-  'atr_vol_trend'
+  'asymmetric_reentry'
 ];
 
 /** 保存回测草稿，空白证券代码和成本字段在重绘时保持原值。 */
@@ -47,7 +41,6 @@ export function readBacktestParams(form) {
   const fields = form.elements;
   return {
     code: fields.code?.value ?? '',
-    timeframe: fields.timeframe?.value ?? 'day',
     days: Number(fields.days.value),
     initialCapital: fields.initialCapital.value,
     commissionWan: fields.commissionWan.value,
@@ -67,7 +60,6 @@ function reportBacktestValidity(form) {
 function backtestRequest(params) {
   return {
     code: params.code.trim(),
-    timeframe: params.timeframe,
     days: params.days,
     initialCapital: params.initialCapital === '' ? undefined : Number(params.initialCapital),
     commissionRate: params.commissionWan === '' ? undefined : Number(params.commissionWan) / 10000,
@@ -103,16 +95,24 @@ function canRankMatrixResult(result, metric) {
   return !result.comparisonUnavailableReason && Number.isFinite(result[metric]);
 }
 
-/** 按指定标准找出某只标的在 8 套算法中的最优策略 ID。 */
-export function pickMatrixWinner(btData, mode = 'best') {
-  if (!btData?.results?.length) return '';
+/** 高亮和夺冠统计共用同一组参评策略，至少两套才构成比较。 */
+function rankMatrixRow(btData, mode) {
   const canCompare = (btData.historyCoverage?.canCompare ?? btData.historyCoverage?.canRank) !== false;
-  if (!canCompare) return '';
   const metric = matrixRankingMetric(mode);
-  const candidates = btData.results.filter(result => canRankMatrixResult(result, metric));
-  if (mode === 'best') return candidates.find(result => result.strategyId === btData.bestStrategyId)?.strategyId || '';
+  const candidates = canCompare ? (btData.results ?? []).filter(result =>
+    DAILY_STRATEGY_IDS.includes(result.strategyId) && canRankMatrixResult(result, metric)) : [];
+  if (candidates.length < 2) return { candidates: [], winnerId: '' };
+  if (mode === 'best') {
+    const winner = candidates.find(result => result.strategyId === btData.bestStrategyId);
+    return { candidates, winnerId: winner?.strategyId ?? '' };
+  }
   const [first, second] = sortBacktestResults(candidates, { key: metric, dir: mode === 'minDrawdown' ? 'asc' : 'desc' });
-  return first && first[metric] !== second?.[metric] ? first.strategyId : '';
+  return { candidates, winnerId: first[metric] !== second[metric] ? first.strategyId : '' };
+}
+
+/** 返回当前标准下的唯一最优策略。 */
+export function pickMatrixWinner(btData, mode = 'best') {
+  return btData ? rankMatrixRow(btData, mode).winnerId : '';
 }
 
 /** 对单标的策略对比表结果排序。 */
@@ -144,36 +144,22 @@ function renderMatrixSection({ watchlist, batch, strategyLabel, offline, running
     row.data?.historyVersion && !row.error && !row.stale &&
     (row.data.historyCoverage?.canCompare ?? row.data.historyCoverage?.canRank) !== false);
 
-  // 动态确定列（若结果里有扩展策略也自动兼容，默认按 8 套日K标准顺序）
-  const seenIds = new Set();
-  const algoCols = [];
-  for (const id of DAILY_STRATEGY_IDS) {
-    seenIds.add(id);
-    algoCols.push(id);
-  }
-  for (const row of validRows) {
-    for (const r of row.data.results || []) {
-      if (!seenIds.has(r.strategyId)) {
-        seenIds.add(r.strategyId);
-        algoCols.push(r.strategyId);
-      }
-    }
-  }
+  const algoCols = DAILY_STRATEGY_IDS;
 
   // 夺冠数沿用高亮的资格，区间均值只使用全区间通过核验的结果。
   const rowWinners = new Map();
-  const rankMetric = matrixRankingMetric(batch.highlightMode);
   const colStats = new Map(algoCols.map(id => [id, { retSum: 0, alphaSum: 0, oosSum: 0, averageCount: 0, rankCount: 0, wins: 0 }]));
   for (const row of validRows) {
-    const winnerId = pickMatrixWinner(row.data, batch.highlightMode);
+    const { candidates, winnerId } = rankMatrixRow(row.data, batch.highlightMode);
     rowWinners.set(row.secid, winnerId);
+    for (const { strategyId } of candidates) {
+      const st = colStats.get(strategyId);
+      st.rankCount += 1;
+      if (strategyId === winnerId) st.wins += 1;
+    }
     for (const r of row.data.results || []) {
       const st = colStats.get(r.strategyId);
-      if (canRankMatrixResult(r, rankMetric)) {
-        st.rankCount += 1;
-        if (r.strategyId === winnerId) st.wins += 1;
-      }
-      if (r.comparisonUnavailableReason) continue;
+      if (!st || r.comparisonUnavailableReason) continue;
       st.retSum += r.totalReturnPct;
       st.alphaSum += r.excessReturnPct;
       st.oosSum += r.oosReturnPct;
@@ -333,7 +319,7 @@ function renderMatrixAverages({ retSum, alphaSum, oosSum, averageCount }) {
 
 /** 渲染策略诊断、回测表单、自选×全算法对比矩阵和行情重建入口。 */
 export function renderBacktest({ workspace, state, api, notify, render, refresh, runAction, strategyLabel, promptMarketVerification, navigate, saveBacktestDraft }) {
-  const { watchlist, latestSignals, scanner, minutePricesEnabled } = state.data;
+  const { watchlist, latestSignals, scanner } = state.data;
   const mSig = state.offline ? null : state.data.currentMarketSignal;
   const radar = state.offline ? null : state.data.radar;
   const mSt = mSig?.shortTerm || null;
@@ -443,12 +429,6 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
               <div class="algo-desc">${esc(alg.dualThrust?.label || '前5个已收盘交易日的动态上下轨')}</div>
             </div>
 
-            ${minutePricesEnabled ? `<div class="algo-card">
-              <header><h3>VWAP 分时偏离 Z-Score ${infoTip('vwapZ', 'VWAP 分时偏离 Z-Score')}</h3><span class="badge ${alg.vwapZ?.signal === 'oversold_t_buy' ? 'buy' : alg.vwapZ?.signal === 'overbought_t_sell' ? 'sell' : 'hold'}">${alg.vwapZ ? `Z = ${alg.vwapZ.zScore}` : '--'}</span></header>
-              <div class="algo-metric">${alg.vwapZ ? `均价 ${fmtPrice(alg.vwapZ.vwap)} (${fmtPct(alg.vwapZ.diffPct)})` : '--'}</div>
-              <div class="algo-desc">${esc(alg.vwapZ?.label || '日内分时均价线均值回归')}</div>
-            </div>` : ''}
-
             <div class="algo-card">
               <header><h3>隔夜 vs 日内拆分 (T+1) ${infoTip('overnight', '隔夜 vs 日内拆分')}</h3><span class="badge ${alg.overnight?.signal === 'weak_to_strong' || alg.overnight?.signal === 'oversold_rebound' ? 'buy' : alg.overnight?.signal === 'gap_fade_risk' || alg.overnight?.signal === 'short_reversal_sell' ? 'sell' : 'hold'}">${alg.overnight ? `5日 ${fmtPct(alg.overnight.ret5d)}` : '--'}</span></header>
               <div class="algo-metric">${alg.overnight ? `隔夜 ${fmtPct(alg.overnight.rOvernight)} / 日内 ${fmtPct(alg.overnight.rIntraday)}` : '--'}</div>
@@ -518,16 +498,8 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
           <label>标的代码（任意 A 股/ETF）
             <input name="code" required value="${esc(bp.code)}" placeholder="如 600519、510300、300750">
           </label>
-          <label>K 线周期（多周期精测自动沉淀本地库）
-            <select name="timeframe" id="bt-timeframe-select">
-              <option value="day" ${bp.timeframe === 'day' ? 'selected' : ''}>日K · 1~2年宏观 ${dailyCount} 策略</option>
-              ${minutePricesEnabled ? `<option value="m60" ${bp.timeframe === 'm60' ? 'selected' : ''}>60分钟K + 日线共振（近4月+本地库）</option>
-              <option value="m30" ${bp.timeframe === 'm30' ? 'selected' : ''}>30分钟K + 日线共振（近2月+本地库）</option>
-              <option value="m15" ${bp.timeframe === 'm15' ? 'selected' : ''}>15分钟K + 日线共振（近1月+本地库）</option>` : ''}
-            </select>
-          </label>
-          <label>${bp.timeframe === 'day' ? '历史交易日数' : '样本来源（自动合库）'}
-            <select name="days" ${bp.timeframe !== 'day' ? 'disabled' : ''}>
+          <label>历史交易日数
+            <select name="days">
               <option value="180" ${bp.days === 180 ? 'selected' : ''}>近 180 交易日 (~9个月)</option>
               <option value="300" ${bp.days === 300 ? 'selected' : ''}>近 300 交易日 (~1.2年)</option>
               <option value="500" ${bp.days === 500 ? 'selected' : ''}>近 500 交易日 (~2年)</option>
@@ -536,8 +508,8 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
           <label>初始资金（元）
             <input name="initialCapital" type="number" min="10000" max="100000000" step="any" value="${esc(bp.initialCapital)}" placeholder="默认 100000">
           </label>
-          <button type="submit" class="primary" ${backtestBusy(state) ? 'disabled' : ''}>${state.backtestRunning ? '回测计算中…' : (bp.timeframe === 'day' ? `对比 ${dailyCount} 套日K策略` : '对比 4 套多周期策略')}</button>
-          <button type="button" id="btn-bt-rebuild" ${backtestBusy(state) ? 'disabled' : ''}>校验并重建本地K线（当前周期）</button>
+          <button type="submit" class="primary" ${backtestBusy(state) ? 'disabled' : ''}>${state.backtestRunning ? '回测计算中…' : `对比 ${dailyCount} 套日K策略`}</button>
+          <button type="button" id="btn-bt-rebuild" ${backtestBusy(state) ? 'disabled' : ''}>校验并重建本地日 K</button>
           <details class="cost-fold" data-detail-id="bt-cost-fold">
             <summary>高级交易费用参数（默认继承设置：佣金万${defaultWan} · 最低 ¥${defaultMin}${defaultMin === 0 ? ' 免五' : ''} · 滑点 ${defaultSlip}%）</summary>
             <div class="cost-fold-grid">
@@ -556,7 +528,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
 
         ${bt ? `
           <div class="bt-diagnosis mt-12">
-            <strong>回测适配诊断 · ${esc(bt.name)} (${esc(bt.symbol.code)})</strong> <span class="badge busy">${esc(bt.timeframeLabel || '日K')}</span>（${esc(bt.period.startDate)} ~ ${esc(bt.period.endDate)}，共 ${bt.period.tradingDays} 个交易日${bt.period.barCount ? ` / ${bt.period.barCount} 根K线` : ''}，卖出印花税 ${bt.costs.stampDutyRate === 0 ? '免征(ETF)' : '0.05%'}）
+            <strong>回测适配诊断 · ${esc(bt.name)} (${esc(bt.symbol.code)})</strong> <span class="badge busy">${esc(bt.timeframeLabel || '日K')}</span>（${esc(bt.period.startDate)} ~ ${esc(bt.period.endDate)}，共 ${bt.period.tradingDays} 个交易日，卖出印花税 ${bt.costs.stampDutyRate === 0 ? '免征(ETF)' : '0.05%'}）
             <div class="mt-4">${esc(bt.diagnosis)}</div>
             <div class="hint mt-4 bt-result-costs">初始资金 ¥${bt.costs.initialCapital.toLocaleString()} · 佣金万${+(bt.costs.commissionRate * 10000).toFixed(4)} · 最低佣金 ¥${bt.costs.minCommission ?? 5}${bt.costs.minCommission === 0 ? ' (免五)' : ''} · 滑点 ${+(bt.costs.slippageRate * 100).toFixed(4)}%${bt.styleBenchmark?.effectiveCode ? ` · 第9套风格基准：${esc(bt.styleBenchmark.name)} (${esc(bt.styleBenchmark.effectiveCode)}${bt.styleBenchmark.fallbackUsed ? '，已自动回退' : ''})` : ''}</div>
             ${bt.stale ? '<div class="hint mt-4">行情已更新，此结果仅供查看，请重新回测后绑定。</div>' : ''}
@@ -582,8 +554,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
               </thead>
               <tbody>
                 ${sortedResults.map(r => {
-                  const isDailyMode = (bt.timeframe || 'day') === 'day';
-                  const isBound = isDailyMode && btWatchItem && btWatchItem.preferredStrategy === r.strategyId;
+                  const isBound = btWatchItem && btWatchItem.preferredStrategy === r.strategyId;
                   return `
                   <tr class="row-clickable ${chosenStrat?.strategyId === r.strategyId ? 'row-selected' : ''}" data-bt-strat="${esc(r.strategyId)}">
                     <td><strong>${esc(r.strategyName)}</strong>${strategyTip(r.strategyId, r.strategyName, r.description)}${r.strategyId === bt.bestStrategyId ? ` <span class="badge ok">样本内最优</span>${infoTip('inSampleBest', '样本内最优')}` : ''}<div class="hint">${esc(r.description)}</div>
@@ -601,13 +572,11 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
                     <td class="num">${r.tradeCount} 笔</td>
                     <td class="num">¥${r.totalFees}</td>
                     <td>
-                      ${isDailyMode
-                        ? (isBound
-                          ? '<span class="badge ok">已设实盘</span>'
-                          : canBindResult && r.bindingToken
-                            ? `<button type="button" class="small" data-bind-strat="${esc(r.strategyId)}" ${backtestBusy(state) || state.offline ? 'disabled' : ''}>设为实盘策略</button>`
-                            : '<span class="hint">当前结果仅供研究</span>')
-                        : '<span class="hint">分钟精测参考</span>'}
+                      ${isBound
+                        ? '<span class="badge ok">已设实盘</span>'
+                        : canBindResult && r.bindingToken
+                          ? `<button type="button" class="small" data-bind-strat="${esc(r.strategyId)}" ${backtestBusy(state) || state.offline ? 'disabled' : ''}>设为实盘策略</button>`
+                          : '<span class="hint">当前结果仅供研究</span>'}
                     </td>
                   </tr>`;
                 }).join('')}
@@ -617,25 +586,24 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
 
           ${chosenStrat ? `
             ${chosenStrat.accountingWarning ? `<div class="hint mt-12">${esc(chosenStrat.accountingWarning)}</div>` : ''}
-            ${(bt.timeframe || 'day') === 'day' ? `
-              <div class="kline-box mt-12" id="bt-kline-box">
-                <div class="kline-head">
-                  <strong>${esc(bt.name)} · ${esc(chosenStrat.strategyName)} · 日K买卖点叠加图${bt.chart?.hasCorporateActions ? '（复盘展示复权口径 · 悬停查看当时原价）' : ''}</strong>
-                  <div class="chart-legend">
-                    <label class="chart-layer"><input type="checkbox" data-chart-layer="ma20" checked>MA20</label>
-                    <label class="chart-layer"><input type="checkbox" data-chart-layer="ma60" checked>MA60</label>
-                    <label class="chart-layer"><input type="checkbox" data-chart-layer="vwap" checked>VWAP20</label>
-                    <label class="chart-layer"><input type="checkbox" data-chart-layer="boll">布林带</label>
-                    <label class="chart-layer"><input type="checkbox" data-chart-layer="stop" checked>止损/保护轨</label>
-                    ${bt.chart?.inSampleEnd ? `<span><i class="legend-dot oos"></i>样本外起点 ${esc(bt.chart.inSampleEnd)}</span>` : ''}
-                  </div>
+            <div class="kline-box mt-12" id="bt-kline-box">
+              <div class="kline-head">
+                <strong>${esc(bt.name)} · ${esc(chosenStrat.strategyName)} · 日K买卖点叠加图${bt.chart?.hasCorporateActions ? '（复盘展示复权口径 · 悬停查看当时原价）' : ''}</strong>
+                <div class="chart-legend">
+                  <label class="chart-layer"><input type="checkbox" data-chart-layer="ma20" checked>MA20</label>
+                  <label class="chart-layer"><input type="checkbox" data-chart-layer="ma60" checked>MA60</label>
+                  <label class="chart-layer"><input type="checkbox" data-chart-layer="vwap" checked>VWAP20</label>
+                  <label class="chart-layer"><input type="checkbox" data-chart-layer="boll">布林带</label>
+                  <label class="chart-layer"><input type="checkbox" data-chart-layer="stop" checked>止损/保护轨</label>
+                  ${bt.chart?.inSampleEnd ? `<span><i class="legend-dot oos"></i>样本外起点 ${esc(bt.chart.inSampleEnd)}</span>` : ''}
                 </div>
-                ${bt.chartLoading
-                  ? '<div class="muted">正在按本批冻结参数补拉日 K 线与全量买卖点…</div>'
-                  : bt.chart?.bars?.length
-                    ? '<div class="kline-readout"></div><div class="kline-canvas"></div><div class="kline-attribution">Chart powered by TradingView Lightweight Charts™</div>'
-                    : `<div class="hint">${esc(bt.chartError || '当前结果未附带日 K 线图，重新运行单标日 K 回测即可加载交互式买卖点 K 线图。')}</div>`}
-              </div>` : ''}
+              </div>
+              ${bt.chartLoading
+                ? '<div class="muted">正在按本批冻结参数补拉日 K 线与全量买卖点…</div>'
+                : bt.chart?.bars?.length
+                  ? '<div class="kline-readout"></div><div class="kline-canvas"></div><div class="kline-attribution">Chart powered by TradingView Lightweight Charts™</div>'
+                  : `<div class="hint">${esc(bt.chartError || '当前结果未附带日 K 线图，重新运行单标日 K 回测即可加载交互式买卖点 K 线图。')}</div>`}
+            </div>
             <div class="chart-wrap mt-12">
               <div class="chart-legend">
                 <strong>${esc(chosenStrat.strategyName)} · 净值曲线</strong>
@@ -673,7 +641,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
                 </table>
               </div>
             </div>` : ''}
-        ` : `<div class="empty mt-8">点击上方任意自选标的/ETF，或输入任意 A 股/ETF 代码后点击「对比 ${dailyCount} 套日K策略」，即可横向对比全部 ${dailyCount} 套策略（含大盘量价共振、量价均值回归、宽卖严买 V3 等），并一键绑定最优策略到实盘。</div>`}
+        ` : `<div class="empty mt-8">点击上方任意自选标的/ETF，或输入任意 A 股/ETF 代码后点击「对比 ${dailyCount} 套日K策略」，即可横向对比全部 ${dailyCount} 套策略，并一键绑定最优策略到实盘。</div>`}
       </div>
     </section>` : ''}
 
@@ -847,7 +815,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       state.rotationRunning = true;
       render();
       try {
-        state.rotationResult = await api('/api/rotation/backtest', {
+        state.rotationResult = await api.runRotationBacktest({
           days,
           initialCapital: params.initialCapital,
           commissionRate: params.commissionRate,
@@ -870,9 +838,9 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   }
 
   const stScanBtn = document.getElementById('btn-st-scan');
-  if (stScanBtn) stScanBtn.onclick = () => runAction('/api/scan/now', {}, '实时短线因子已刷新', { button: stScanBtn, busyText: '刷新中…' });
+  if (stScanBtn) stScanBtn.onclick = () => runAction('scanNow', {}, '实时短线因子已刷新', { button: stScanBtn, busyText: '刷新中…' });
   const radarScanBtn = document.getElementById('btn-scan-radar');
-  if (radarScanBtn) radarScanBtn.onclick = () => runAction('/api/radar/scan', {}, '18 只主流 ETF 轮动雷达已更新', { button: radarScanBtn, busyText: '扫描中…' });
+  if (radarScanBtn) radarScanBtn.onclick = () => runAction('scanRadar', {}, '18 只主流 ETF 轮动雷达已更新', { button: radarScanBtn, busyText: '扫描中…' });
 
   const btForm = document.getElementById('bt-form');
   const runPreset = (code, watchSecid = '') => {
@@ -883,7 +851,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       btForm.elements.code.value = code;
       btForm.requestSubmit();
     } else {
-      state.backtestParams = { ...state.backtestParams, code, timeframe: 'day' };
+      state.backtestParams = { ...state.backtestParams, code };
       state.backtestTab = 'single';
       state.pendingAutoBacktest = true;
       render();
@@ -934,7 +902,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       const targetResult = bt.results.find(result => result.strategyId === strategy);
       const bindingToken = targetResult?.bindingToken;
       if (!bindingToken) return;
-      await runAction('/api/watchlist/strategy', {
+      await runAction('bindWatchStrategy', {
         id: bt.watchId || undefined,
         decisionRevision: bt.watchId ? btWatchItem.decisionRevision : undefined,
         code: `${bt.symbol.market}${bt.symbol.code}`,
@@ -955,7 +923,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
     btn.onclick = () => runPreset(btn.dataset.radarBt);
   });
   workspace.querySelectorAll('[data-radar-watch]').forEach(btn => {
-    btn.onclick = () => runAction('/api/watchlist/save', {
+    btn.onclick = () => runAction('saveWatchItem', {
       code: btn.dataset.radarWatch,
       kind: 'etf',
       name: btn.dataset.radarName,
@@ -963,13 +931,6 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
     }, `已将 ${btn.dataset.radarName} 加入自选监控`, { button: btn, busyText: '添加中…' });
   });
 
-  const tfSel = document.getElementById('bt-timeframe-select');
-  if (tfSel) {
-    tfSel.onchange = () => {
-      if (btForm) state.backtestParams = readBacktestParams(btForm);
-      render();
-    };
-  }
   /** 收尾时按当前视图重新核验行情，保留用户在途编辑的表单草稿。 */
   const finishBacktestOperation = async ({ historyChanged = false } = {}) => {
     state.backtestRunning = false;
@@ -982,10 +943,6 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   };
   const rebuildBtn = document.getElementById('btn-bt-rebuild');
   if (rebuildBtn && btForm) {
-    if (state.pendingBacktestFocus) {
-      state.pendingBacktestFocus = false;
-      rebuildBtn.focus();
-    }
     rebuildBtn.onclick = async () => {
       if (backtestBusy(state)) return;
       const params = readBacktestParams(btForm);
@@ -1000,14 +957,17 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       state.backtestRunning = true;
       render();
       try {
-        const res = await api('/api/kline/rebuild', { code, period: params.timeframe });
+        const res = await api.rebuildKlines({ code });
         const staleRow = batch.rows.find(row => row.secid === res.symbol.secid);
         if (staleRow) staleRow.stale = true;
-        const mSum = Object.entries(res.intradayRanges || {}).map(([period, range]) =>
-          `${period} ${range.first} 至 ${range.last} 共 ${range.count} 根`).join(' / ');
         const dispute = res.unresolvedHoldingDisputeDate;
-        const message = `已重建 ${res.symbol.code} 本地K线（日K ${res.dailyQfqCount} 根${mSum ? '，' + mSum : ''}）`;
-        notify(dispute ? `${message}。${dispute} 日 K 仍待核验，吊灯保护线继续暂停。` : message, Boolean(dispute));
+        const message = res.archiveLimited
+          ? `已重建 ${res.symbol.code} 的近窗日 K（${res.dailyQfqCount} 根）`
+          : `已重建 ${res.symbol.code} 本地K线（日K ${res.dailyQfqCount} 根）`;
+        const warning = dispute ? `${dispute} 日 K 仍待核验，吊灯保护线继续暂停。`
+          : res.archiveLimited ? `${res.archiveUnavailableThrough || '更早的'} 日 K 待补齐。` : '';
+        notify(warning ? `${message}。${warning}` : message, Boolean(warning));
+        if (res.archiveVerificationRequired) await promptMarketVerification();
       } catch (err) {
         if (err.status === 401) return;
         notify(err.message, true);
@@ -1031,18 +991,17 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       state.backtestRunning = true;
       render();
       try {
-        const res = await api('/api/backtest/run', { ...request, includeChart: (request.timeframe || 'day') === 'day' });
+        const res = await api.runBacktest({ ...request, includeChart: true });
         const item = originalWatchlist.find(w => w.secid === res.symbol.secid);
         const currentForm = workspace.querySelector('#bt-form');
         const current = currentForm ? readBacktestParams(currentForm) : state.backtestParams;
-        if (state.backtestResult === previousDetail && current.code.trim().toUpperCase() === request.code.toUpperCase() &&
-            current.timeframe === request.timeframe) {
+        if (state.backtestResult === previousDetail && current.code.trim().toUpperCase() === request.code.toUpperCase()) {
           state.backtestResult = { ...res, watchId: item?.id ?? null };
           state.selectedBacktestStrategy = res.bestStrategyId;
           state.backtestSort = { key: 'default', dir: 'desc' };
         }
-        // 同步刷新对比矩阵中对应自选标的（若已存在且为日K模式）
-        if ((res.timeframe || 'day') === 'day' && item && sameMatrixParameters(batch.params, request.days, res.costs)) {
+        // 参数相同时同步刷新矩阵中已有的标的行
+        if (item && sameMatrixParameters(batch.params, request.days, res.costs)) {
           const idx = batch.rows.findIndex(r => r.watchId === item.id && r.secid === res.symbol.secid);
           if (idx >= 0) {
             batch.rows[idx] = {
@@ -1118,10 +1077,9 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
       batch.currentName = `${item.name} (${item.code})`;
       renderProgress();
       try {
-        const res = await api('/api/backtest/run', {
+        const res = await api.runBacktest({
           ...params,
           code: `${item.market}${item.code}`,
-          timeframe: 'day',
           includeChart: false
         });
         rowsById.set(item.id, {
@@ -1202,7 +1160,7 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
       const targetBatchId = batch.batchId;
       const frozenParams = batch.params ? { ...batch.params } : matrixParameters(state.matrixParams, state.data.settings);
       const needsChart = !row.data.chart && !row.stale && !state.offline;
-      state.backtestParams = { ...state.backtestParams, code: `${row.market}${row.code}`, timeframe: 'day' };
+      state.backtestParams = { ...state.backtestParams, code: `${row.market}${row.code}` };
       state.shortTermTargetKey = row.secid;
       const detail = {
         ...row.data,
@@ -1232,10 +1190,9 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
           render();
         };
         let verificationRequired = false;
-        api('/api/backtest/run', {
+        api.runBacktest({
           ...frozenParams,
           code: row.market + row.code,
-          timeframe: 'day',
           includeChart: true
         }).then(res => {
           detail.chartLoading = false;
@@ -1299,7 +1256,7 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
       const bindingToken = targetResult?.bindingToken;
       if (!watch || !btData?.canBind || !btData.historyVersion || row.stale || state.backtestVersionsUnavailable ||
           backtestBusy(state) || state.offline || !bindingToken) return;
-      await runAction('/api/watchlist/strategy', {
+      await runAction('bindWatchStrategy', {
         id: watch.id,
         decisionRevision: watch.decisionRevision,
         code: `${btData.symbol.market}${btData.symbol.code}`,

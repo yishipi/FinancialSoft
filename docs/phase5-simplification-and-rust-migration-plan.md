@@ -102,6 +102,7 @@
      - 扫描 `watchlist` 表中 `preferredStrategy IN ('market_vp_trend','adaptive_short','rsrs','dual_thrust','kalman_dtw','mean_reversion')` 的行；
      - **对空仓/待接回标的（`positionStatus !== 'holding'`）**：`UPDATE watchlist SET preferredStrategy = 'auto', decisionRevision = decisionRevision + 1`；
      - **对正在持仓的标的（`positionStatus === 'holding'`）**：切为 `preferredStrategy = 'auto'`、`decisionRevision = decisionRevision + 1`，**并记录显式迁移告警**（在 `watchlist` 新增可空列 `legacyStrategyMigrated TEXT` 存原策略 ID）；
+     - **原子提交**：同一 SQLite 事务内完成被迁移标的的策略与版本更新、持仓迁移标记写入，以及对应 `alert_state` 记录清理。所有操作成功才提交，失败时整批回滚，下次启动按原策略重新迁移。
      - **`legacyStrategyMigrated` 状态机与显式接口契约（防歧义、防诈尸）**：
        - **接口契约**：新增专用确认接口 `POST /api/watchlist/ack-migration`（请求体 `{ id, decisionRevision }`，校验版本后仅将 `legacyStrategyMigrated` 置为 `NULL` 并返回更新后的标的；不递增 `decisionRevision` 避免无谓失效快照）；
        - **严格 3 条清零条件**：① 用户通过 `/api/watchlist/save` 或 `/api/watchlist/strategy` 将 `preferredStrategy` 显式变更为非 `'auto'` 的策略；② 用户显式点击看板/自选页的「确认使用当前策略」按钮调用 `/api/watchlist/ack-migration`；③ 该标的在 `/api/watchlist/position` 或 `/api/watchlist/save` 中离开持仓态（`positionStatus` 变为 `'flat'` 或 `'sold_watch'`，防止未来重新建仓时旧提醒诈尸复活）；
@@ -119,7 +120,8 @@
    - 更新 `test/core.test.js`、`test/p1-atr-chart.test.js`、`test/ui-matrix.test.js`、`test/review-regressions.test.js` 中把 `rsrs` / `market_vp_trend` / `dual_thrust` 当作通用夹具的断言，改用保留的 `vp_mean_reversion`、`asymmetric_reentry`、`atr_vol_trend`；
    - **新增必测用例**：
      1. 构造包含 6 套已下线策略（分别覆盖 `holding` 与 `flat` 状态）的历史 SQLite 库，验证持仓成本/股数/峰值 100% 保留、`holding` 标的出现 `legacyStrategyMigrated`、仅改备注不清除提醒、调用 `/api/watchlist/ack-migration` 或清仓（`flat`/`sold_watch`）后正确清除且重开仓不诈尸、重复启动幂等不重复递增 `decisionRevision`、历史信号流水正确展示旧策略中文标签；
-     2. 验证迁移后**首次重新核验前不重发旧提醒**，且迁移清理 `alert_state` 后，新策略首次产生同方向动作不被旧冷却压住，同时后续同方向冷却与强信号升级（如 `sell → strong_sell`）均按预期工作。
+     2. 验证迁移后**首次重新核验前不重发旧提醒**，且迁移清理 `alert_state` 后，新策略首次产生同方向动作不被旧冷却压住，同时后续同方向冷却与强信号升级（如 `sell → strong_sell`）均按预期工作；
+     3. 模拟策略更新与清理 `alert_state` 之间发生写入错误，验证两处数据一并回滚。重启时重新迁移成功，`decisionRevision` 只递增一次。
 
 ---
 
@@ -129,7 +131,7 @@
 - **删除**：`src/dailyReviewConfig.js`（`DEFAULT_REVIEW_TIME` 与 `reviewScheduleMinutes` 直接内联到 `src/dailyReview.js` 或共享工具函数）。
 - **彻底删除 `src/dailyReview.js` 中的 CLI 代码**：
   - `runAgyCli`、`probeAgyCli`、`captureAgy`、`killProcessTree`、`validateAgyCliPath`、`extractAgyStructuredOutput` 中针对 agy 封包的专属分支；
-  - `schema.json` 临时文件写入与 `copyFileSync(previous.reviewPath, join(dir, 'prev_review.md'))` 物理拷贝逻辑（AI API 直接在内存中按脱敏条件读取上一份复盘，不再往新运行目录拷贝 `prev_review.md`）；
+- `schema.json` 临时文件写入与 `copyFileSync(previous.reviewPath, join(dir, 'prev_review.md'))` 物理拷贝逻辑。默认脱敏复盘只使用本次快照，上一份 Markdown 保留在原归档；仅在本次显式开启精确金额时，按 §3.3 读取可选的历史上下文；
   - `src/dailyReview.js` 末尾 `node src/dailyReview.js` 独立 CLI 入口可保留（用于脚本/定时任务独立触发），但其内部执行引擎统一走 AI API。
 
 #### 3.2 统一 AI 客户端（升级 `src/llm.js`，首版只交付 `openai_compatible` 单一协议）
@@ -196,16 +198,16 @@
 #### 3.3 整包出站字段白名单脱敏与 `newsContext` 预留骨架（核心安全规范）
 1. **本地完整快照 vs 发往 AI API 的整包出站白名单（`buildOutboundReviewPayload`）**：
    - 本地落盘的 `reviews/YYYY-MM-DD/runs/<uuid>/snapshot.json` 仍保存本地完整客观数据，`SNAPSHOT_VERSION` 升级为 `5`（历史重跑兼容校验接受 `schemaVersion >= 4 && schemaVersion <= 5`，读取 `v4` 时补齐默认 `newsContext`）。
-   - **关键安全约束（覆盖嵌套字段、自由文本与 `prev_review.md`）**：当 `includeExactAmounts === false`（默认）时，出站载荷**必须通过正向字段白名单重新构造**（禁止仅对顶层做 `delete`）：
-     - `market`：仅白名单输出 `finalized, score, actionLabel, summary, hmmState, totalAmountYi, breadth, indices[], topSectors[], bottomSectors[], support, resistance, ma20`；
+   - **出站白名单覆盖整个请求**：发往 AI 的对象和消息均按正向白名单逐层构造，包括数组元素及嵌套对象。默认脱敏模式使用以下字段；精确金额模式在同一白名单上显式增加金额和股数相关字段。
+     - 顶层 `reviewDate`、`hasUnverifiedClose`、`market`、`etfRadar`、`radarCoverage`、`portfolio`、`todaySignals`、`newsContext`。`radarCoverage` 保留 `poolSize, valuedCount, rankedCount`；`newsContext` 使用 §3.3 第 2 条的字段和预算；
+     - `market`：`finalized, score, actionLabel, summary, hmmState, totalAmountYi, breadth, indices[], topSectors[], bottomSectors[], support, resistance, ma20`。其中 `breadth` 只含 `coverage.sh, coverage.sz, upCount, downCount, flatCount, totalCount, upRatio`；`indices[]` 只含 `code, name, close, prevClose, open, high, low, pctChange, amountYi, volumeRatio, amplitude, quoteDate`；板块列表每项只含 `code, name, pctChange, mainNetInflow, upCount, downCount, leaderName`。`summary` 由已投影的市场字段生成；
      - `etfRadar`：仅白名单输出公开行情字段（`code, name, sector, close, pctChange, ret5d, ret20d, vsMa20Pct, rsrs, radarScore, regimeLabel`）；
      - `portfolio`：仅白名单输出 `holdingCount, valuedCount, totalPnlPct, hasMissingCost, holdings[], watchlistNonHolding[]`（**绝不输出** `valuedMarketValue, totalMarketValue, totalCost, totalPnlYuan, todayPnlYuan`）；
-     - `portfolio.holdings[]`：仅白名单输出 `code, name, kind, strategy, weightPct, costPrice, close, pctChange, pnlPct, stopStage, stopEffectivePrice, technical, pausedReason, valuationBasisPending`（**绝不输出** `shares, marketValue, pnlYuan, todayPnlYuan`，且**不直接透传未清洗的 `reasons/risks` 自由文本**，或对其做金额/股数正则清洗后仅留结构化摘要）；
+     - `portfolio.holdings[]`：`code, name, kind, strategy, weightPct, costPrice, close, pctChange, pnlPct, stopStage, stopEffectivePrice, technical, pausedReason, valuationBasisPending`。`technical` 只含 `lastBarDate, ma5, ma10, ma20, ma60, low20, high20, low60, high60, atr14`；`pausedReason` 使用受控状态对应的短句。默认省略 `shares, marketValue, pnlYuan, todayPnlYuan` 以及 `reasons / risks` 自由文本；
+     - `portfolio.watchlistNonHolding[]`：`code, name, kind, enabled, strategy, positionStatus, close, pctChange, quoteDate, unverifiedClose, signalAction, technical`。逐项投影，`technical` 沿用相同的数值白名单；
      - `todaySignals[]`：仅白名单输出 `capturedAt, targetName, price, pctChange, score, actionLabel`（脱敏模式下**不外发可能夹带持仓金额/股数的自由文本 `reasons / risks`**）；
-     - **`prev_review.md` 出站隔离（堵住旧报告金额泄漏）**：
-       - 每份复盘的 `meta.json` 必须记录 `amountsRedacted: Boolean(!includeExactAmounts)`；
-       - 当本次 `includeExactAmounts === false` 时，**仅允许附带 `meta.amountsRedacted === true` 的上一份复盘**；若上一份复盘未脱敏（`amountsRedacted !== true`，包含全部历史旧版本归档），**禁止将 `prev_review.md` 发往第三方 AI API**（Prompt 中明确提示本次未附带昨日报告，仅做当日复盘）。
-   - 当用户显式开启 `includeExactAmounts === true` 时，才允许外发完整金额字段与上一份 `review.md`。
+     - **历史复盘上下文**：`meta.json` 记录 `amountsRedacted: Boolean(!includeExactAmounts)`，用于记录生成时的输入设置。默认脱敏模式只发本次经白名单投影的快照，Prompt 说明仅做当日复盘。未来需要连续复盘时，从上一份客观快照另行投影结构化摘要；
+   - 当用户本次显式开启 `includeExactAmounts === true` 时，才允许外发白名单中完整金额字段与可选的上一份 `review.md`。归档路径、配置和凭据始终留在本地。
 2. **`newsContext` 预留底层架构（不接入任何外部新闻抓取）**：
    - 在 `src/dailyReview.js` 定义清晰的扩展契约与安全清洗纯函数：
      ```js
@@ -246,7 +248,7 @@
 - 看板复盘卡片标题改为「AI 盘后复盘（本地归档）」，未配置 AI API 时显示引导提示而非无效启动按钮。
 
 #### 3.6 Batch 3 必补回归测试（`test/p3-daily-review-ui.test.js`）
-- **出站白名单断言**：捕获发往 mock AI API 的真实 HTTP Request Body，断言脱敏模式下绝不含 `shares`、`marketValue`、`totalMarketValue`、`totalCost`、`pnlYuan`、`todayPnlYuan`、信号自由文本中的金额，且上一份 `meta.amountsRedacted !== true` 的 `prev_review.md` **未被发送**；
+- **出站白名单断言**：捕获发往受控 AI API 的完整 HTTP 请求正文，解析全部消息，分别在持仓、非持仓观察项、技术字段和信号文本中放入禁止外发的测试值。验收默认模式只发送允许的字段，且上一份 Markdown 即使标记了 `amountsRedacted: true` 也留在本地。开启精确金额后，验收只增加本次明确允许外发的内容；
 - **脱敏错误与日志断言**：mock 端点返回包含 `Bearer sk-secret` / `?key=AIza...` 的异常，断言 `attempt.json` 与 HTTP 响应中凭据全部被 `[REDACTED]` 替换；
 - **超时/退出保护既有成功报告**：当日已有已发布报告后，强制重跑期间模拟请求超时或 `service.stop()`，断言 `report.json` 与原 `review.md` 完好未被覆盖，未归档临时目录被清理；
 - **配置与兼容性**：验证老 `config.json` 中 `llm.triggerOnAlert: true` 与残留 `dailyReview.cliPath` 正常加载、草稿 `/api/review/daily/test` 与保存共用 `resolveAiEndpointConfig`、`<think>` 剥离与 `response_format` 400 自动降级、`v4` 历史归档重跑成功。
@@ -261,16 +263,18 @@
 1. **守住逐断点双源指纹校验（严禁退化为日期范围放行）**：
    - 保持 `reuseExRightBoundary()` 与 `sameRetainedTail()` 逐断点验证不变：按具体断点日期保存双源证据，核对断点当日与前一日原价、复权价及 `priceBasisBreakEvidence` 指纹，且确认无候选源给出相反价格；
    - 严禁出现 `bar.date <= historicalExcludedThrough` 这类跨日期范围放行逻辑。
-2. **确认并修复 `OUTSIDE_RECENT_WINDOW`（`archiveLimited`）近窗保活闭环（含 `force: true` 死区修复）**：
-   - **源码级死区修复（`src/market/history.js`）**：当前 `const retryRecent = !force && fallbackLimit > 0 && fallbackLimit < requestedCount` 把 `marketData.js` 专门为强制重建持仓长窗计算的 `fallbackLimit: dispute || (force && usesChandelier) ? LIVE_HISTORY_BARS : 0` 变成了死逻辑，导致用户点「重建日 K」（`force: true`）遇到远期历史除权缺备源时反而把已核验近窗作废（`valid = 0`）。
-   - **精确改法**：将 `retryRecent` 与 `cachedRecent` 解耦——`retryRecent = fallbackLimit > 0 && fallbackLimit < requestedCount`（允许 `force: true` 在 `OUTSIDE_RECENT_WINDOW` 时对 `fallbackLimit` 做**全新实时双源近窗核验**），仅在 `cachedRecent`（复用旧缓存分支）保留 `!force` 门禁，确保强制重建绝不复用陈旧缓存、也不会因远期备源超时误杀已核验近窗。
-   - 当长窗口（如 360 日）远端历史除权因备用源限流/超时暂时无法双源核验，但该日期严格早于近窗（`fallbackLimit`）及持仓保护起点（`chandelierHistoryStart`）时，确认系统自动降级为 `archiveLimited: true` 并保留 100% 双源核验的近窗：
-     - **实盘盯盘、评分、吊灯止损与卖出告警推送保持正常不静音**（因为依赖的全部近窗数据均为 100% 双源已核验）；
-     - **跨越 `archiveUnavailableThrough` 的长周期回测与实盘绑定凭证（`bindingToken`）继续严格拦截**，直至备用源恢复补齐长窗双源证据。
+2. **常规读取和手动重建共用长窗失败后的近窗核验**：
+   - **接入真实入口**：常规扫描经过 `MarketHistory.read()`；「重建日 K」经过 `rebuildTargetKlines()`，在标的写入锁内调用 `MarketHistory.stage()` 后发布。两条入口共用现有 `OUTSIDE_RECENT_WINDOW` 的缺口判定和近窗补采逻辑，覆盖 `#stageWindow()` 在强制模式登记缺口和保存本轮观测的路径。手动重建保持原来的写入锁和一次发布事务；仅修改 `#read()` 的 `retryRecent` 无法覆盖该入口。
+   - **发起补采的条件**：已定位的未核验日期须严格早于拟发布近窗的起点。补采继续携带本轮长窗取得的有效价格、成交状态、参考前收及复权反证，近窗出现未决冲突、最新定稿缺失或报价口径冲突时按原门禁暂停。持仓恢复还须确认争议日早于实际依赖区间并覆盖所需窗口，包括建仓价格口径、所需历史高点以及 `chandelierHistoryStart()` 起算的 ATR 预热。因远端故障保留近窗后，只有满足全部相关依赖的实时评分、吊灯和告警才可恢复。
+   - **手动重建的双源范围**：强制降级须由本轮近窗请求重新取得**最新应定稿柱**的两家独立供应商一致证据，在允许降级的各行情通道统一执行。旧库保存的 `finalizedVendors` 与本轮长窗观测均不能充当这两票。近窗其余日期继续按原有整窗校验和争议仲裁规则检查。
+   - **失败与发布语义**：强制重建仅发布本轮核验成功的结果。长窗和近窗均未通过时返回原有失败或验证提示。已有近窗如果仍覆盖最新应定稿日、符合当前交易日历且未被本轮有效反证推翻，保持可用；覆盖失效或有近期反证时按原门禁撤销。降级成功时持久化 `archiveLimited`、实际失败日期 `archiveUnavailableThrough` 和目标请求范围 `archiveRequestedCount`，并继续按现有规则重验相关行情版本、评分及持仓证据。跨缺口回测仅在已核验范围内交付，覆盖不足时不签发实盘绑定凭证（`bindingToken`）。
+   - **补齐触发**：供应商恢复后，在下一次手动重建或请求覆盖该缺口的长周期回测时重试长窗。次日例行近窗扫描继续按实时所需窗口取数；单独刷新近窗不会证明长窗已恢复。只有重新核验完整目标区间后才清除对应长窗缺口和待补记录。
 3. **必补回归测试（`test/market-history.test.js`）**：
    - 测试 1（逐断点防背书）：同一窗口内，在已确认除权断点之前另有未经确认的异常旧日期，必须拒收该长窗，不得借用晚于它的已确认断点放行；
-   - 测试 2（远期除权近窗保活与 `force: true` 重建闭环）：模拟远期除权日备用源超时（同时覆盖常规读取与 `force: true` 手动重建日 K），验证自动退回全新核验的 `archiveLimited` 近窗后：① 当日实盘盯盘与吊灯止损卖出推送正常触发；② 跨断点的 300 日回测仍明确受限、不签发无效绑定凭证；③ 备用源次日恢复后自动解除 `archiveLimited` 并恢复完整长窗；
-   - 测试 3（持仓预热窗口不可降级）：若未核验除权日落在 `chandelierHistoryStart(basisAt, holidays)` 与最新定稿日之间，不得降级放行，必须暂停并提示核验。
+   - 测试 2（真实入口）：分别通过常规读取及「重建日 K」入口模拟远端备用源超时，并断言实际发出近窗补采。返回限制及缺口日期，跨缺口的 300 日回测只交付可核验范围。满足依赖的吊灯止损仍可触发，缺少依赖时暂停并提示原因；
+   - 测试 3（反证和旧票）：构造库内已有双源票、本轮近窗只返回一家，强制重建须拒绝发布新的近窗。分别验证本轮无近期反证时仍有效的原近窗可继续读取，本轮发现近窗价格、成交或参考前收冲突时继续暂停；
+   - 测试 4（持仓预热窗口）：未核验除权日落入 `chandelierHistoryStart(basisAt, holidays)` 至最新定稿日之间，暂停依赖该日期的持仓判断并提示核验；
+   - 测试 5（恢复）：供应商次日恢复，常规近窗刷新后仍保留长窗待补记录；随后手动重建或长周期回测重新取得完整证据，恢复完整窗口及满足条件的绑定资格。
 
 ---
 
@@ -283,7 +287,8 @@
    - 将所有裸路径字符串收口为强语义方法（`api.getState(opts)`、`api.saveWatchItem(payload)`、`api.runBacktest(payload)` 等），冻结契约文档 `docs/api-contract.md`。
 2. **移动端可见性轮询与响应式样式**：
    - `public/app.js` 8 秒轮询绑定 `document.visibilityState === 'visible'`：切后台立即暂停定时器，切回前台触发一次节流刷新；
-   - `public/styles.css` 补齐 `<= 768px` 移动端断点（侧边栏转底部 Tab、表格横向滚动/卡片化、弹窗全屏适配、`lightweight-charts` 触控交互核验）。
+   - `public/styles.css` 补齐 `<= 768px` 移动端断点（侧边栏转底部 Tab、表格横向滚动/卡片化、弹窗全屏适配、`lightweight-charts` 触控交互核验）；
+   - 手机端在前台读取当前状态，断线时显示带更新时间的只读缓存。定时扫盘、盘后复盘、风控和推送由当前账本所属的常驻桌面端或服务端执行，手机切后台、关机或断网时，常驻端仍按计划运行。
 3. **导出 Rust 迁移黄金测试夹具（`fixtures/golden/`）**：
    - 编写导出脚本 `scripts/export-golden-fixtures.js`，从当前精简后的 Node 核心引擎导出 JSON 夹具集（覆盖：除权现金派息+送转拆股、T+1 锁仓、涨跌停顺延、免五佣金 vs 5 元最低佣金、3 套保留策略信号与回测、吊灯止损 `init→breakeven→chandelier` 三阶段、18-ETF 轮动回测）；
    - 每个夹具**必须记录逐日 trace**（每日 `equity`、`chandelierStop`、`stage`、每笔 `trade` 的精确日期/价格/股数/手续费），禁止只导出最终汇总收益率。
@@ -294,7 +299,7 @@
 
 1. **Cargo Workspace 分层**：
    - `crates/finsoft-core`（纯计算无 IO，零平台依赖）：交易日历（显式固定 `FixedOffset::east_opt(8 * 3600)`，严禁依赖宿主系统时区）、指标、除权复原（整数分/厘或 `rust_decimal` + `i128` 整除对齐 JS `BigInt`）、3 套策略、日线回测、18-ETF 轮动、吊灯风控状态机；**首关即用 `fixtures/golden/` 逐日逐笔全量断言通过**。
-   - `crates/finsoft-market`（`reqwest` 原生 HTTP 采集）：一次性替代 Python 网关与 Node 采集层；正式切换前与旧 Python 网关做**连续 5 个交易日盘中+收盘并行影子抓取验证**。
+   - `crates/finsoft-market`（`reqwest` 原生 HTTP 采集）：接替 Python 网关与 Node 采集层。正式切换前，与旧采集路径做**连续 5 个交易日盘中和收盘并行影子抓取**，比较行情身份、时间、定稿价、成交状态、选源和暂停结果，逐项核对差异。影子过程使用隔离数据目录，旧架构继续独占正式账本写入、调度和推送。另用受控数据回放验证页、限流、备用源缺失、除权和跨收盘定稿分界；涉及有效性、回放或告警的差异须查清后才切换。
    - `crates/finsoft-storage`（`rusqlite` bundled SQLite，无缝兼容旧 `finsoft.sqlite` 表结构与只读忽略旧 `intraday_*` 表）。
    - `crates/finsoft-ai`（统一 AI 客户端 + `newsContext` Trait 扩展槽 + 默认金额脱敏）+ `crates/finsoft-notify`（全通道推送 + Bark 字节安全截断）。
    - `crates/finsoft-engine`（扫盘调度、持仓账本、盘后复盘编排）。
@@ -304,6 +309,10 @@
    - **本地单机模式**：独立本机 SQLite，跨设备仅支持显式带版本号确认的快照导出/导入，禁止隐式双写合并。
 3. **远程服务端安全基线**：
    - 内置登录失败退避限速（防爆破）、高熵密钥/Token、禁止默认无 TLS 裸绑 `0.0.0.0`（默认只绑 `127.0.0.1`，远端访问推荐经 Tailscale 或 HTTPS 反向代理）。
+4. **Windows 切换及回退验收**：
+   - 在停用旧采集层前，验证新版能识别验证页、暂停受影响功能，提供明确的用户验证入口，并在用户完成验证和重试后恢复。未完成交接时继续使用旧采集路径。
+   - 以 Windows 为首个切换目标。停止旧写入者和调度器后，对 `finsoft.sqlite` 做一致性备份，将 `config.json` 与 `reviews/` 归档一同纳入同一批备份。验证自选、持仓、旧信号和历史复盘完整后，由新程序独占写入和调度。
+   - 在独立数据目录演练回退。恢复同一批数据后验证旧程序能启动、读取持仓和历史归档；同时核对切换后新写入的持仓或设置，明确回退时如何保留，不可静默覆盖。
 
 ---
 
@@ -312,16 +321,14 @@
 Step 1 任一 Batch 完成后，Codex 必须逐项执行并确认全部通过：
 
 ```powershell
-# 1. Node 全量单测与集成测试
+# 1. Node 全量单测、集成测试及全部受浏览器开关控制的用例
+$env:FINSOFT_BROWSER_TESTS = '1'
 npm test
 
-# 2. 真实无头 Chrome E2E 回归（验证 CSP=0、pageerror=0、UI 交互与复盘面板）
-$env:FINSOFT_BROWSER_TESTS='1'; node --test test/ui-matrix.test.js test/p3-daily-review-ui.test.js
-
-# 3. 交易所规则同步检查（确保未破坏 Python 网关契约）
+# 2. 交易所规则同步检查（确保未破坏 Python 网关契约）
 node scripts/sync-gateway-market-rules.js --check
 
-# 4. Python 网关测试套件（确保未被误伤）
+# 3. Python 网关测试套件（确保未被误伤）
 services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 ```
 
@@ -333,10 +340,10 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 
 ### 🟠 R2-1（中高危）：Batch 2 启动迁移若直接递增 `decisionRevision`，会令用户当天的 `latest_target_snapshots` 全部短暂失效！
 - **对抗发现**：Batch 2.2 第 4 条规定迁移旧策略时 `UPDATE watchlist SET preferredStrategy = 'auto', decisionRevision = decisionRevision + 1`。这是**正确的风控行为**（策略变了，旧策略生成的买卖信号自然不能继续生效），但 Codex 实现时如果不了解下游连锁反应，容易遗漏：
-  - `latest_target_snapshots` 里旧快照的 `levels.decisionRevision` 比新 `decisionRevision` 小 1，因此升级重启后看板和自选页会立刻把这些标的显示为“配置已变更，待重新扫描”（这是合理的！），**但同时 `alert_state` 里旧策略的去重冷却记录还在**；
-  - 更隐蔽的问题：如果用户先在“编辑自选弹窗”里保存了备注（没改策略），`legacyStrategyMigrated` 应该**只在用户明确修改 `preferredStrategy` 或点击「我知道了/确认策略」时清零**，绝不能改个备注就把持仓策略变更提醒静默抹掉！
+  - `latest_target_snapshots` 里旧快照的 `levels.decisionRevision` 低于新版本，所以升级后显示「配置已变更，待重新扫描」。`alert_state` 独立存储，策略切换时需要在同一事务内清理旧冷却；
+  - 普通编辑应保留持仓迁移提示，确保用户仍能看到并确认生效策略。
 - **规范补丁（Codex 必须遵守）**：
-  - 仅在用户显式更新 `preferredStrategy`（通过 `/api/watchlist/save` 变更策略或 `/api/watchlist/strategy`）或点击专门的确认按钮时，才清空 `legacyStrategyMigrated`；修改备注/目标价不清空该提醒。
+  - 以 §2.2 的三条清零条件为准。显式改绑非 `auto` 策略、调用确认接口或离开持仓态时，清除 `legacyStrategyMigrated`；修改备注或目标价时保留提醒。
 
 ### 🟠 R2-2（中高危）：Batch 3 合并 AI 配置后，`restoreBoundSecret` 的密钥绑定逻辑可能误清空已保存的 `apiKey`！
 - **对抗发现**：查证 `src/main.js:1007` 当前写法：
@@ -354,7 +361,7 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
   - 历史快照兼容校验改为接受 `snapshot?.schemaVersion >= 4 && snapshot?.schemaVersion <= SNAPSHOT_VERSION`（读取 `v4` 快照时自动补齐默认 `newsContext: { status: 'disabled', provider: 'none', items: [] }`），并补一条“重跑 `v4` 历史归档快照成功”的回归测试。
 
 ### 🟡 R2-4（已闭环）：Batch 4 坚持减法，沿用既有 `OUTSIDE_RECENT_WINDOW` 近窗降级机制
-- **对抗发现**：经过三轮红队交叉核验，确认 `src/market/history.js` 已具备完善的 `reuseExRightBoundary` 逐断点校验与 `OUTSIDE_RECENT_WINDOW`（`archiveLimited`）近窗保活能力。因此已从 Batch 4 中移除多余的 `provisionalBoundaryDates` 单源状态机设计，避免重复造轮子与误静音近窗止损告警，只保留针对远期断点与持仓预热窗口的回归测试加固。
+- **现行裁决**：继续复用 `reuseExRightBoundary` 和 `OUTSIDE_RECENT_WINDOW`。Batch 4 按 §4.1 补齐手动重建入口、本轮双源定稿票、持仓依赖核验和长窗重试验收。
 
 ### 🟡 R2-5（中危）：`test/ui-matrix.test.js` 强耦合 `market_vp_trend` 与 `rsrs` 策略名
 - **对抗发现**：前期代码检索显示 `test/ui-matrix.test.js` 有 **23 处** 引用了已下线的 `market_vp_trend` / `rsrs`（例如 `withIncompleteVolume` 拦截器专门修改 `market_vp_trend` 的 `comparisonUnavailableReason` 来测样本内/样本外资格分离，并点击 `rsrs` 测单标切换）。
@@ -364,4 +371,4 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 ---
 
 ### 第二轮红队最终裁决
-补齐上述 **R2-1 ~ R2-5** 五条精确约束后，本规范已具备**无歧义、防回归、可直接交由 Codex 分 Batch 落地**的工程完备度。建议按 `Batch 1 → Batch 2 → Batch 3 → Batch 4` 逐批提交与验收，每批完成后再跑一次聚焦复审。
+按 `Batch 1 → Batch 2 → Batch 3 → Batch 4` 逐批实施与验收。正文是实施依据，附录保留问题背景和对应约束。Step 1 验收完成后再冻结前端契约和黄金夹具，Rust 正式切换以 §四的影子对比与回退演练结果为准。

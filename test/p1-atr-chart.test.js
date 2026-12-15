@@ -69,7 +69,7 @@ test('M1-1: 费用三级优先级（含显式 0 免五）与 10.11 / 10.02 精�
   assert.ok(100 * 10.01 - tradeFee(100 * 10.01, 0.00025, stamp, 0) - eMin0 < 0);
 });
 
-test('M1-2: 原 8 套同费用口径逐位一致 & 风格基准不影响原 8 套、仅作用于第 9 套', () => {
+test('M1-2: 另两套策略同费用口径逐位一致 & 风格基准不影响另两套策略、仅作用于第 9 套', () => {
   const dates = tradingDays(160);
   const stockBars = makeBars(dates, i => ({
     close: 12 + Math.sin(i / 8) * 1.6 + i * 0.035,
@@ -94,12 +94,12 @@ test('M1-2: 原 8 套同费用口径逐位一致 & 风格基准不影响原 8 �
     name: '宁德测试'
   });
 
-  // 原 8 套在有无风格基准下逐位一致，内部相对顺序完全一致
+  // 另两套策略在有无风格基准下逐位一致，内部相对顺序完全一致
   const origA = withoutStyle.results.filter(r => ORIGINAL_BACKTEST_IDS.has(r.strategyId));
   const origB = withStyle.results.filter(r => ORIGINAL_BACKTEST_IDS.has(r.strategyId));
-  assert.equal(origA.length, 8);
+  assert.equal(origA.length, 2);
   assert.deepEqual(origA.map(r => r.strategyId), origB.map(r => r.strategyId));
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < origA.length; i++) {
     assert.equal(origA[i].totalReturnPct, origB[i].totalReturnPct);
     assert.equal(origA[i].sharpe, origB[i].sharpe);
     assert.equal(origA[i].tradeCount, origB[i].tradeCount);
@@ -119,7 +119,7 @@ test('M1-2: 原 8 套同费用口径逐位一致 & 风格基准不影响原 8 �
   assert.ok(min0.totalFees < min5.totalFees, '免五应降低小资金累计费用');
 });
 
-test('原量价共振使用历史共有日期，第 9 套仍拒绝风格窗口缺柱', () => {
+test('量价均值回归使用历史共有日期，ATR 吊灯仍拒绝风格窗口缺柱', () => {
   const dates = tradingDays(135);
   const bars = (base, rate, isTarget) => dates.map((date, i) => {
     const close = +(base * Math.pow(1 + rate, i)).toFixed(3);
@@ -127,12 +127,16 @@ test('原量价共振使用历史共有日期，第 9 套仍拒绝风格窗口�
       volume: isTarget && i % 6 === 0 ? 1_800_000 : 1_000_000 };
   });
   const target = bars(10, 0.006, true);
+  for (let i = 77; i <= 84; i++) {
+    const close = +(target[76].close - (i - 76) * 0.15).toFixed(3);
+    target[i] = { ...target[i], open: close - 0.01, close, high: close + 0.02, low: close - 0.04, volume: 650_000 };
+  }
   const market = bars(3200, 0.002, false).filter((_, i) => i !== 59);
   const symbol = { code: '600000', market: 'SH', secid: '1.600000', kind: 'stock' };
   const report = compareAllStrategies({ bars: target, rawBars: target, symbol,
     historyEvidence: { marketDailyBars: market, styleMarketDailyBars: market } });
-  const trend = report.results.find(result => result.strategyId === 'market_vp_trend');
-  assert.equal(trend.totalReturnPct, 54.79, '锁定基线 740f507 上相同普通行情与费用的结果');
+  const trend = report.results.find(result => result.strategyId === 'vp_mean_reversion');
+  assert.ok(trend.tradeCount > 0, '量价策略须在有历史基准缺行的窗口内完成真实成交');
   assert.equal(trend.comparisonUnavailableReason, '');
   assert.match(report.results.find(result => result.strategyId === 'atr_vol_trend').comparisonUnavailableReason, /风格基准/);
 });
@@ -630,7 +634,7 @@ test('M1-5: 第 9 套实盘显式隔离经典 atrStopPct 与 trailingStopPrice �
   assert.ok(finalizedSig.reasons.some(r => r.includes('成本保护线')));
 });
 
-test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更风格基准时仅第 9 套旧凭据失效而原 8 套仍可绑定', async () => {
+test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更风格基准时仅第 9 套旧凭据失效而另两套策略仍可绑定', async () => {
   const { startApp } = await import('../src/main.js');
   const dir = mkdtempSync(join(tmpdir(), 'finsoft-m1-api-'));
   const dates = tradingDays(160, '2026-01-05');
@@ -737,7 +741,7 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
     assert.equal((await post('/api/watchlist/strategy', { code: '600519', strategy: 'atr_vol_trend', benchmarkCode: 'bogus' })).status, 400);
 
     const atrRow = btDefault.data.results.find(r => r.strategyId === 'atr_vol_trend');
-    const origRow = btDefault.data.results.find(r => r.strategyId === 'rsrs');
+    const origRow = btDefault.data.results.find(r => r.strategyId === 'asymmetric_reentry');
     assert.ok(atrRow?.bindingToken);
     assert.ok(origRow?.bindingToken);
 
@@ -754,7 +758,7 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
     assert.equal(ver.data.historyVersion, btDefault.data.historyVersion);
     assert.notEqual(ver.data.styleHistoryVersion, btDefault.data.styleHistoryVersion);
 
-    // 第 9 套旧凭据必须被拒（409），原 8 套旧凭据仍可成功绑定（200）！
+    // 第 9 套旧凭据必须被拒（409），另两套策略旧凭据仍可成功绑定（200）！
     const watch = app.store.findWatchBySecid('1.600519');
     const bindAtrOld = await post('/api/watchlist/strategy', {
       id: watch.id, decisionRevision: watch.decisionRevision,
@@ -768,13 +772,13 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
 
     const bindOrigOld = await post('/api/watchlist/strategy', {
       id: watch.id, decisionRevision: watch.decisionRevision,
-      code: 'SH600519', kind: 'stock', strategy: 'rsrs',
+      code: 'SH600519', kind: 'stock', strategy: 'asymmetric_reentry',
       historyVersion: btDefault.data.historyVersion,
       bindingRunId: btDefault.data.bindingRunId,
       bindingToken: origRow.bindingToken
     });
     assert.equal(bindOrigOld.status, 200);
-    assert.equal(bindOrigOld.data.preferredStrategy, 'rsrs');
+    assert.equal(bindOrigOld.data.preferredStrategy, 'asymmetric_reentry');
   } finally {
     await app.close();
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}

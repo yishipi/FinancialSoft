@@ -1,6 +1,6 @@
 import nodemailer from 'nodemailer';
 import { AppError } from './input.js';
-import { enabledNotificationChannels } from './notificationChannels.js';
+import { enabledNotificationChannels, notificationErrorMessage } from './notificationChannels.js';
 import { ACTION_RANK } from './signalActions.js';
 
 export function hasAnyAlertChannel(settings) {
@@ -84,10 +84,17 @@ export class MailService {
     });
   }
 
+  /** SMTP 失败对 UI 和日志使用同一份脱敏错误。 */
+  #logFailure(smtp, event, error) {
+    const message = notificationErrorMessage('smtp', smtp, error);
+    this.store.logEmail({ ...event, channel: 'smtp', recipient: smtp?.to || '', status: 'failed', error: message });
+    return message;
+  }
+
   async sendTestEmail(overrideSmtp) {
     const cfg = this.store.settings();
     const smtp = overrideSmtp ? { ...cfg.smtp, ...overrideSmtp } : cfg.smtp;
-    const transporter = this.buildTransport(smtp);
+    this.validateSmtp(smtp);
     const subject = '【A股脉搏】SMTP 邮件通知测试成功';
     const html = `
       <div style="font-family:'Segoe UI','Microsoft YaHei',sans-serif;max-width:600px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:10px;">
@@ -96,6 +103,7 @@ export class MailService {
         <p style="font-size:12px;color:#9ca3af;margin-top:16px;">发送时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}</p>
       </div>`;
     try {
+      const transporter = this.buildTransport(smtp);
       await transporter.sendMail({
         from: smtp.from || smtp.user,
         to: smtp.to,
@@ -105,8 +113,8 @@ export class MailService {
       this.store.logEmail({ kind: 'test', recipient: smtp.to, subject, status: 'sent' });
       return { ok: true, recipient: smtp.to };
     } catch (error) {
-      this.store.logEmail({ kind: 'test', recipient: smtp.to || '', subject, status: 'failed', error: error.message });
-      throw new AppError(`测试邮件发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+      const message = this.#logFailure(smtp, { kind: 'test', subject }, error);
+      throw new AppError(`测试邮件发送失败：${message}`, { code: 'mail_failed', status: 502 });
     }
   }
 
@@ -121,8 +129,7 @@ export class MailService {
     try {
       transporter = this.buildTransport(smtp);
     } catch (error) {
-      this.store.logEmail({ kind: 'signal', channel: 'smtp', targetKey: signal.targetKey, recipient: smtp?.to || '', subject, status: 'failed', error: error.message });
-      return { sent: false, error: error.message };
+      return { sent: false, error: this.#logFailure(smtp, { kind: 'signal', targetKey: signal.targetKey, subject }, error) };
     }
 
     const dimRows = signal.dimensions.map(d => `
@@ -136,7 +143,7 @@ export class MailService {
       <div style="margin-top:14px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12.5px;line-height:1.6;">
         <div style="font-weight:600;color:#0f172a;margin-bottom:4px;">短线自适应数学诊断 · ${esc(signal.shortTerm.regime.label)}（短线评分 ${signal.shortTerm.score ?? '--'}）</div>
         ${signal.shortTerm.t0Hint ? `<div><strong>日内做T提示：</strong>${esc(signal.shortTerm.t0Hint.label)}（${esc(signal.shortTerm.t0Hint.reason)}）</div>` : ''}
-        ${signal.shortTerm.algorithms?.rsrs ? `<div>RSRS右偏分：<strong>${signal.shortTerm.algorithms.rsrs.rightSkewScore}</strong> | 卡尔曼速度：<strong>${signal.shortTerm.algorithms.kalman?.velocityPct ?? '--'}%/日</strong>${signal.shortTerm.algorithms.vwapZ ? ` | VWAP Z-Score：<strong>${signal.shortTerm.algorithms.vwapZ.zScore}</strong>` : ''}</div>` : ''}
+        ${signal.shortTerm.algorithms?.rsrs ? `<div>RSRS右偏分：<strong>${signal.shortTerm.algorithms.rsrs.rightSkewScore}</strong> | 卡尔曼速度：<strong>${signal.shortTerm.algorithms.kalman?.velocityPct ?? '--'}%/日</strong></div>` : ''}
         ${signal.shortTerm.algorithms?.dtw ? `<div>${esc(signal.shortTerm.algorithms.dtw.label)}</div>` : ''}
       </div>` : '';
 
@@ -195,8 +202,7 @@ export class MailService {
       this.store.logEmail({ kind: 'signal', targetKey: signal.targetKey, recipient: smtp.to, subject, status: 'sent' });
       return { sent: true, subject };
     } catch (error) {
-      this.store.logEmail({ kind: 'signal', targetKey: signal.targetKey, recipient: smtp.to || '', subject, status: 'failed', error: error.message });
-      return { sent: false, error: error.message };
+      return { sent: false, error: this.#logFailure(smtp, { kind: 'signal', targetKey: signal.targetKey, subject }, error) };
     }
   }
 
@@ -208,8 +214,8 @@ export class MailService {
     try {
       transporter = this.buildTransport(smtp);
     } catch (error) {
-      this.store.logEmail({ kind: 'summary', channel: 'smtp', recipient: smtp?.to || '', subject, status: 'failed', error: error.message });
-      throw new AppError(`汇总简报发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+      const message = this.#logFailure(smtp, { kind: 'summary', subject }, error);
+      throw new AppError(`汇总简报发送失败：${message}`, { code: 'mail_failed', status: 502 });
     }
     const rows = signals.map(s => `
       <tr>
@@ -240,8 +246,8 @@ export class MailService {
       this.store.logEmail({ kind: 'summary', channel: 'smtp', recipient: smtp.to, subject, status: 'sent' });
       return { sent: true, subject };
     } catch (error) {
-      this.store.logEmail({ kind: 'summary', channel: 'smtp', recipient: smtp.to || '', subject, status: 'failed', error: error.message });
-      throw new AppError(`汇总简报发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+      const message = this.#logFailure(smtp, { kind: 'summary', subject }, error);
+      throw new AppError(`汇总简报发送失败：${message}`, { code: 'mail_failed', status: 502 });
     }
   }
 
@@ -253,8 +259,8 @@ export class MailService {
     try {
       transporter = this.buildTransport(smtp);
     } catch (error) {
-      this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp?.to || '', subject, status: 'failed', error: error.message });
-      throw new AppError(`盘后复盘邮件发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+      const message = this.#logFailure(smtp, { kind: 'daily_review', subject }, error);
+      throw new AppError(`盘后复盘邮件发送失败：${message}`, { code: 'mail_failed', status: 502 });
     }
     const briefHtml = esc(brief || '').replace(/\n/g, '<br>');
     const html = `
@@ -270,8 +276,8 @@ export class MailService {
       this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp.to, subject, status: 'sent' });
       return { sent: true, subject };
     } catch (error) {
-      this.store.logEmail({ kind: 'daily_review', channel: 'smtp', recipient: smtp.to || '', subject, status: 'failed', error: error.message });
-      throw new AppError(`盘后复盘邮件发送失败：${error.message}`, { code: 'mail_failed', status: 502 });
+      const message = this.#logFailure(smtp, { kind: 'daily_review', subject }, error);
+      throw new AppError(`盘后复盘邮件发送失败：${message}`, { code: 'mail_failed', status: 502 });
     }
   }
 }

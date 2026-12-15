@@ -1,14 +1,14 @@
 import { esc, fmtPct, fmtPrice, fmtSignedYuan, kindLabel, pctClass } from '../format.js';
 import {
-  canOpenInitialPosition, currentWatchSignal, hasWatchIssue, infoTip, referenceQuoteForDisplay,
-  renderChandelierRisk, renderDimBars, renderPositionBadge, resolvePauseQuickAction, runPauseQuickAction,
+  bindStrategyMigrationActions, canOpenInitialPosition, currentWatchSignal, hasWatchIssue, infoTip, referenceQuoteForDisplay,
+  renderChandelierRisk, renderDimBars, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
   summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
 
 /** 渲染自选列表、账户持仓汇总及持仓操作。 */
 export function renderWatchlist({ workspace, state, render, openWatchDialog, openPositionDialog, openBacktest, runAction, strategyLabel, promptMarketVerification }) {
-  const { watchlist, latestSignals, settings, enabledChannels, scanner, strategies, minutePricesEnabled } = state.data;
-  const options = { scanner, offline: state.offline, minutePricesEnabled };
+  const { watchlist, latestSignals, settings, enabledChannels, scanner, strategies } = state.data;
+  const options = { scanner, offline: state.offline };
   const hasPush = enabledChannels.length > 0;
   const pauseReason = item => watchSignalPauseReason(item, latestSignals[item.secid], { scanner, offline: state.offline });
   const liveSignal = item => pauseReason(item) ? null : currentWatchSignal(item, latestSignals[item.secid]);
@@ -136,6 +136,7 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
                         ${strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>策略：${esc(strategyLabel(id))}</option>`).join('')}
                       </select>
                     </div>
+                    ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}
                   </td>
                   <td class="num">
@@ -144,7 +145,7 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
                       <div class="hint mt-4">${item.valuationBasisPending ? '原账本成本（待确认）' : '成本'}：${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</div>
                       ${weightInfo ? `<div class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占 ${weightInfo.weightPct}%` : ''}</div>` : ''}
                       <div class="hint">最高价：${fmtPrice(peak)}</div>
-                      ${item.preferredStrategy === 'atr_vol_trend' ? renderChandelierRisk(item, sig) : trailingStop ? `<div class="hint down"><strong>移动止盈线：${fmtPrice(trailingStop)}</strong></div>`
+                      ${item.preferredStrategy === 'atr_vol_trend' ? renderChandelierRisk(item, sig, options) : trailingStop ? `<div class="hint down"><strong>移动止盈线：${fmtPrice(trailingStop)}</strong></div>`
                         : item.peakNeedsReview ? '<div class="hint">历史峰值待复核</div>' : '<div class="hint">浮盈满+8%自动启动追踪止盈</div>'}` : ''}
                     ${item.positionStatus === 'sold_watch' ? `
                       <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>
@@ -201,9 +202,10 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
     </section>
   `;
 
+  bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   document.getElementById('btn-add-watch').onclick = () => openWatchDialog();
   const scanAllBtn = document.getElementById('btn-scan-all');
-  scanAllBtn.onclick = () => runAction('/api/scan/now', {}, '全量扫盘完成', { button: scanAllBtn, busyText: '扫盘中…' });
+  scanAllBtn.onclick = () => runAction('scanNow', {}, '全量扫盘完成', { button: scanAllBtn, busyText: '扫盘中…' });
 
   workspace.querySelectorAll('[data-watch-filter]').forEach(btn => {
     btn.onclick = () => { state.watchFilter = btn.dataset.watchFilter; render(); };
@@ -226,7 +228,7 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
       const item = watchlist.find(w => w.id === sel.dataset.quickStrategy);
       if (!item) return;
       const nextStrat = sel.value;
-      const saved = await runAction('/api/watchlist/strategy', {
+      const saved = await runAction('bindWatchStrategy', {
         id: item.id,
         decisionRevision: item.decisionRevision,
         strategy: nextStrat
@@ -236,7 +238,7 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
   });
 
   workspace.querySelectorAll('[data-scan-one]').forEach(btn => {
-    btn.onclick = () => runAction('/api/scan/target', { id: btn.dataset.scanOne }, '单标扫盘完成', { button: btn, busyText: '扫盘中…' });
+    btn.onclick = () => runAction('scanTarget', { id: btn.dataset.scanOne }, '单标扫盘完成', { button: btn, busyText: '扫盘中…' });
   });
   workspace.querySelectorAll('[data-bt-one]').forEach(btn => {
     btn.onclick = () => {
@@ -260,17 +262,17 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
     const item = watchlist.find(w => w.id === btn.dataset.markFlat);
     btn.onclick = () => {
       if (confirm(`确认将 ${item.name} 重置为空仓观察状态？此操作会清空当前持仓股数、成本与保护线状态。`)) {
-        runAction('/api/watchlist/position', {
+        runAction('updatePosition', {
           id: item.id, decisionRevision: item.decisionRevision, positionStatus: 'flat'
         }, '已重置为空仓观察状态', { button: btn });
       }
     };
   });
   workspace.querySelectorAll('[data-review]').forEach(btn => {
-    btn.onclick = () => runAction('/api/signals/review', { id: btn.dataset.review }, 'AI 二次复核完成', { button: btn, busyText: '复核中…' });
+    btn.onclick = () => runAction('reviewSignal', { id: btn.dataset.review }, 'AI 二次复核完成', { button: btn, busyText: '复核中…' });
   });
   workspace.querySelectorAll('[data-email]').forEach(btn => {
-    btn.onclick = () => runAction('/api/signals/email', { id: btn.dataset.email }, '信号已推送至已启用通道', { button: btn, busyText: '推送中…' });
+    btn.onclick = () => runAction('pushSignal', { id: btn.dataset.email }, '信号已推送至已启用通道', { button: btn, busyText: '推送中…' });
   });
   workspace.querySelectorAll('[data-edit-watch]').forEach(btn => {
     btn.onclick = () => openWatchDialog(watchlist.find(w => w.id === btn.dataset.editWatch));
@@ -279,7 +281,7 @@ export function renderWatchlist({ workspace, state, render, openWatchDialog, ope
     const item = watchlist.find(w => w.id === btn.dataset.delWatch);
     btn.onclick = () => {
       if (confirm('确认移除该自选标的？')) {
-        runAction('/api/watchlist/delete', { id: item.id, decisionRevision: item.decisionRevision }, '已删除自选标的', { button: btn, busyText: '删除中…' });
+        runAction('deleteWatchItem', { id: item.id, decisionRevision: item.decisionRevision }, '已删除自选标的', { button: btn, busyText: '删除中…' });
       }
     };
   });

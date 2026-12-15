@@ -298,7 +298,8 @@ export function runRotationBacktest({
   minCommission = DEFAULT_MIN_COMMISSION,
   slippageRate = DEFAULT_SLIPPAGE_RATE,
   rebalancePeriod = ROTATION_REBALANCE_DAYS,
-  startDateOverride = null
+  startDateOverride = null,
+  includeTrace = false
 }) {
   if (!Array.isArray(marketDailyBars) || marketDailyBars.length < ROTATION_WARMUP + 5) {
     throw new AppError('上证指数连续日 K 不足，无法构建 ETF 轮动回测日历', { code: 'insufficient_history', status: 400 });
@@ -393,6 +394,7 @@ export function runRotationBacktest({
   const trades = [];
   const rebalanceLogs = [];
   const curve = [];
+  const trace = includeTrace ? { days: [], executions: [] } : null;
 
   for (let dayOffset = 0; dayOffset < simDates.length; dayOffset++) {
     const t = simDates[dayOffset];
@@ -446,6 +448,8 @@ export function runRotationBacktest({
         const sale = settleSale(gross, fee, holding.entryCost, 1);
         cash = cash + gross - fee;
         totalFees += fee;
+        trace?.executions.push({ date: t, code: holding.code, side: 'sell', price: fill, shares: holding.shares,
+          fee, reason: pendingSell.reason });
         trades.push({
           code: holding.code,
           entryDate: holding.entryDate,
@@ -478,6 +482,8 @@ export function runRotationBacktest({
             const fee = tradeFee(gross, commissionRate, 0, minCommission);
             cash = Math.max(0, cash - gross - fee);
             totalFees += fee;
+            trace?.executions.push({ date: t, code: pendingBuy.code, side: 'buy', price: fill, shares: qty,
+              fee, reason: pendingBuy.reason });
             holding = {
               code: pendingBuy.code,
               sym: targetState.sym,
@@ -576,6 +582,7 @@ export function runRotationBacktest({
       valuationEstimated,
       equalWeightEstimated
     });
+    if (trace) trace.days.push({ ...curve.at(-1), cash, shares: holding?.shares ?? 0, chandelierStop: null, stage: null });
 
     // 收盘决策与下一交易日撮合分开。末日照常生成决定与建议。
     const isLast = dayOffset === simDates.length - 1;
@@ -736,6 +743,7 @@ export function runRotationBacktest({
     currentSuggestion: lastEvalSuggestion,
     equityCurve: downsampleCurve(curve, 180, baseMetrics.inSampleEnd),
     rebalanceLogs: rebalanceLogs.slice(-80).reverse(),
-    trades: trades.slice(-60).reverse()
+    trades: trades.slice(-60).reverse(),
+    ...(trace ? { trace, rebalanceTrace: rebalanceLogs } : {})
   };
 }

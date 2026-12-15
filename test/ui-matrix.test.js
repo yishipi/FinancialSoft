@@ -3,15 +3,57 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { BACKTEST_STRATEGIES } from '../src/backtester.js';
+import { BACKTEST_STRATEGIES, compareAllStrategies } from '../src/backtester.js';
+import { normalizeSymbol } from '../src/input.js';
 import { startApp } from '../src/main.js';
 import { marketHistoryVersion } from '../src/market/history.js';
 import { DAILY_STRATEGY_IDS, invalidateAtrBacktest, pickMatrixWinner, sortBacktestResults } from '../public/views/backtest.js';
 import { GLOSSARY, infoTip, STRATEGY_SHORT_NAMES, strategyTip } from '../public/views/shared.js';
-import { INTRADAY_STRATEGIES } from '../src/intradayBacktester.js';
 import { builtInExchangeHolidays } from '../src/tradingClock.js';
+import { createApi, createTransport } from '../public/api.js';
 
 const closedDays = new Set(builtInExchangeHolidays());
+
+test('控制台 API 使用具名调用并保留查询、授权、离线和错误契约', async () => {
+  const saved = new Map();
+  const requests = [];
+  const errors = [];
+  const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) };
+  const transport = createTransport({ storage, fetchImpl: async (path, request) => {
+    requests.push({ path, ...request });
+    if (path === '/api/session') return Response.json({ session: 'test-session' });
+    if (path === '/api/scan/now') return Response.json({ code: 'session_required', error: '已失效' }, { status: 401 });
+    return Response.json({ ok: true });
+  } });
+  let offline = false;
+  const api = createApi(transport, { beforeCommand() { if (offline) throw new Error('只读'); }, onError: error => errors.push(error) });
+  await transport.bootstrapSession('launch');
+  const signal = AbortSignal.timeout(1000);
+  await api.getState({ reviewDate: '2026-06-01', health: true, signal });
+  await api.getBacktestVersions(['SH600000', 'SZ159915'], { benchmarkCode: 'sh000300' });
+  await api.saveWatchItem({ code: '600000', decisionRevision: 0 });
+  assert.deepEqual(requests.map(({ path, method }) => [method, path]), [
+    ['POST', '/api/session'],
+    ['GET', '/api/state?health=1&reviewDate=2026-06-01'],
+    ['GET', '/api/backtest/version?code=SH600000&code=SZ159915&benchmarkCode=sh000300'],
+    ['POST', '/api/watchlist/save']
+  ]);
+  assert.equal(requests[1].signal, signal);
+  assert.equal(requests[1].headers.Authorization, 'Bearer test-session');
+  assert.deepEqual(JSON.parse(requests[3].body), { code: '600000', decisionRevision: 0 });
+  offline = true;
+  await assert.rejects(api.scanNow(), /只读/);
+  assert.equal(requests.length, 4);
+  offline = false;
+  await assert.rejects(api.scanNow(), { status: 401, code: 'session_required' });
+  assert.equal(saved.size, 0);
+  assert.equal(errors.length, 2);
+
+  const adapter = { request: async args => args };
+  assert.deepEqual(await createApi(createTransport({ adapter })).getDailyReview('2026-06-01'), {
+    method: 'GET', path: '/api/review/daily?date=2026-06-01', body: undefined, signal: undefined
+  });
+});
 
 function syntheticDailyBars(count = 130, base = 10, trend = 0.0025) {
   const bars = [];
@@ -43,6 +85,140 @@ function syntheticDailyBars(count = 130, base = 10, trend = 0.0025) {
   return bars;
 }
 
+test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离线切换', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-mobile-'));
+  const app = await startApp({ root, port: 0, marketMode: 'sandbox', autoSchedule: false, autoDailyReview: false });
+  let browser;
+  try {
+    const { chromium } = await import('playwright-core');
+    browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await page.clock.install();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => {
+      let hidden = false;
+      Object.defineProperty(document, 'hidden', { get: () => hidden });
+      window.setTestVisibility = next => {
+        hidden = next;
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+    });
+    let stateReads = 0;
+    let disconnected = false;
+    await page.route('**/api/state*', route => {
+      stateReads++;
+      return disconnected ? route.abort('failed') : route.continue();
+    });
+    await page.goto(app.launchUrl);
+    await page.locator('#btn-scan-now').waitFor();
+
+    const nav = page.locator('nav');
+    assert.equal(await nav.evaluate(el => getComputedStyle(el).position), 'fixed');
+    const navBox = await nav.boundingBox();
+    assert.ok(Math.abs(navBox.y + navBox.height - 844) < 2);
+
+    await page.evaluate(() => window.setTestVisibility(true));
+    const readsWhileHidden = stateReads;
+    await page.clock.runFor(16_000);
+    assert.equal(stateReads, readsWhileHidden);
+    let resume = page.waitForResponse('**/api/state');
+    await page.evaluate(() => window.setTestVisibility(false));
+    await resume;
+    assert.equal(stateReads, readsWhileHidden + 1);
+    await page.evaluate(() => { window.setTestVisibility(true); window.setTestVisibility(false); });
+    await page.clock.runFor(250);
+    assert.equal(stateReads, readsWhileHidden + 1);
+    resume = page.waitForResponse('**/api/state');
+    await page.clock.runFor(1000);
+    await resume;
+
+    disconnected = true;
+    await page.clock.fastForward(8000);
+    await page.locator('#offline-status').waitFor();
+    assert.match(await page.locator('#offline-status').textContent(), /只读缓存.*上次同步/);
+    let scanCommands = 0;
+    await page.route('**/api/scan/now', route => { scanCommands++; return route.abort(); });
+    await page.locator('#btn-scan-now').tap();
+    await page.locator('#notice').getByText(/只能查看上次同步的数据/).waitFor();
+    assert.equal(scanCommands, 0);
+    disconnected = false;
+    await page.clock.fastForward(8000);
+    await page.locator('#offline-status').waitFor({ state: 'hidden' });
+
+    await nav.locator('[data-view="settings"]').tap();
+    const oldStateFetched = Promise.withResolvers();
+    const deliverOldState = Promise.withResolvers();
+    await page.route('**/api/state', async route => {
+      const response = await route.fetch();
+      oldStateFetched.resolve();
+      await deliverOldState.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await nav.locator('[data-view="dashboard"]').tap();
+    await oldStateFetched.promise;
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.locator('#offline-status').waitFor();
+    const offlineMessage = await page.locator('#offline-status').textContent();
+    const lateResponse = page.waitForResponse('**/api/state');
+    deliverOldState.resolve();
+    await (await lateResponse).finished();
+    await page.locator('#btn-scan-now').tap();
+    await page.locator('#notice').getByText(/只能查看上次同步的数据/).waitFor();
+    assert.equal(await page.locator('#offline-status').textContent(), offlineMessage);
+    assert.equal(await page.locator('.connection.online').count(), 0);
+    assert.equal(scanCommands, 0);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await page.clock.runFor(1000);
+    await page.locator('#offline-status').waitFor({ state: 'hidden' });
+
+    await nav.locator('[data-view="watchlist"]').tap();
+    await page.locator('#btn-add-watch').tap();
+    const dialog = await page.locator('#editor').boundingBox();
+    assert.ok(Math.abs(dialog.width - 390) < 2 && Math.abs(dialog.height - 844) < 2);
+    const afterClose = page.waitForResponse('**/api/state');
+    await page.locator('#editor .cancel').tap();
+    await afterClose;
+
+    const bars = syntheticDailyBars();
+    const result = compareAllStrategies({ bars, symbol: normalizeSymbol('600000'), includeChart: true });
+    await page.route('**/api/backtest/run', route => route.fulfill({ json: { ...result, canBind: false, timeframe: 'day' } }));
+    await nav.locator('[data-view="backtest"]').tap();
+    await page.locator('#bt-form [name="code"]').fill('SH600000');
+    await page.locator('#bt-form button[type="submit"]').tap();
+    await page.locator('[data-bt-strat]').first().tap();
+    const chart = page.locator('#bt-kline-box .kline-canvas');
+    await chart.locator('canvas').first().waitFor();
+    await chart.scrollIntoViewIfNeeded();
+    const stage = await chart.boundingBox();
+    assert.ok(stage.width <= 390);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    const divider = chart.locator('.kline-sample-divider');
+    const dividerLeft = await divider.evaluate(el => el.style.left);
+    assert.ok(dividerLeft);
+    const cdp = await page.context().newCDPSession(page);
+    const y = Math.round(stage.y + 90);
+    const x = Math.round(stage.x + 60);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    for (let offset = 25; offset <= 125; offset += 25) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + offset, y }] });
+      await page.clock.runFor(24);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForFunction(left => {
+      const marker = document.querySelector('#bt-kline-box .kline-sample-divider');
+      return marker && (marker.hidden || marker.style.left !== left);
+    }, dividerLeft);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('DAILY_STRATEGY_IDS, STRATEGY_SHORT_NAMES, and GLOSSARY stay in sync with BACKTEST_STRATEGIES', () => {
   const backendIds = BACKTEST_STRATEGIES.map(s => s.id);
   assert.deepEqual(DAILY_STRATEGY_IDS, backendIds);
@@ -54,42 +230,41 @@ test('DAILY_STRATEGY_IDS, STRATEGY_SHORT_NAMES, and GLOSSARY stay in sync with B
   assert.match(html, /class="info-tip"/);
   assert.match(html, /data-tip=/);
   assert.equal(/\bstyle\s*=/i.test(html), false);
-  for (const strategy of INTRADAY_STRATEGIES) {
-    const tip = strategyTip(strategy.id, strategy.name, strategy.description);
-    assert.match(tip, /class="info-tip"/);
-    assert.ok(!tip.includes('strat:'));
-  }
   assert.equal(infoTip('strat:unknown'), '');
   assert.match(strategyTip('unknown', '新策略', '策略自身说明'), /策略自身说明/);
 });
 
 test('失效风格证据同时撤销第 9 套绑定和最优高亮，即使旧对象已无 token', () => {
   const atr = { strategyId: 'atr_vol_trend', bindingToken: null, inSampleRankScore: 100 };
-  const best = { strategyId: 'rsrs', bindingToken: 'keep', inSampleRankScore: 90 };
-  const next = { strategyId: 'dual_thrust', inSampleRankScore: 70 };
+  const best = { strategyId: 'asymmetric_reentry', bindingToken: 'keep', inSampleRankScore: 90 };
+  const next = { strategyId: 'vp_mean_reversion', inSampleRankScore: 70 };
   const data = { bestStrategyId: atr.strategyId, styleHistoryVersion: 'expired', results: [atr, best, next] };
   invalidateAtrBacktest(data);
   assert.equal(data.styleHistoryVersion, null);
-  assert.equal(data.bestStrategyId, 'rsrs');
+  assert.equal(data.bestStrategyId, 'asymmetric_reentry');
   assert.equal(best.bindingToken, 'keep');
   assert.ok(atr.inSampleUnavailableReason);
   assert.ok(atr.comparisonUnavailableReason);
+  const reduced = { bestStrategyId: atr.strategyId, styleHistoryVersion: 'expired', results: [atr, best] };
+  invalidateAtrBacktest(reduced);
+  assert.equal(reduced.bestStrategyId, null);
+  assert.equal(best.bindingToken, 'keep');
 });
 
 test('pickMatrixWinner selects expected champion across highlight criteria and respects canCompare', () => {
   const sample = {
-    bestStrategyId: 'market_vp_trend',
+    bestStrategyId: 'vp_mean_reversion',
     historyCoverage: { canCompare: true },
     results: [
-      { strategyId: 'market_vp_trend', totalReturnPct: 14, oosReturnPct: 5, excessReturnPct: 4, maxDrawdownPct: 6, sharpe: 1.4 },
-      { strategyId: 'rsrs', totalReturnPct: 22, oosReturnPct: 3, excessReturnPct: 12, maxDrawdownPct: 14, sharpe: 1.1 },
-      { strategyId: 'vp_mean_reversion', totalReturnPct: 9, oosReturnPct: 8.5, excessReturnPct: -1, maxDrawdownPct: 3.2, sharpe: 0.9 }
+      { strategyId: 'vp_mean_reversion', totalReturnPct: 14, oosReturnPct: 5, excessReturnPct: 4, maxDrawdownPct: 6, sharpe: 1.4 },
+      { strategyId: 'asymmetric_reentry', totalReturnPct: 22, oosReturnPct: 3, excessReturnPct: 12, maxDrawdownPct: 14, sharpe: 1.1 },
+      { strategyId: 'atr_vol_trend', totalReturnPct: 9, oosReturnPct: 8.5, excessReturnPct: -1, maxDrawdownPct: 3.2, sharpe: 0.9 }
     ]
   };
-  assert.equal(pickMatrixWinner(sample, 'best'), 'market_vp_trend');
-  assert.equal(pickMatrixWinner(sample, 'totalReturnPct'), 'rsrs');
-  assert.equal(pickMatrixWinner(sample, 'oosReturnPct'), 'vp_mean_reversion');
-  assert.equal(pickMatrixWinner(sample, 'minDrawdown'), 'vp_mean_reversion');
+  assert.equal(pickMatrixWinner(sample, 'best'), 'vp_mean_reversion');
+  assert.equal(pickMatrixWinner(sample, 'totalReturnPct'), 'asymmetric_reentry');
+  assert.equal(pickMatrixWinner(sample, 'oosReturnPct'), 'atr_vol_trend');
+  assert.equal(pickMatrixWinner(sample, 'minDrawdown'), 'atr_vol_trend');
   assert.equal(pickMatrixWinner({ ...sample, historyCoverage: { canCompare: false } }, 'totalReturnPct'), '');
   const tied = { ...sample, bestStrategyId: null, results: sample.results.map(result => ({
     ...result, maxDrawdownPct: 0, totalReturnPct: 0, oosReturnPct: 0
@@ -98,6 +273,25 @@ test('pickMatrixWinner selects expected champion across highlight criteria and r
   assert.deepEqual(sortBacktestResults([
     { maxDrawdownPct: null }, { maxDrawdownPct: NaN }, { maxDrawdownPct: 3 }, { maxDrawdownPct: 2 }
   ], { key: 'maxDrawdownPct', dir: 'asc' }).map(item => item.maxDrawdownPct), [2, 3, null, NaN]);
+});
+
+test('矩阵所有排名标准至少需要两套合格策略，平盘无基准时不产生冠军', () => {
+  const bars = syntheticDailyBars(110).map(({ date, volume }) => ({ date, open: 10, close: 10, high: 10, low: 10, volume }));
+  const actual = compareAllStrategies({ bars, symbol: { code: '600000', kind: 'stock' } });
+  const first = actual.results.find(row => row.strategyId === 'asymmetric_reentry');
+  assert.equal(actual.historyCoverage.canCompare, true);
+  assert.equal(actual.bestStrategyId, null);
+  assert.deepEqual(actual.results.filter(row => !row.comparisonUnavailableReason), [first]);
+
+  for (const [mode, metric] of [['best', 'inSampleRankScore'], ['totalReturnPct', 'totalReturnPct'],
+    ['excessReturnPct', 'excessReturnPct'], ['oosReturnPct', 'oosReturnPct'], ['minDrawdown', 'maxDrawdownPct']]) {
+    assert.equal(pickMatrixWinner(actual, mode), '', mode);
+    assert.equal(pickMatrixWinner({ ...actual, bestStrategyId: first.strategyId, results: [first] }, mode), '', mode);
+    assert.equal(pickMatrixWinner({ ...actual, results: [] }, mode), '', mode);
+    const second = { ...first, strategyId: 'vp_mean_reversion', [metric]: mode === 'minDrawdown' ? 1 : -1 };
+    assert.equal(pickMatrixWinner({ ...actual, bestStrategyId: first.strategyId, results: [first, second] }, mode), first.strategyId, mode);
+    assert.equal(pickMatrixWinner({ ...actual, results: [first, { ...second, [metric]: first[metric] }] }, mode), '', mode);
+  }
 });
 
 test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page jump, OOS split line, and watchlist × all-algorithms matrix', {
@@ -281,13 +475,13 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.route('**/api/watchlist/strategy', route => route.fulfill({
       status: 400, json: { code: 'invalid_request', error: '受控保存失败' }
     }), { times: 1 });
-    await stratSelect.selectOption('market_vp_trend');
+    await stratSelect.selectOption('vp_mean_reversion');
     await page.getByText('受控保存失败').waitFor();
     assert.equal(await stratSelect.inputValue(), 'auto');
     assert.equal(app.store.watchItem(etfItem.id).preferredStrategy, 'auto');
-    await stratSelect.selectOption('market_vp_trend');
+    await stratSelect.selectOption('vp_mean_reversion');
     await page.getByText(/实盘策略切换为/).waitFor();
-    assert.equal(app.store.watchItem(etfItem.id).preferredStrategy, 'market_vp_trend');
+    assert.equal(app.store.watchItem(etfItem.id).preferredStrategy, 'vp_mean_reversion');
     // 点击 Toast 立即关闭
     await page.locator('#notice').click();
     await page.locator('#notice').waitFor({ state: 'hidden' });
@@ -322,7 +516,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     assert.match(await page.locator('[data-bt-sort="totalReturnPct"]').textContent(), /▼/);
 
     const totalWatch = app.store.listWatchlist().filter(w => w.enabled).length;
-    // 3. 一键批量回测全部自选 -> 生成纵向标的 × 横向 8 套算法对比矩阵，高亮最优并支持点击绑定
+    // 批量回测保留可核验的区间值，逐指标检查高亮和表尾统计。
     await page.locator('#btn-open-matrix').click();
     await page.getByRole('heading', { name: '回测矩阵', exact: true }).waitFor();
     const batchStarted = Promise.withResolvers();
@@ -337,12 +531,19 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await releaseBatch.promise;
       const response = await route.fetch();
       const result = await response.json();
-      const volumeTrend = result.results.find(item => item.strategyId === 'market_vp_trend');
+      const volumeTrend = result.results.find(item => item.strategyId === 'vp_mean_reversion');
       volumeTrend.inSampleUnavailableReason = '';
       volumeTrend.comparisonUnavailableReason = '样本外量价缺失';
       delete volumeTrend.bindingToken;
-      if (route.request().postDataJSON().code === 'SH600000') result.bestStrategyId = 'market_vp_trend';
-      else if (result.bestStrategyId === 'market_vp_trend') result.bestStrategyId = null;
+      const { code } = route.request().postDataJSON();
+      if (code === 'SH600000') result.bestStrategyId = 'vp_mean_reversion';
+      else if (result.bestStrategyId === 'vp_mean_reversion') result.bestStrategyId = null;
+      if (code === 'SH512880') {
+        for (const item of result.results.filter(row => row.strategyId !== 'asymmetric_reentry')) {
+          item.inSampleUnavailableReason = item.comparisonUnavailableReason = '测试：缺少复盘所需量价';
+          delete item.bindingToken;
+        }
+      }
       await route.fulfill({ response, json: result });
     };
     await page.route('**/api/backtest/run', withIncompleteVolume);
@@ -368,12 +569,23 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     const drawdownWinners = await page.locator('#bt-matrix-section .matrix-cell-best').count();
     assert.ok(drawdownWinners > 0 && drawdownWinners <= totalWatch);
     assert.equal(await page.locator('#bt-matrix-section tfoot .matrix-summary-row').count(), 1);
-    const volumeTrendFooter = page.locator('#bt-matrix-section tfoot td').nth(1);
-    assert.equal(await page.locator('.matrix-cell-best[data-matrix-inspect-strat="market_vp_trend"]').count(), 1);
-    assert.match(await volumeTrendFooter.innerText(), new RegExp(`最优 1/${totalWatch}`));
+    const volumeTrendFooter = page.locator('#bt-matrix-section tfoot td').nth(DAILY_STRATEGY_IDS.indexOf('vp_mean_reversion') + 1);
+    assert.equal(await page.locator('.matrix-cell-best[data-matrix-inspect-strat="vp_mean_reversion"]').count(), 1);
+    assert.match(await volumeTrendFooter.innerText(), new RegExp(`最优 1/${totalWatch - 1}`));
     assert.match(await volumeTrendFooter.innerText(), /区间均值 --/);
+    const loneCandidate = page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="asymmetric_reentry"]');
+    const loneFooter = page.locator('#bt-matrix-section tfoot td').nth(DAILY_STRATEGY_IDS.indexOf('asymmetric_reentry') + 1);
+    for (const mode of ['totalReturnPct', 'oosReturnPct', 'minDrawdown', 'best']) {
+      await page.locator(`[data-matrix-mode="${mode}"]`).click();
+      assert.doesNotMatch(await loneCandidate.getAttribute('class'), /matrix-cell-best/);
+      assert.match(await loneCandidate.locator('.matrix-cell-ret').innerText(), /%/);
+      assert.match(await loneFooter.innerText(), /均收益/);
+      assert.doesNotMatch(await loneFooter.innerText(), new RegExp(`最优 \\d+/${totalWatch}(?!\\d)`));
+    }
 
     // 无变化的轮询保留输入控件与横向滚动。断线时降级为历史查看。
+    const desktopViewport = page.viewportSize();
+    await page.setViewportSize({ width: 540, height: desktopViewport.height });
     const versionResponse = () => page.waitForResponse(response => response.url().includes('/api/backtest/version?'));
     const matrixField = page.locator('#matrix-form [name="initialCapital"]');
     await matrixField.focus();
@@ -388,6 +600,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.clock.runFor(50);
     assert.equal(await matrixField.evaluate(el => el === document.activeElement && el.dataset.focusProbe), 'before-poll');
     assert.equal(await matrixScroller.evaluate(el => el.scrollLeft), scrollBeforePoll);
+    await page.setViewportSize(desktopViewport);
 
     await page.route('**/api/state', route => route.abort('failed'));
     await page.clock.fastForward(8000);
@@ -401,7 +614,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     // 切换高亮标准到「最低回撤」并点击某单元格查看详情
     await page.locator('[data-matrix-mode="minDrawdown"]').click();
     assert.ok(await page.locator('#bt-matrix-section .matrix-cell-best').count() <= totalWatch);
-    assert.equal(await page.locator('.matrix-cell-best[data-matrix-inspect-strat="market_vp_trend"]').count(), 0);
+    assert.equal(await page.locator('.matrix-cell-best[data-matrix-inspect-strat="vp_mean_reversion"]').count(), 0);
     assert.equal(await volumeTrendFooter.innerText(), '--');
 
     // 旧单标请求继续更新匹配的矩阵行，详情保持用户后来选择的标的和策略。
@@ -422,7 +635,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await page.locator('#bt-form button[type="submit"]').click();
       await delayedRunStarted.promise;
       await page.locator('nav [data-view="matrix"]').click();
-      await page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="rsrs"]').click();
+      await page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="asymmetric_reentry"]').click();
       await page.getByText(/回测适配诊断 · 证券ETF/).waitFor();
     } finally {
       releaseDelayedRun.resolve();
@@ -430,9 +643,9 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('#bt-form button[type="submit"]:not(:disabled)').waitFor();
     assert.equal(await page.locator('#bt-form [name="code"]').inputValue(), 'SH512880');
     assert.equal(await page.getByText(/回测适配诊断 · 证券ETF/).count(), 1);
-    assert.equal(await page.locator('.row-selected[data-bt-strat="rsrs"]').count(), 1);
+    assert.equal(await page.locator('.row-selected[data-bt-strat="asymmetric_reentry"]').count(), 1);
     await page.locator('nav [data-view="matrix"]').click();
-    assert.equal(await page.locator('[data-matrix-inspect-secid="1.600000"][data-matrix-inspect-strat="market_vp_trend"]')
+    assert.equal(await page.locator('[data-matrix-inspect-secid="1.600000"][data-matrix-inspect-strat="vp_mean_reversion"]')
       .getByText('区间量价缺失 · 区间指标仅供查看').count(), 0);
 
     await page.locator('[data-matrix-inspect-secid="1.600000"]').first().click();

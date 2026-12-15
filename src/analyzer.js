@@ -1,7 +1,6 @@
 import { BACKTEST_BOUND_IDS, BACKTEST_WARMUP, evaluateStrategySignal } from './backtester.js';
 import { calcATR, computeTechnicalSnapshot } from './indicators.js';
 import { isBarDate } from './input.js';
-import { MINUTE_PRICES_ENABLED } from './market/features.js';
 import { canSellOnPurchaseDay } from './market/exchangeRules.js';
 import { atrStopThreshold, evaluateHoldingRisk, evaluatePostSaleReentry, holdingSaleAvailability, REENTRY_DIP_DISCOUNT, REENTRY_WINDOW_DAYS, STOP_LOSS_COOLDOWN_DAYS, toShanghaiDateStr } from './positionRisk.js';
 import { ACTION_LABELS, ACTION_RANK, CHANDELIER_EXIT_BASIS, clampScore as clamp, mapScoreToAction } from './signalActions.js';
@@ -187,7 +186,6 @@ export function analyzeMarket(overview, settings = {}) {
  */
 export function analyzeTarget(bundle, marketResult, settings = {}, marketOverview = null) {
   const { watchItem, quote, announcements = [] } = bundle;
-  const trends = MINUTE_PRICES_ENABLED ? bundle.trends : null;
   const posStatus = watchItem.positionStatus || 'flat';
   const openedDateStr = toShanghaiDateStr(watchItem.positionOpenedAt);
   const availability = holdingSaleAvailability(watchItem, quote.quoteDate);
@@ -200,9 +198,8 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   const price = quote.price;
   const pct = quote.pctChange ?? 0;
   const daily = computeTechnicalSnapshot(dailyKline || []);
-  const m30 = MINUTE_PRICES_ENABLED ? computeTechnicalSnapshot(bundle.min30Kline || []) : null;
 
-  // 1. 趋势与多周期技术面 (30%)
+  // 1. 日线趋势技术 (30%)
   let trendScore = 50;
   if (daily) {
     const { ma5, ma10, ma20, ma60, macd, boll } = daily;
@@ -246,16 +243,6 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
         trendScore -= 10;
         risks.push(`触及或突破布林上轨压力区(%B=${boll.percentB})，防短线回撤`);
       }
-    }
-  }
-  // 30分钟短周期共振
-  if (m30?.macd) {
-    if (m30.macd.goldenCross || (m30.macd.hist > 0 && m30.macd.histTurningUp)) {
-      trendScore += 7;
-      reasons.push('30分钟短周期 MACD 向上共振');
-    } else if (m30.macd.deathCross || (m30.macd.hist < 0 && !m30.macd.histTurningUp)) {
-      trendScore -= 7;
-      risks.push('30分钟短周期动能转弱');
     }
   }
   trendScore = clamp(trendScore);
@@ -328,16 +315,6 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     }
   }
 
-  if (trends?.avgPrice && price) {
-    const distAvg = ((price - trends.avgPrice) / trends.avgPrice) * 100;
-    if (distAvg >= 0.3 && trends.aboveAvgRatio >= 60) {
-      capitalScore += 10;
-      reasons.push(`分时稳居均价线(${fmtNum(trends.avgPrice)})上方，承接有力`);
-    } else if (distAvg <= -0.5 && trends.aboveAvgRatio <= 40) {
-      capitalScore -= 10;
-      risks.push(`分时持续运行于均价线(${fmtNum(trends.avgPrice)})下方，日内偏弱`);
-    }
-  }
   capitalScore = clamp(capitalScore);
 
   // 4. 大盘共振维度 (15%)
@@ -440,7 +417,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   const chandelierExit = posStatus === 'holding' && !sellLocked && positionBasisReady &&
     chandelier?.status === 'active' && chandelier.triggered === true;
   const stylePause = isAtrStyle ? bundle.styleDataError || '' : '';
-  const scoringPause = bundle.marketDataError || (MINUTE_PRICES_ENABLED && bundle.minuteKlineError) || stylePause;
+  const scoringPause = bundle.marketDataError || stylePause;
   const chandelierPause = chandelier?.gapReason ? `${chandelier.gapDetectedAt} ${chandelier.gapReason}` : '';
   const dataPausedReason = targetPause || chandelierPause || (!chandelierExit ? scoringPause : '');
   const volumePriceStrategy = VOLUME_PRICE_STRATEGIES.has(activeStrategy) || isAtrStyle;
@@ -593,10 +570,9 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     } else if (hasBoundStrategy) {
       // 日K缺失时已绑定策略绝不退回通用过热宽卖逻辑，仅保留上方动态止损与移动止盈
     } else if (profitPct != null && profitPct >= 2.5) {
-      const vwapSig = shortTerm.algorithms.vwapZ?.signal;
       const rbState = shortTerm.algorithms.rBreaker?.state;
       const ovSig = shortTerm.algorithms.overnight?.signal;
-      const shortOverheated = vwapSig === 'overbought_t_sell' || rbState === 'reversal_sell' ||
+      const shortOverheated = rbState === 'reversal_sell' ||
         ovSig === 'gap_fade_risk' || ovSig === 'short_reversal_sell' || (daily?.rsi6 != null && daily.rsi6 >= 72);
       if (shortOverheated) {
         if (shortTerm.regime.state === 'trend_up') {
@@ -612,7 +588,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     }
   } else if (posStatus === 'sold_watch' && lastSellPrice > 0 && price != null) {
     const vsSellPct = +(((price - lastSellPrice) / lastSellPrice) * 100).toFixed(2);
-    // 若单标的已绑定具体回测策略（如 rsrs / dual_thrust / asymmetric_reentry），绝不用通用回接逻辑覆盖同源策略结果！
+    // 已绑定单标策略时，卖后回接沿用该策略的回测规则。
     if (canRunBoundSignal) {
       if (activeStrategy === 'asymmetric_reentry' && boundStrategySignal?.reentryType) {
         const isDip = boundStrategySignal.reentryType === 'dip_reentry';
@@ -664,8 +640,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
           bollB: daily?.boll?.percentB, rsi6: daily?.rsi6, rsrsScore,
           kalmanVelocity: shortTerm.algorithms.kalman?.velocityPct,
           dayReturn: dailyKline.at(-2)?.close > 0 ? price / dailyKline.at(-2).close - 1 : 0,
-          additionalDipSignal: shortTerm.algorithms.rBreaker?.state === 'reversal_buy' ||
-            shortTerm.algorithms.vwapZ?.signal === 'oversold_t_buy'
+          additionalDipSignal: shortTerm.algorithms.rBreaker?.state === 'reversal_buy'
         });
         if (reentry === 'dip_reentry') {
           reentryHint = {
@@ -759,7 +734,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     actionLabel: chandelierExit ? '吊灯保护线触发卖出' : ACTION_LABELS[action],
     confidence: chandelierExit ? 0 : confidence,
     dimensions: chandelierExit ? [] : [
-      { key: 'trend', label: MINUTE_PRICES_ENABLED ? '趋势与多周期技术' : '日线趋势技术', weight: 30, score: trendScore },
+      { key: 'trend', label: '日线趋势技术', weight: 30, score: trendScore },
       { key: 'momentum', label: '超买超卖与动量', weight: 15, score: momentumScore },
       { key: 'capital', label: '量价与主力资金', weight: 25, score: capitalScore },
       { key: 'market', label: '大盘强弱共振', weight: 15, score: marketScore },
@@ -772,7 +747,6 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       resistance,
       ma5: daily?.ma5 ?? null,
       ma20: daily?.ma20 ?? null,
-      avgPrice: chandelierExit ? null : trends?.avgPrice ?? null,
       suggestedStopLoss: chandelierExit ? chandelier.stopEffectivePrice : suggestedStopLoss,
       suggestedTakeProfit,
       trailingStopPrice: isAtrStyle ? null : trailingStopPrice,

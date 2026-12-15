@@ -1,3 +1,4 @@
+import { prepareExecutionFixture } from '../test-support/backtestFixtures.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,8 +11,6 @@ import { publishTestHistory, testHistoryLevels, testSignalLevels } from '../test
 import { compareAllStrategies, evaluateStrategySignal, getExchangeLimitPrices, runBacktest } from '../src/backtester.js';
 import { calcRSI } from '../src/indicators.js';
 import { AppError, decimal, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from '../src/input.js';
-import { compareIntradayStrategies, evaluateIntradaySignal, runIntradayBacktest, sessionVwap } from '../src/intradayBacktester.js';
-import { aggregateIntradayByDay, intradayCloseTimes } from '../src/intradayKlines.js';
 import { parseTencentQuotePayload, SandboxMarketCollector } from '../src/marketData.js';
 import { canSellOnPurchaseDay, openingFillPrice } from '../src/market/exchangeRules.js';
 import { backtestInputVersion, MarketHistory, marketBasisBreaks, marketHistoryVersion } from '../src/market/history.js';
@@ -314,12 +313,11 @@ test('回测独立验证证券名称，过期的 ST 报价仍拦截且缺少名�
   t.after(() => store.close());
   const dates = weekdays(3);
   const date = dates.at(-1);
-  const market = marketFor(store, () => at(date, '16:00'), async () => offline, { minutePricesEnabled: true });
+  const market = marketFor(store, () => at(date, '16:00'), async () => offline);
   let name = '*ST测试';
   market.fetchQuoteWithFallback = async () => ({ ...quote(date, '14:30', 15), name });
   market.history.sources = [{ id: 'daily', bars: async () => dates.map(day => closedBar(day)) }];
   await assert.rejects(market.collectBacktestHistory(symbol), /ST/);
-  await assert.rejects(market.collectIntradayBacktestHistory(symbol), /ST/);
   assert.equal(store.readMarketHistory(symbol.tencentCode), null);
   name = symbol.code;
   await assert.rejects(market.collectBacktestHistory(symbol), { code: 'data_unavailable' });
@@ -557,11 +555,15 @@ test('等待基准跨过五分钟时拒绝写峰值、历史信号及推送', as
 
 test('平盘回测无唯一最优，短区间年化和不足窗口按真实天数报告', () => {
   const bars = weekdays(110).map(day => closedBar(day));
-  const result = compareAllStrategies({ symbol, bars });
+  const soleCandidate = compareAllStrategies({ symbol, bars });
+  assert.equal(soleCandidate.bestStrategyId, null);
+  assert.equal(soleCandidate.results.filter(row => !row.inSampleUnavailableReason).length, 1);
+  assert.match(soleCandidate.diagnosis, /不足两套/);
+  const result = compareAllStrategies({ symbol, bars, historyEvidence: { marketDailyBars: bars, styleMarketDailyBars: bars } });
   assert.equal(result.bestStrategyId, null);
   assert.equal(result.historyCoverage.canCompare, true);
   assert.equal(result.historyCoverage.canRank, false);
-  assert.equal(result.results.length, 9);
+  assert.equal(result.results.length, 3);
   assert.ok(result.results.every(r => r.tradeCount === 0 && r.excessReturnPct === 0));
   assert.match(result.diagnosis, /无差异/);
   assert.match(result.diagnosis, /持平/);
@@ -689,7 +691,7 @@ test('基线自选库原地升级后仍可编辑、更新状态和绑定策略',
     assert.equal(store.watchItem('legacy-sold').hasOpenedPosition, 1);
     assert.equal(store.saveWatchItem({ ...original, name: '已编辑' }).decisionRevision, 1);
     assert.equal(store.updateWatchPosition('legacy', { positionStatus: 'holding', costPrice: 10 }).decisionRevision, 2);
-    assert.equal(store.setWatchPreferredStrategy('legacy', 'rsrs').decisionRevision, 3);
+    assert.equal(store.setWatchPreferredStrategy('legacy', 'asymmetric_reentry').decisionRevision, 3);
   } finally {
     store.close();
     await rm(root, { recursive: true, force: true });
@@ -752,7 +754,7 @@ test('重建和后台日线更新按同一标的串行发布，后发更新从�
     await market.collectDailyHistory(symbol, 2);
     price = 10.8;
     rebuildWaiting = true;
-    const rebuild = market.rebuildTargetKlines(symbol, { periods: [] });
+    const rebuild = market.rebuildTargetKlines(symbol);
     await started.promise;
     price = 11;
     const background = market.history.read({ request: { get } }, symbol, 2, { force: true });
@@ -766,43 +768,6 @@ test('重建和后台日线更新按同一标的串行发布，后发更新从�
     const saved = store.readMarketHistory(symbol.tencentCode);
     assert.equal(saved.raw[0].close, 11);
     assert.equal(saved.priceRevision, 2);
-  } finally {
-    release.resolve();
-    store.close();
-  }
-});
-
-test('分钟采集在途时重建排在其后，重建结果和缓存保持一致', async () => {
-  const store = new FinancialStore(':memory:');
-  const date = '2025-03-03';
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  let minuteRequests = 0;
-  const market = marketFor(store, () => at(date, '16:00'), async url => {
-    const [code] = (new URL(url).searchParams.get('param') ?? '').split(',');
-    if (url.includes('fqkline')) return json({ data: { [code]: { day: [asRow({ ...closedBar(date), high: 10.1 })] } } });
-    if (!url.includes('mkline')) return offline;
-    const isFirstRequest = ++minuteRequests === 1;
-    if (isFirstRequest) {
-      started.resolve();
-      await release.promise;
-    }
-    const m60 = intradayCloseTimes('m60').map(time =>
-      [date + ' ' + time, time === '15:00' && !isFirstRequest ? 10.1 : 10, 10, 10.1, 10, 25]);
-    return json({ data: { [code]: { m60 } } });
-  }, { minutePricesEnabled: true });
-  market.fetchQuoteWithFallback = async () => ({ name: '重建标的' });
-  try {
-    const background = market.collectIntradayBacktestHistory(symbol, 'm60');
-    await started.promise;
-    const rebuild = market.rebuildTargetKlines(symbol, { periods: ['m60'] });
-    await new Promise(resolve => setImmediate(resolve));
-    const requestsWhileCollecting = minuteRequests;
-    release.resolve();
-    await Promise.all([background, rebuild]);
-    assert.equal(requestsWhileCollecting, 1);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60').at(-1).open, 10.1);
-    assert.equal(market.klineCache.has(`${symbol.tencentCode}:m60:320`), false);
   } finally {
     release.resolve();
     store.close();
@@ -823,7 +788,7 @@ test('旧日线算出的扫盘结果不能在重建后回写持仓', async () =>
   market.collectTargetBundle = async (...args) => {
     const staleBundle = await collect(...args);
     price = 12;
-    await market.rebuildTargetKlines(symbol, { periods: [] });
+    await market.rebuildTargetKlines(symbol);
     return staleBundle;
   };
   try {
@@ -962,23 +927,6 @@ test('从集合竞价报价回退到已收盘报价，无有效大盘时任务�
     assert.equal(result.lastStatus, 'failed');
     assert.match(result.lastMessage, /已核验的大盘快照/);
     assert.equal(sends, 0);
-  } finally { store.close(); }
-});
-
-test('成熟标的允许用少于 320 根的完整分钟窗口重建', async () => {
-  const store = new FinancialStore(':memory:');
-  const dates = weekdays(360);
-  const minutes = dates.slice(-60).flatMap(date => intradayCloseTimes('m60').map(time => [`${date} ${time}`, 10, 10, 10, 10, 25]));
-  const market = marketFor(store, () => at(dates.at(-1), '16:00'), async url => {
-    const [code] = new URL(url).searchParams.get('param')?.split(',') ?? [];
-    if (url.includes('fqkline')) return json({ data: { [code]: { day: dates.map(date => asRow(closedBar(date))) } } });
-    if (url.includes('mkline')) return json({ data: { [code]: { m60: minutes } } });
-    return offline;
-  }, { minutePricesEnabled: true });
-  try {
-    const result = await market.rebuildTargetKlines(symbol, { periods: ['m60'] });
-    assert.equal(result.dailyRawCount, 360);
-    assert.deepEqual(result.intradayRanges.m60, { first: dates.at(-60), last: dates.at(-1), count: 240 });
   } finally { store.close(); }
 });
 
@@ -1181,19 +1129,15 @@ test('日线扫描跳过分钟价格源和旧归档，报价的错误涨跌幅�
   market.history.sources = [{ id: 'fixture', bars: async () => raw }];
   market.fetchTencentQuote = async () => ({ ...quote(date, '10:35'), pctChange: -9, change: -0.9 });
   try {
-    store.upsertIntradayBars(symbol.secid, 'm30', [{ ...closedBar(date, 30), ts: `${date} 10:30` }]);
-    const before = store.intradayArchiveRevision(symbol.secid, 'm30');
     const watch = store.saveWatchItem({ ...symbol, name: '日线测试' });
     const scanner = new MarketScanner(store, {}, market, {});
     const result = await scanner.scanSingleTarget(watch.id);
     assert.equal(result.levels.dataPausedReason, '');
     assert.equal(result.pctChange, 0);
-    assert.equal(result.shortTerm.algorithms.vwapZ, null);
-    assert.equal(store.intradayArchiveRevision(symbol.secid, 'm30'), before);
     const bundle = await market.collectTargetBundle(watch);
-    assert.deepEqual(bundle.min30Kline, []);
-    assert.equal(bundle.trends, null);
-    assert.ok(requests.every(url => !/mkline|minute\/query|datalen=|klt=(15|30|60)\b/.test(url)));
+    assert.equal(Object.hasOwn(bundle, 'min30Kline'), false);
+    assert.equal(Object.hasOwn(bundle, 'trends'), false);
+    assert.ok(requests.every(url => !/mkline|minute\/query|(?:scale|klt)=(15|30|60)\b/.test(url)));
     const injected = analyzeTarget({ ...bundle, minuteKlineError: '旧分钟记录缺柱',
       min30Kline: dates.map((day, i) => closedBar(day, 10 + i * i)),
       trends: { avgPrice: 3, aboveAvgRatio: 100 } }, null);
@@ -1300,22 +1244,6 @@ test('实时盘口验证页暂停单标并点亮首页验证入口，暂停跨�
   }
 });
 
-test('分钟源不可用时，实时扫描只复用带预期时间的合法归档', async () => {
-  const store = new FinancialStore(':memory:');
-  const [previous, date] = weekdays(2);
-  const market = marketFor(store, () => at(date, '10:16'), undefined, { minutePricesEnabled: true });
-  market.history.sources = [{ id: 'fixture', bars: async () => [closedBar(previous)] }];
-  market.fetchTencentQuote = async () => quote(date, '10:16');
-  try {
-    store.upsertIntradayBars(symbol.secid, 'm30', [{ ...closedBar(previous), ts: `${previous} 15:00` }]);
-    assert.match((await market.collectTargetBundle(symbol)).minuteKlineError, /10:00/);
-    store.upsertIntradayBars(symbol.secid, 'm30', [{ ...closedBar(date), ts: `${date} 10:00` }]);
-    const bundle = await market.collectTargetBundle(symbol);
-    assert.equal(bundle.minuteKlineError, '');
-    assert.equal(bundle.min30Kline.at(-1).ts, `${date} 10:00`);
-  } finally { store.close(); }
-});
-
 test('腾讯隐式 day 不能把已核验的复权断点覆盖掉', async () => {
   const store = new FinancialStore(':memory:');
   let checkDate = '2026-11-26';
@@ -1397,19 +1325,25 @@ test('科创基金按核验的生效日限价回放，股票按板块申报量�
   assert.equal(halfSaleShares(403, false, star), 201);
   assert.equal(affordableBuyShares(1110, 10, 0, false, normalizeSymbol('BJ920001')), 110);
   const bars = weekdays(75).map((date, i) => closedBar(date, i >= 60 ? 78 : 80 + (i % 2) * 0.1));
-  const result = runBacktest({ bars, rawBars: bars, symbol: star, strategyId: 'mean_reversion', slippageRate: 0, initialCapital: 10000 });
+  const simulate = capital => runBacktest({ preparedMarket: prepareExecutionFixture(bars, 60, 60),
+    symbol: star, strategyId: 'asymmetric_reentry', slippageRate: 0, initialCapital: capital });
+  assert.ok(simulate(20000).openPosition?.shares >= 200);
+  const result = simulate(10000);
   assert.equal(result.sizingMode, 'whole_lot');
   assert.equal(result.openPosition, null);
   assert.equal(result.tradeCount, 0);
 });
 
 test('资金够实际买入时按整手撮合，预热后首日开盘价不改变股数', () => {
-  const simulate = opening => runBacktest({ symbol, strategyId: 'dual_thrust', initialCapital: 10000, slippageRate: 0,
-    bars: weekdays(92).map((date, i) => {
+  const simulate = opening => {
+    const bars = weekdays(92).map((date, i) => {
       const close = i <= 67 ? 98 : i === 68 ? 99 : i <= 84 ? 99.5 : 97;
       const open = i === 60 ? opening : i === 68 ? 98 : close;
       return { date, open, close, high: Math.max(open, close) + 0.1, low: Math.min(open, close) - 0.1, volume: 1000 };
-    }) });
+    });
+    return runBacktest({ symbol, strategyId: 'asymmetric_reentry', initialCapital: 10000, slippageRate: 0,
+      preparedMarket: prepareExecutionFixture(bars, 60, 68) });
+  };
   for (const opening of [104, 99]) {
     const result = simulate(opening);
     assert.equal(result.sizingMode, 'whole_lot');
@@ -1444,70 +1378,47 @@ test('绑定策略以连续前复权股票日 K 计算并锁定 A 股入场当�
   const store = new FinancialStore(':memory:');
   const dates = weekdays(75);
   const date = dates.at(-1);
-  const adjusted = dates.map((point, i) => closedBar(point, i === 74 ? 9 : 10));
+  const adjusted = dates.map((point, i) => closedBar(point, i === 74 ? 9.88 : 10));
   const raw = adjusted.map((bar, i) => i < 73 ? closedBar(bar.date, 20) : bar);
   store.saveMarketReference(symbol.tencentCode, dates[73], { referencePrevClose: 10 }, true);
   const market = marketFor(store, () => at(date, '16:00'), async url => {
     if (new URL(url).searchParams.get('param')?.startsWith('sh600000,day')) {
       return json({ data: { sh600000: { day: raw.map(asRow), qfqday: adjusted.map(asRow) } } });
     }
-    return url.includes('mkline') ? json({ data: { sh600000: { m30: [[date.replaceAll('-', '') + '1500', 9, 9, 9, 9, 100]] } } }) : offline;
+    return offline;
   });
-  market.fetchTencentQuote = async () => quote(date, '15:00', 9);
+  market.fetchTencentQuote = async () => quote(date, '15:00', 9.88);
   try {
-    const item = store.saveWatchItem({ ...symbol, name: '连续窗口', preferredStrategy: 'mean_reversion' });
+    const item = store.saveWatchItem({ ...symbol, name: '连续窗口', preferredStrategy: 'asymmetric_reentry' });
     const bundle = await market.collectTargetBundle(item);
     assert.equal(bundle.dailyKline.length, 75);
     assert.equal(bundle.strategyDailyKline.length, 75);
     assert.match(analyzeTarget(bundle, null).reasons.join(' '), /绑定策略买点/);
     const rising = dates.map((point, i) => closedBar(point, i === 74 ? 10.3 : 10));
     const held = { ...bundle, dailyKline: rising, strategyDailyKline: rising, quote: quote(date, '15:00', 10.3),
-      watchItem: { ...item, positionStatus: 'holding', costPrice: 10.3, positionOpenedAt: date + 'T10:00:00+08:00' } };
+      watchItem: { ...item, positionStatus: 'holding', costPrice: 9.5, positionOpenedAt: date + 'T10:00:00+08:00' } };
     assert.equal(analyzeTarget(held, null).action, 'hold');
-    held.watchItem.positionOpenedAt = dates.at(-2) + 'T10:00:00+08:00';
+    held.watchItem.positionOpenedAt = dates.at(-3) + 'T10:00:00+08:00';
     assert.equal(analyzeTarget(held, null).action, 'sell');
   } finally { store.close(); }
 });
 
-test('零成交不得撮合，分钟下单可完整用掉刚够一手的资金', () => {
+test('零成交日不得撮合，ETF 历史涨跌停规则按生效日计算', () => {
   const dates = weekdays(75);
   const daily = dates.map((date, i) => closedBar(date, i >= 60 ? 9.6 : 10 + (i % 2) * .01, i === 61 ? 0 : 100));
-  const dayRun = runBacktest({ bars: daily, rawBars: daily, symbol, strategyId: 'mean_reversion', slippageRate: 0 });
-  assert.notEqual(dayRun.openPosition?.entryDate, dates[61]);
-  const minutes = dates.slice(50, 66).flatMap(date => intradayCloseTimes('m60')
-    .map(time => ({ ...closedBar(date), time, ts: `${date} ${time}` })));
-  Object.assign(minutes[30], closedBar(minutes[30].date, 9.7));
-  Object.assign(minutes[31], closedBar(minutes[31].date, 9.7, 0));
-  const replay = initialCapital => {
-    const days = dates.slice(0, 50).map(date => closedBar(date)).concat([...aggregateIntradayByDay(minutes, 'm60').values()]);
-    return runIntradayBacktest({ intradayBars: minutes, dailyBars: days, rawDailyBars: days, marketDailyBars: days,
-      symbol, strategyId: 'mtf_vwap_t0', timeframe: 'm60', initialCapital, slippageRate: 0 });
-  };
-  assert.equal(replay(975).trades.length, 0);
-  minutes[31].volume = 100;
-  const traded = replay(975);
-  assert.equal(traded.fractionalSizing, false);
-  assert.equal(traded.trades[0].shares, 100);
-  assert.equal(traded.trades[0].entryDate, minutes[31].ts);
+  const simulate = bars => runBacktest({ preparedMarket: prepareExecutionFixture(bars, 60, 60),
+    symbol, strategyId: 'asymmetric_reentry', slippageRate: 0 });
+  assert.equal(simulate(daily.with(61, { ...daily[61], volume: 100 })).openPosition?.entryDate, dates[61]);
+  assert.equal(simulate(daily).openPosition, null);
   assert.equal(getExchangeLimitPrices(1, '159915', 'etf', '2025-03-03').limitUp, 1.2);
   assert.equal(getExchangeLimitPrices(1, '159915', 'etf', '2020-08-21').limitUp, 1.1);
   assert.equal(openingFillPrice({ open: 1.12, volume: 100, date: '2025-03-03' }, 1, true, 0, normalizeSymbol('159915')), 1.12);
 });
 
-test('缺失分钟指标和横盘 RSI 不伪造策略信号', () => {
-  const context = { bar: { close: 9.7, time: '10:30' }, dCtx: { regime: 'range' }, shares: 0,
-    barsSinceSell: 2, lastSellPrice: 10, bollB: null, r6: null, vwapDiffPct: null };
-  assert.equal(evaluateIntradaySignal('mtf_asymmetric_reentry', context), null);
-  assert.equal(evaluateIntradaySignal('mtf_vwap_t0', { ...context, vwapDiffPct: -1 }), null);
-  assert.match(evaluateIntradaySignal('mtf_vwap_t0', { ...context, shares: 100, r6: 77, canSellNext: true, unrealizedPct: 2 }).reason, /RSI6/);
+test('横盘 RSI 不伪造日线策略信号', () => {
   const closes = Array(30).fill(10);
   assert.equal(calcRSI(closes, 6), 50);
-  assert.equal(evaluateStrategySignal('mean_reversion', closes.map(() => closedBar('')), closes, true, null, 5).action, 'hold');
-  for (const [period, missingOpen] of [['m15', '10:00'], ['m30', '10:30']]) {
-    const bar = { ...closedBar('2026-11-27'), time: missingOpen };
-    assert.deepEqual(sessionVwap([bar], period), [null]);
-    assert.deepEqual(sessionVwap([{ ...bar, time: intradayCloseTimes(period)[0] }, bar], period), [10, 10]);
-  }
+  assert.equal(evaluateStrategySignal('asymmetric_reentry', closes.map(() => closedBar('')), closes, true, null, 5).action, 'hold');
 });
 
 test('实盘加仓锁定新增份额，证券回转规则区分权益 ETF 与黄金 ETF', () => {
@@ -1569,20 +1480,6 @@ test('卖出硬规则保留评分已经达到的强卖档位', () => {
   assert.ok(signal.score <= 30, `强卖分数为 ${signal.score}`);
   assert.equal(signal.action, 'strong_sell');
   assert.ok(signal.reasons.some(reason => reason.includes('触达止盈目标')));
-});
-
-test('分钟回测只允许核验过的回转基金当日卖出', () => {
-  const dates = weekdays(72);
-  const minutes = dates.slice(50, 65).flatMap(date => intradayCloseTimes('m15')
-    .map(time => ({ ...closedBar(date), time, ts: `${date} ${time}` })));
-  for (const [i, price] of [[33, 9.7], [34, 9.7], [35, 10.4], [36, 10.3]]) {
-    Object.assign(minutes[i], closedBar(minutes[i].date, price));
-  }
-  const daily = dates.slice(0, 50).map(date => closedBar(date)).concat([...aggregateIntradayByDay(minutes, 'm15').values()]);
-  const replay = code => runIntradayBacktest({ intradayBars: minutes, dailyBars: daily, rawDailyBars: daily,
-    marketDailyBars: daily, symbol: normalizeSymbol(code), strategyId: 'mtf_vwap_t0', timeframe: 'm15', slippageRate: 0 });
-  assert.ok(replay('SH518880').trades.some(trade => trade.entryDay === trade.exitDay && trade.holdDays === 0));
-  assert.ok(replay('SH510300').trades.every(trade => trade.entryDay < trade.exitDay));
 });
 
 test('有时间戳的同日信号和已到期复盘任务不被弱证据覆盖', async () => {
@@ -2118,7 +2015,7 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
     assert.ok(dailyVersion);
     assert.equal(await version('day'), dailyVersion);
     observedName = '*ST回测标的';
-    const refusedBind = await post('/api/watchlist/strategy', { code: '600000', strategy: 'rsrs',
+    const refusedBind = await post('/api/watchlist/strategy', { code: '600000', strategy: 'asymmetric_reentry',
       name: '普通标的', historyVersion: dailyVersion });
     assert.equal(refusedBind.status, 400);
     assert.match((await refusedBind.json()).error, /ST/);
@@ -2127,41 +2024,40 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
     assert.equal(secondReport.historyVersion, dailyVersion);
     assert.notEqual(secondReport.bindingRunId, report.bindingRunId);
     const backtestBinding = { code: '600000', historyVersion: dailyVersion, bindingRunId: report.bindingRunId };
-    const ready = report.results.find(result => result.strategyId === 'rsrs');
-    const unavailable = report.results.find(result => result.strategyId === 'market_vp_trend');
+    const ready = report.results.find(result => result.strategyId === 'asymmetric_reentry');
+    const unavailable = report.results.find(result => result.strategyId === 'vp_mean_reversion');
     assert.ok(ready.bindingToken);
     assert.ok(unavailable.comparisonUnavailableReason);
     assert.equal(unavailable.bindingToken, undefined);
     for (const payload of [
-      { strategy: 'market_vp_trend' },
-      { strategy: 'market_vp_trend', bindingToken: ready.bindingToken },
-      { strategy: 'rsrs' },
-      { strategy: 'rsrs', bindingRunId: secondReport.bindingRunId, bindingToken: ready.bindingToken }
+      { strategy: 'vp_mean_reversion' },
+      { strategy: 'vp_mean_reversion', bindingToken: ready.bindingToken },
+      { strategy: 'asymmetric_reentry' },
+      { strategy: 'asymmetric_reentry', bindingRunId: secondReport.bindingRunId, bindingToken: ready.bindingToken }
     ]) {
       const denied = await post('/api/watchlist/strategy', { ...backtestBinding, ...payload });
       assert.equal(denied.status, 409);
       assert.equal((await denied.json()).code, 'backtest_strategy_unavailable');
     }
     const acceptedBind = await post('/api/watchlist/strategy', {
-      ...backtestBinding, strategy: 'rsrs', bindingToken: ready.bindingToken
+      ...backtestBinding, strategy: 'asymmetric_reentry', bindingToken: ready.bindingToken
     });
     assert.equal(acceptedBind.status, 200);
-    assert.equal((await acceptedBind.json()).preferredStrategy, 'rsrs');
+    assert.equal((await acceptedBind.json()).preferredStrategy, 'asymmetric_reentry');
 
-    const minuteRows = raw.slice(-21).flatMap(bar => intradayCloseTimes('m60')
-      .map(time => ({ ...bar, time, ts: `${bar.date} ${time}`, volume: 25 })));
-    store.upsertIntradayBars(symbol.secid, 'm60', minuteRows);
     for (const period of ['m15', 'm30', 'm60']) {
       for (const response of [await run(period), await post('/api/kline/rebuild', { code: '600000', period }),
         await fetch(`${app.origin}/api/backtest/version?code=600000&timeframe=${period}`, { headers })]) {
-        assert.equal(response.status, 409);
-        assert.equal((await response.json()).code, 'minute_prices_disabled');
+        assert.equal(response.status, 400);
+        assert.equal((await response.json()).code, 'invalid_request');
       }
     }
     const rebuilt = await post('/api/kline/rebuild', { code: '600000', period: 'all' });
     assert.equal(rebuilt.status, 200);
-    assert.deepEqual((await rebuilt.json()).intradayCounts, {});
-    assert.equal(store.intradayArchiveStats(symbol.secid, 'm60').count, minuteRows.length);
+    const rebuildResult = await rebuilt.json();
+    assert.ok(rebuildResult.dailyQfqCount > 0);
+    assert.ok(rebuildResult.dailyRawCount > 0);
+    assert.equal(Object.hasOwn(rebuildResult, 'intradayCounts'), false);
     const rebuiltVersion = await version('day');
     assert.notEqual(rebuiltVersion, dailyVersion);
 
@@ -2178,7 +2074,7 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
     assert.equal(acrossClose.status, 502);
     assert.match((await acrossClose.json()).error, new RegExp(required));
     market.collectBacktestHistory = realBacktest;
-    const bind = () => post('/api/watchlist/strategy', { code: '600000', strategy: 'rsrs', historyVersion: rebuiltVersion });
+    const bind = () => post('/api/watchlist/strategy', { code: '600000', strategy: 'asymmetric_reentry', historyVersion: rebuiltVersion });
     assert.equal((await bind()).status, 409);
     assert.equal((await run('day')).status, 502);
     assert.equal((await post('/api/kline/rebuild', { code: '600000', period: 'day' })).status, 502);
@@ -2285,9 +2181,9 @@ test('旧回测区段只能查看，过期或受限的名称不能新增自选�
     assert.equal(enabled.status, 200);
     assert.equal((await enabled.json()).name, '普通证券');
     observed = { ...quote(dates.at(-2), '15:00'), name: '普通证券' };
-    assert.equal((await post('/api/watchlist/strategy', { id: watched.id, strategy: 'rsrs' })).status, 502);
+    assert.equal((await post('/api/watchlist/strategy', { id: watched.id, strategy: 'asymmetric_reentry' })).status, 502);
     observed = { ...quote(date, '15:00'), name: '*ST测试' };
-    assert.equal((await post('/api/watchlist/strategy', { id: watched.id, strategy: 'rsrs' })).status, 400);
+    assert.equal((await post('/api/watchlist/strategy', { id: watched.id, strategy: 'asymmetric_reentry' })).status, 400);
     assert.equal(app.store.watchItem(watched.id).preferredStrategy, 'auto');
     observed = { ...quote(date, '15:00'), name: '普通证券' };
     const response = await post('/api/backtest/run', { code: input.code, days: 120 });
@@ -2297,41 +2193,11 @@ test('旧回测区段只能查看，过期或受限的名称不能新增自选�
     assert.equal(result.canBind, false);
     assert.equal(result.historyVersion, null);
     const oldVersion = backtestInputVersion(marketHistoryVersion(app.store.readMarketHistory(symbol.tencentCode)), null, []);
-    assert.equal((await post('/api/watchlist/strategy', { code: input.code, historyVersion: oldVersion, strategy: 'rsrs' })).status, 409);
+    assert.equal((await post('/api/watchlist/strategy', { code: input.code, historyVersion: oldVersion, strategy: 'asymmetric_reentry' })).status, 409);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });
   }
-});
-
-test('分钟回测零交易不选冠军，预热后仅一个交易日无法比较', () => {
-  const days = weekdays(85).map(date => closedBar(date, 10, 400));
-  const minutesFor = (bars, timeframe, firstOffset = 0) => bars.flatMap((bar, i) => {
-    const slots = intradayCloseTimes(timeframe);
-    return slots.slice(i === 0 ? firstOffset : 0).map(time => ({
-      ...bar, time, ts: `${bar.date} ${time}`, volume: bar.volume / slots.length
-    }));
-  });
-  const basis = { symbol, dailyBars: days, rawDailyBars: days, marketDailyBars: days };
-  const result = compareIntradayStrategies({ ...basis, intradayBars: minutesFor(days.slice(-25), 'm60') });
-  assert.equal(result.historyCoverage.canCompare, true);
-  assert.ok(result.results.every(strategy => strategy.tradeCount === 0));
-  assert.equal(result.bestStrategyId, null);
-  assert.throws(() => compareIntradayStrategies({ ...basis, timeframe: 'm15',
-    intradayBars: minutesFor(days.slice(-3), 'm15', 3) }), { code: 'insufficient_history' });
-});
-
-test('分钟回测遇到小额派现标记也分段，持仓与净值不跨除权拼接', () => {
-  const days = weekdays(65).map(date => closedBar(date, 10, 400));
-  const ex = 44;
-  const intradayBars = days.flatMap(bar => intradayCloseTimes('m60').map(time => ({ ...bar,
-    time, ts: `${bar.date} ${time}`, volume: 100 })));
-  const adjusted = days.with(ex, { ...days[ex], exRightPreviousDate: days[ex - 1].date, exRightDistribution: '10派0.1元' });
-  const result = compareIntradayStrategies({ symbol, intradayBars, rawDailyBars: days, marketDailyBars: days, dailyBars: adjusted });
-  assert.equal(result.period.endDate.slice(0, 10), days.at(-1).date);
-  assert.equal(result.historyCoverage.selectedBars, (days.length - ex) * 4);
-  assert.ok(result.period.startDate >= days[ex].date);
-  assert.ok(result.diagnosis.includes(`价格口径断点：${days[ex].date}`));
 });
 
 test('回测采集期间休市日或已发布行情改变时拒绝交付旧结果', async () => {
@@ -2441,6 +2307,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-views-'));
   const bars = weekdays(360).map(date => closedBar(date));
+  const benchmark = normalizeSymbol('SH000001', 'index');
+  const benchmarkBars = bars.map(bar => closedBar(bar.date, 3300));
   let now = at(bars.at(-1).date, '16:00');
   let revision = 0;
   let verificationOpened = 0;
@@ -2452,7 +2320,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     collectBacktestHistory: async symbol => {
       const history = store.readMarketHistory(symbol.tencentCode) ?? { raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: revision };
       store.publishMarketHistory(symbol, { ...history, revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] });
-      return { symbol, name: '回测验证', bars: history.adjusted, rawBars: history.raw, historyEvidence: { marketDailyBars: [] },
+      store.publishMarketHistory(benchmark, { raw: benchmarkBars, adjusted: benchmarkBars,
+        kind: benchmark.kind, priceRevision: store.readMarketHistory(benchmark.tencentCode).priceRevision, revisionDates: [] });
+      return { symbol, name: '回测验证', bars: history.adjusted, rawBars: history.raw, historyEvidence: { marketDailyBars: benchmarkBars },
         historyVersion: marketHistoryVersion(store.readMarketHistory(symbol.tencentCode)), benchmarkVersion: marketHistoryVersion(store.readMarketHistory('sh000001')) };
     },
     rebuildTargetKlines: async symbol => {
@@ -2460,7 +2330,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
       const updated = bars.with(-1, closedBar(bars.at(-1).date, 10 + revision * 0.01));
       store.publishMarketHistory(symbol, { raw: updated, adjusted: updated, priceRevision: revision, kind: symbol.kind,
         revisionDates: [updated.at(-1).date], highRevisionDates: [], calendarRevisionDates: [] });
-      return { symbol, dailyQfqCount: bars.length, intradayCounts: {}, clearedIntradayRows: 0,
+      return { symbol, dailyQfqCount: bars.length, dailyRawCount: bars.length,
         unresolvedHoldingDisputeDate: revision === 1 ? bars[0].date : undefined };
     }
   }), mailOptions: { createTransport: () => ({ sendMail: async () => ({ messageId: 'fixture' }) }) },
@@ -2527,7 +2397,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
       }
     }
     assert.deepEqual(errors, []);
-    assert.deepEqual(await page.locator('#bt-timeframe-select option').evaluateAll(options => options.map(option => option.value)), ['day']);
+    assert.equal(await page.locator('#bt-form [name=timeframe]').count(), 0);
+    await page.getByRole('button', { name: '校验并重建本地日 K' }).waitFor();
     await page.locator('#bt-form [name=code]').fill('600123');
     await page.locator('#bt-form [name=initialCapital]').fill('230000');
     await page.locator('#bt-form .cost-fold summary').click();
@@ -2689,6 +2560,30 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
     assert.equal(await saleInput.inputValue(), '8.5');
     const positionPath = '**/api/watchlist/position';
+    const healthFetched = Promise.withResolvers();
+    const deliverHealth = Promise.withResolvers();
+    await page.route(healthPath, async route => {
+      const response = await route.fetch();
+      healthFetched.resolve();
+      await deliverHealth.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    const saveSale = saleDialog.getByRole('button', { name: '保存', exact: true });
+    await saveSale.click();
+    await healthFetched.promise;
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await saleDialog.getByText('参考行情已失效，请填写实际成交价。', { exact: true }).waitFor();
+    const lateHealth = page.waitForResponse(healthPath);
+    deliverHealth.resolve();
+    await (await lateHealth).finished();
+    await page.waitForFunction(() => !document.getElementById('editor-submit').disabled);
+    assert.equal(await saleInput.inputValue(), '');
+    assert.equal(await page.locator('.connection.online').count(), 0);
+    assert.equal(app.store.watchItem(watch.id).positionStatus, 'holding');
+    await page.keyboard.press('Escape');
+    await stale.getByText('8.500', { exact: true }).waitFor();
+    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+
     const beforeSubmit = now;
     let sentProof;
     await page.route(positionPath, route => {

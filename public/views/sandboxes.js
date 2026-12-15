@@ -19,8 +19,7 @@ const CAPABILITY_LABELS = {
   'daily:qfq': '前复权日 K',
   overview: '大盘全景',
   fundFlow: '主力资金',
-  announcements: '官方公告',
-  intraday: '分钟 K'
+  announcements: '官方公告'
 };
 
 // 跨 8 秒轮询重绘保留进行中的操作锁，避免双击与并发重入。
@@ -49,10 +48,10 @@ function renderGatewaySection(gw, offline) {
   const providers = gw?.providers && typeof gw.providers === 'object' ? Object.entries(gw.providers) : [];
   const providerRows = providers.length
     ? providers.map(([vendor, info]) => {
-        const caps = info?.capabilities && typeof info.capabilities === 'object' ? Object.entries(info.capabilities) : [];
+        const caps = Object.entries(info?.capabilities ?? {}).filter(([cap]) => Object.hasOwn(CAPABILITY_LABELS, cap));
         const badges = caps.length
           ? caps.map(([cap, meta]) => {
-              const label = CAPABILITY_LABELS[cap] || cap;
+              const label = CAPABILITY_LABELS[cap];
               const cls = meta?.ready ? 'ok' : 'error';
               const stamp = meta?.lastSuccessAt ? ` · ${fmtTime(meta.lastSuccessAt)}` : '';
               return `<span class="badge ${cls}">${esc(label)}${esc(stamp)}</span>`;
@@ -213,7 +212,7 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
         try {
           const label = MODE_LABELS[targetMode] || targetMode;
           notify(savingOnly ? `正在保存 ${label}…` : `正在切换至 ${label}…`);
-          const res = await api('/api/gateway/mode', { mode: targetMode });
+          const res = await api.setMarketMode({ mode: targetMode });
           notify(`${savingOnly ? '已保存' : '已切换并保存'} ${MODE_LABELS[res.mode] || res.mode}`);
           await refresh(true);
         } catch (err) {
@@ -231,7 +230,7 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
     gwProbeBtn.onclick = () => withPendingLock('gateway:probe', async () => {
       try {
         notify('正在探测 Python 行情网关健康状态…');
-        const res = await api('/api/gateway/probe', {});
+        const res = await api.probeGateway({});
         notify(res.ready ? `行情网关健康就绪 (${res.baseUrl})` : `行情网关未就绪：${res.lastError || '请检查进程'}`, !res.ready);
         await refresh(true);
       } catch (err) {
@@ -247,7 +246,7 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
       return withPendingLock(`sb:${id}`, async () => {
         try {
           notify('正在通过沙盒 Chrome 探测数据源连通性…');
-          const res = await api('/api/sandboxes/probe', { id });
+          const res = await api.probeSandbox({ id });
           notify(`探测成功 (${res.elapsedMs}ms)：${res.detail}`);
           await refresh(true);
         } catch (err) {
@@ -260,26 +259,26 @@ export function renderSandboxes({ workspace, state, api, notify, render, refresh
   workspace.querySelectorAll('[data-open-sb]').forEach(btn => {
     btn.onclick = () => {
       const id = btn.dataset.openSb;
-      return withPendingLock(`sb:${id}`, () => runAction('/api/sandboxes/open', { id }, '已打开独立沙盒 Chrome，登录完成后关闭窗口即可复用会话'));
+      return withPendingLock(`sb:${id}`, () => runAction('openSandbox', { id }, '已打开独立沙盒 Chrome，登录完成后关闭窗口即可复用会话'));
     };
   });
   workspace.querySelectorAll('[data-close-sb]').forEach(btn => {
     btn.onclick = () => {
       const id = btn.dataset.closeSb;
-      return withPendingLock(`sb:${id}`, () => runAction('/api/sandboxes/close', { id }, '已请求关闭手动 Chrome 窗口'));
+      return withPendingLock(`sb:${id}`, () => runAction('closeSandbox', { id }, '已请求关闭手动 Chrome 窗口'));
     };
   });
   workspace.querySelectorAll('[data-sleep-sb]').forEach(btn => {
     btn.onclick = () => {
       const id = btn.dataset.sleepSb;
-      return withPendingLock(`sb:${id}`, () => runAction('/api/sandboxes/sleep', { id }, '沙盒已休眠并释放浏览器进程'));
+      return withPendingLock(`sb:${id}`, () => runAction('sleepSandbox', { id }, '沙盒已休眠并释放浏览器进程'));
     };
   });
   workspace.querySelectorAll('[data-reset-sb]').forEach(btn => {
     btn.onclick = () => {
       const id = btn.dataset.resetSb;
       if (confirm('确认清空该沙盒的 Chrome Profile 缓存与登录态？')) {
-        return withPendingLock(`sb:${id}`, () => runAction('/api/sandboxes/reset', { id }, '沙盒缓存已清理'));
+        return withPendingLock(`sb:${id}`, () => runAction('resetSandbox', { id }, '沙盒缓存已清理'));
       }
     };
   });

@@ -1,6 +1,6 @@
-import { api as request, bootstrapSession } from './api.js';
+import { createApi, createTransport } from './api.js';
 import { createDialogs } from './dialogs.js';
-import { esc } from './format.js';
+import { esc, fmtTime } from './format.js';
 import { renderDashboard } from './views/dashboard.js';
 import { currentWatchSignal, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
 import { renderWatchlist } from './views/watchlist.js';
@@ -24,6 +24,7 @@ const editorForm = document.getElementById('editor-form');
 const editorTitle = document.getElementById('editor-title');
 const editorFields = document.getElementById('editor-fields');
 const editorError = document.getElementById('editor-error');
+const offlineStatus = document.getElementById('offline-status');
 
 const state = {
   view: 'dashboard',
@@ -36,6 +37,7 @@ const state = {
   dailyReviewDate: '',
   dailyReviewDetail: null,
   data: null,
+  lastSyncedAt: null,
   offline: false,
   sessionExpired: false,
   renderedOffline: false,
@@ -50,7 +52,6 @@ const state = {
   rotationDays: 300,
   rotationParams: { days: 300, initialCapital: '', commissionWan: '', minCommission: '', slippagePct: '' },
   pendingAutoBacktest: false,
-  pendingBacktestFocus: false,
   backtestSort: { key: 'default', dir: 'desc' },
   batchBacktest: {
     batchId: 0,
@@ -68,7 +69,6 @@ const state = {
   backtestVersionsUnavailable: false,
   backtestParams: {
     code: null,
-    timeframe: 'day',
     days: 300,
     initialCapital: 100000,
     commissionWan: '',
@@ -176,19 +176,19 @@ function backtestHealthKey(data, view) {
     watchlist, data?.settings?.tradingCosts]);
 }
 
-/** 所有视图和弹窗共享授权失效处理。 */
-async function api(...args) {
-  try {
-    return await request(...args);
-  } catch (error) {
+const transport = createTransport();
+const api = createApi(transport, {
+  beforeCommand() {
+    if (state.offline) throw new Error('本机服务离线，只能查看上次同步的数据。');
+  },
+  onError(error) {
     if (error.status === 401) {
       noteConnectionFailure(error);
       if (editor.open) editor.close();
       render();
     }
-    throw error;
   }
-}
+});
 
 function notify(message, isError = false) {
   clearTimeout(noticeTimer);
@@ -260,17 +260,16 @@ function updateNavBadges(data) {
 }
 
 /** 跨页面一键跳转到回测页并自动回测指定标的。 */
-function openBacktest(item, { autoRun = true, focusRebuild = false } = {}) {
+function openBacktest(item, { autoRun = true } = {}) {
   if (!item) return;
   const code = item.market && item.code ? `${item.market}${item.code}` : String(item.code || '').trim();
   if (!code) return;
   saveBacktestDraft();
   if (item.secid) state.shortTermTargetKey = item.secid;
   state.backtestTab = 'single';
-  state.backtestParams = { ...state.backtestParams, code, timeframe: 'day' };
+  state.backtestParams = { ...state.backtestParams, code };
   const blocked = backtestBusy(state) || state.offline;
   state.pendingAutoBacktest = Boolean(autoRun && !blocked);
-  state.pendingBacktestFocus = focusRebuild;
   if (autoRun && blocked) notify('已填入标的代码，行情恢复或当前任务完成后可手动回测');
   if (state.view === 'backtest') {
     render();
@@ -301,17 +300,17 @@ function saveBacktestDraft() {
 }
 
 /** 已缓存的账本可以继续查看，断线会撤下实时行情并保留回测表单。 */
-async function refresh(silent = false, healthOnly = false, savedSettings = null) {
+async function refresh(silent = false, healthOnly = false, savedSettings = null, pollSignal) {
   if (state.sessionExpired) return;
   const sequence = ++refreshSequence;
   try {
-    const reviewQuery = state.dailyReviewDate
-      ? `?reviewDate=${encodeURIComponent(state.dailyReviewDate)}` : '';
-    const data = await api(`/api/state${reviewQuery}`, undefined, { signal: AbortSignal.timeout(6000) });
-    if (sequence !== refreshSequence || state.sessionExpired) return;
+    const data = await api.getState({ reviewDate: state.dailyReviewDate, signal: requestDeadline(6000, pollSignal) });
+    if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     const wasOffline = state.offline;
     state.data = data;
+    state.lastSyncedAt = new Date().toISOString();
     state.offline = false;
+    updateOfflineStatus();
     connection.classList.add('online');
     updateConnectionText(state.data);
     updateNavBadges(state.data);
@@ -319,8 +318,8 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null)
       dialogs.checkPositionPrefill(state.data);
       return;
     }
-    const invalidated = await refreshBacktestVersion(false);
-    if (sequence !== refreshSequence || state.sessionExpired || editor.open) return;
+    const invalidated = await refreshBacktestVersion(false, pollSignal);
+    if (sequence !== refreshSequence || state.sessionExpired || editor.open || pollSignal?.aborted) return;
     const wasRefreshingView = state.refreshingView;
     state.refreshingView = false;
     if (healthOnly && isBacktestView(state.view) && !invalidated) {
@@ -330,7 +329,7 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null)
     saveBacktestDraft();
     render({ refreshSettings: savedSettings?.form?.isConnected === true && savedSettings.revision === state.settingsEditRevision });
   } catch (error) {
-    if (sequence !== refreshSequence || state.sessionExpired) return;
+    if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     noteConnectionFailure(error);
     if (editor.open) {
       dialogs.checkPositionPrefill(null);
@@ -351,23 +350,42 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null)
 
 /** 授权失效需要重新打开控制台，服务断线仍然可以自动重连。 */
 function noteConnectionFailure(error) {
+  // 断线前已经发出的状态、弹窗报价和回测版本响应均无权恢复当前会话的实时状态。
+  ++refreshSequence;
+  ++dialogHealthSequence;
+  ++backtestVersionSequence;
   state.offline = true;
   if (error.status === 401) state.sessionExpired = true;
   connection.classList.remove('online');
   connectionText.textContent = state.sessionExpired ? '控制台授权已失效'
     : error.code === 'invalid_config_file' ? error.message : '未连接本机服务';
   updateNavBadges(null);
+  updateOfflineStatus();
+}
+
+function updateOfflineStatus() {
+  offlineStatus.hidden = !state.offline || !state.data || state.sessionExpired;
+  if (!offlineStatus.hidden) {
+    offlineStatus.textContent = `服务离线 · 只读缓存 · 上次同步 ${fmtTime(state.lastSyncedAt)}`;
+  }
+}
+
+function requestDeadline(ms, signal) {
+  const deadline = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([deadline, signal]) : deadline;
 }
 
 /** 弹窗只更新连接和预填价状态，轮询期间保留所有表单输入。 */
-async function refreshDialogHealth() {
+async function refreshDialogHealth(pollSignal) {
   const sequence = ++dialogHealthSequence;
   const form = editorFields.firstElementChild;
-  const stillActive = () => editor.open && editorFields.firstElementChild === form && sequence === dialogHealthSequence;
+  const stillActive = () => editor.open && editorFields.firstElementChild === form &&
+    sequence === dialogHealthSequence && !pollSignal?.aborted;
   try {
-    const health = await api('/api/state?health=1', undefined, { signal: AbortSignal.timeout(5000) });
+    const health = await api.getState({ health: true, signal: requestDeadline(5000, pollSignal) });
     if (!stillActive()) return false;
     state.offline = false;
+    updateOfflineStatus();
     connection.classList.add('online');
     updateConnectionText(health);
     return dialogs.checkPositionPrefill(health);
@@ -379,7 +397,7 @@ async function refreshDialogHealth() {
 }
 
 /** 共用后端版本判据核验当前详情与所有可绑定的矩阵行。 */
-async function refreshBacktestVersion(rerender = true) {
+async function refreshBacktestVersion(rerender = true, pollSignal) {
   const sequence = ++backtestVersionSequence;
   const watchIds = new Set(state.data?.watchlist.map(item => item.id));
   const batch = state.batchBacktest;
@@ -387,72 +405,63 @@ async function refreshBacktestVersion(rerender = true) {
   let changed = rows.length !== batch.rows.length;
   if (changed) batch.rows = rows;
   const result = state.backtestResult;
-  const checks = new Map();
+  const checks = [];
   const add = (data, row = null) => {
     if (!data?.historyVersion) return;
-    const timeframe = data.timeframe || 'day';
     const code = data.symbol.market + data.symbol.code;
-    if (!checks.has(timeframe)) checks.set(timeframe, []);
-    checks.get(timeframe).push({ data, row, code });
+    checks.push({ data, row, code });
   };
   if (result?.watchId && !watchIds.has(result.watchId)) {
     clearBacktestResult();
     changed = true;
   } else if (!state.backtestRunning) add(result);
   for (const row of rows) if (!row.stale) add(row.data, row);
-  if (!state.offline && checks.size) {
+  if (!state.offline && checks.length) {
     const versions = new Map();
     const styleVersions = new Map();
     try {
       const requests = [];
-      for (const [timeframe, items] of checks) {
-        const codes = [...new Set(items.map(item => item.code))];
-        for (let start = 0; start < codes.length; start += 60) {
-          const group = codes.slice(start, start + 60);
-          const query = new URLSearchParams({ timeframe });
-          for (const code of group) query.append('code', code);
-          requests.push(api(`/api/backtest/version?${query}`, undefined, { signal: AbortSignal.timeout(5000) }).then(data => {
-            for (const code of group) {
-              versions.set(timeframe + ':' + code, group.length === 1 ? data.historyVersion : data.versions[code]);
-              styleVersions.set(timeframe + ':' + code, group.length === 1 ? data.styleHistoryVersion : data.styleVersions?.[code]);
-            }
-          }));
-        }
+      const codes = [...new Set(checks.map(item => item.code))];
+      for (let start = 0; start < codes.length; start += 60) {
+        const group = codes.slice(start, start + 60);
+        requests.push(api.getBacktestVersions(group, { signal: requestDeadline(5000, pollSignal) }).then(data => {
+          for (const code of group) {
+            versions.set(code, group.length === 1 ? data.historyVersion : data.versions[code]);
+            styleVersions.set(code, group.length === 1 ? data.styleHistoryVersion : data.styleVersions?.[code]);
+          }
+        }));
       }
       await Promise.all(requests);
     } catch {
-      if (sequence !== backtestVersionSequence) return changed;
+      if (sequence !== backtestVersionSequence || pollSignal?.aborted) return changed;
       changed ||= !state.backtestVersionsUnavailable;
       state.backtestVersionsUnavailable = true;
       if (changed && rerender) { saveBacktestDraft(); render(); }
       return changed;
     }
-    if (sequence !== backtestVersionSequence) return changed;
+    if (sequence !== backtestVersionSequence || pollSignal?.aborted) return changed;
     changed ||= state.backtestVersionsUnavailable;
     state.backtestVersionsUnavailable = false;
-    for (const [timeframe, items] of checks) {
-      for (const { data, row, code } of items) {
-        if (versions.get(timeframe + ':' + code) !== data.historyVersion) {
-          if (row && batch.rows.includes(row)) {
-            row.stale = true;
-            changed = true;
-          } else if (!row && !state.backtestRunning && state.backtestResult === data) {
-            clearBacktestResult();
-            changed = true;
-            notify('行情已更新或失效，请重新运行回测');
-          }
-          continue;
-        }
-        // 仅风格基准版本变化时，只撤销第 9 套 atr_vol_trend 的绑定资格，保留原 8 套仍有效的绑定资格
-        if (timeframe === 'day' && data.styleHistoryVersion &&
-            styleVersions.get(timeframe + ':' + code) !== data.styleHistoryVersion) {
-          invalidateAtrBacktest(data);
-          if (row) row.atrStale = true;
+    for (const { data, row, code } of checks) {
+      if (versions.get(code) !== data.historyVersion) {
+        if (row && batch.rows.includes(row)) {
+          row.stale = true;
           changed = true;
+        } else if (!row && !state.backtestRunning && state.backtestResult === data) {
+          clearBacktestResult();
+          changed = true;
+          notify('行情已更新或失效，请重新运行回测');
         }
+        continue;
+      }
+      // 风格基准只影响 ATR 策略的绑定。
+      if (data.styleHistoryVersion && styleVersions.get(code) !== data.styleHistoryVersion) {
+        invalidateAtrBacktest(data);
+        if (row) row.atrStale = true;
+        changed = true;
       }
     }
-  } else if (!checks.size && state.backtestVersionsUnavailable) {
+  } else if (!checks.length && state.backtestVersionsUnavailable) {
     state.backtestVersionsUnavailable = false;
     changed = true;
   }
@@ -474,6 +483,8 @@ function applyDynamicStyles() {
 
 function render({ refreshSettings = false } = {}) {
   if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
+  const tableOffsets = renderedView === state.view
+    ? [...workspace.querySelectorAll('.table-scroll')].map(table => table.scrollLeft) : [];
   const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;
   hideFloatingTip();
   destroyActiveCharts();
@@ -497,6 +508,7 @@ function render({ refreshSettings = false } = {}) {
   renderedView = state.view;
   state.renderedOffline = state.offline;
   views[state.view]?.(viewContext);
+  workspace.querySelectorAll('.table-scroll').forEach((table, index) => { table.scrollLeft = tableOffsets[index] ?? 0; });
   lastRenderedBacktestHealth = isBacktestView(state.view) ? backtestHealthKey(state.data, state.view) : null;
   workspace.querySelectorAll('details[data-detail-id]').forEach(details => {
     details.open = expandedDetails.has(details.dataset.detailId);
@@ -531,16 +543,16 @@ function applyPendingControl(action, initial = null) {
 }
 
 /** 操作成功通常同步页面，配置探测期间保留表单草稿，并提供按钮防连点与处理态。 */
-async function runAction(path, body, okMsg, { refreshAfter = true, button = null, busyText = '处理中…' } = {}) {
-  const key = JSON.stringify([path, body?.id || body?.code || body?.channel || '']);
+async function runAction(operation, body, okMsg, { refreshAfter = true, button = null, busyText = '处理中…' } = {}) {
+  const key = JSON.stringify([operation, body?.id || body?.code || body?.channel || '']);
   if (button?.disabled || pendingActions.has(key)) return false;
-  const savedSettings = path === '/api/settings/save'
+  const savedSettings = operation === 'saveSettings'
     ? { form: workspace.querySelector('#settings-form'), revision: state.settingsEditRevision } : null;
   const action = { selector: pendingControlSelector(button), controls: new Map(), busyText };
   pendingActions.set(key, action);
   applyPendingControl(action, button);
   try {
-    const result = await api(path, body);
+    const result = await api[operation](body);
     const paused = result?.levels?.dataPausedReason || result?.errors?.[0]?.error;
     const message = typeof okMsg === 'function' ? okMsg(result) : paused || okMsg;
     notify(message?.text ?? message, Boolean(paused || message?.isError));
@@ -554,7 +566,7 @@ async function runAction(path, body, okMsg, { refreshAfter = true, button = null
     notify(error.message, true);
     if (error.code === 'market_verification_required') await promptMarketVerification();
     if (refreshAfter && (['watch_revision_changed', 'data_unavailable', 'market_verification_required', 'scorecard_history_changed', 'not_found']
-      .includes(error.code) || (path === '/api/review/daily/push' && error.code === 'notify_failed'))) await refresh(true);
+      .includes(error.code) || (operation === 'pushDailyReview' && error.code === 'notify_failed'))) await refresh(true);
     if (error.code === 'backtest_history_changed') await refreshBacktestVersion(true);
     return false;
   } finally {
@@ -571,7 +583,7 @@ async function runAction(path, body, okMsg, { refreshAfter = true, button = null
 async function promptMarketVerification() {
   if (!confirm('腾讯行情要求浏览器验证。是否打开东方财富主沙盒？完成验证后请关闭该 Chrome 窗口，再重试当前操作。')) return;
   try {
-    await api('/api/sandboxes/verify', {});
+    await api.openMarketVerification();
     notify('请在 Chrome 窗口完成验证，关闭窗口后重试当前操作');
   } catch (error) {
     if (error.status === 401) return;
@@ -593,7 +605,6 @@ function navigate(view) {
   saveBacktestDraft();
   if (view !== 'backtest') {
     state.pendingAutoBacktest = false;
-    state.pendingBacktestFocus = false;
   }
   const fromSettings = state.view === 'settings';
   const alreadyRefreshing = state.refreshingView;
@@ -653,20 +664,65 @@ editorForm.onsubmit = async event => {
   }
 };
 
-// 启动并每 8 秒自动同步后台实时扫描结果
+/** 前台每 8 秒同步，切后台停止计时并取消轮询请求。 */
+function startStatePolling() {
+  const intervalMs = 8000;
+  const resumeThrottleMs = 1000;
+  let timer;
+  let resumeTimer;
+  let activePoll;
+  let lastStarted = -Infinity;
+
+  async function poll() {
+    if (state.sessionExpired || document.hidden || activePoll) return;
+    if (editor.open && document.getElementById('editor-submit').disabled) return;
+    const controller = new AbortController();
+    activePoll = controller;
+    lastStarted = performance.now();
+    try {
+      if (editor.open) await refreshDialogHealth(controller.signal);
+      else await refresh(true, isBacktestView(state.view), null, controller.signal);
+    } finally {
+      if (activePoll === controller) activePoll = null;
+    }
+  }
+
+  function reset(resumed = false) {
+    clearInterval(timer);
+    clearTimeout(resumeTimer);
+    if (document.hidden || state.sessionExpired) {
+      activePoll?.abort();
+      activePoll = null;
+      return;
+    }
+    timer = setInterval(() => void poll(), intervalMs);
+    if (resumed) {
+      const remaining = resumeThrottleMs - (performance.now() - lastStarted);
+      if (remaining <= 0) void poll();
+      else resumeTimer = setTimeout(() => void poll(), remaining);
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => reset(true));
+  window.addEventListener('online', () => reset(true));
+  window.addEventListener('offline', () => {
+    activePoll?.abort();
+    activePoll = null;
+    noteConnectionFailure(new Error('服务离线'));
+    state.refreshingView = false;
+    if (editor.open) dialogs.checkPositionPrefill(null);
+    else { saveBacktestDraft(); render(); }
+  });
+  reset(document.hidden);
+}
+
 (async () => {
   try {
-    await bootstrapSession();
-    await refresh();
-    setInterval(() => {
-      if (state.sessionExpired) return;
-      if (editor.open) {
-        if (!document.getElementById('editor-submit').disabled) void refreshDialogHealth();
-        return;
-      }
-      if (state.view === 'settings') return;
-      void refresh(true, isBacktestView(state.view));
-    }, 8000);
+    const launch = new URLSearchParams(location.hash.slice(1)).get('session');
+    if (launch) history.replaceState(null, '', '/');
+    await transport.bootstrapSession(launch);
+    startStatePolling();
+    if (!document.hidden) await refresh();
   } catch (error) {
     state.sessionExpired = true;
     state.offline = true;

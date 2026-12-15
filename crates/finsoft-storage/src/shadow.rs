@@ -1,0 +1,46 @@
+use crate::{LedgerWriteError, LedgerWriter, open_connection};
+use rusqlite::{OpenFlags, OptionalExtension};
+use std::path::Path;
+
+const MARKER: &str = "rustShadowLedger";
+
+impl LedgerWriter {
+    /// 用 SQLite 的一致性备份创建独立账本。原文件只读，生成文件由调用方指定且必须是新文件。
+    pub fn create_shadow_copy(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<Self, LedgerWriteError> {
+        let destination = destination.as_ref();
+        let path = destination
+            .to_str()
+            .ok_or(LedgerWriteError::Invalid("影子账本路径无效"))?;
+        if destination.exists() {
+            return Err(LedgerWriteError::Invalid("影子账本目标已存在"));
+        }
+        let read = open_connection(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        read.execute("VACUUM INTO ?", [path])?;
+        let mut writer = Self::open_existing(destination)?;
+        let tx = writer.connection.transaction()?;
+        tx.execute_batch("DELETE FROM market_daily_history;
+            DELETE FROM market_daily_references; DELETE FROM market_daily_price_conflicts;
+            DELETE FROM market_rotation_history; DELETE FROM market_snapshots; DELETE FROM radar_snapshots;
+            DELETE FROM latest_target_snapshots; DELETE FROM market_scan_pauses")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES (?,'1')",
+            [MARKER],
+        )?;
+        tx.commit()?;
+        Ok(writer)
+    }
+
+    /// 完整计时器只在独立副本上运行。其它交易和测试入口继续按各自事务边界校验。
+    pub fn is_shadow_copy(&self) -> Result<bool, LedgerWriteError> {
+        let marker: Option<String> = self
+            .connection
+            .query_row("SELECT value FROM settings WHERE key=?", [MARKER], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(marker.as_deref() == Some("1"))
+    }
+}

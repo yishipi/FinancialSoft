@@ -106,7 +106,7 @@ export function mountBacktestKlineChart(container, { chartData, strategyResult }
   const fmtNum = v => Number.isFinite(v) ? v.toFixed(precision) : '--';
 
   return mountChart(stageEl, {
-    width: Math.max(320, stageEl.clientWidth || 780),
+    width: stageEl.clientWidth || 320,
     height: 360,
     layout: {
       attributionLogo: false,
@@ -262,7 +262,7 @@ export function mountEquityCompareChart(container, { seriesList = [], inSampleEn
   const stageEl = container.querySelector('.kline-canvas');
   if (!stageEl) return null;
   return mountChart(stageEl, {
-    width: Math.max(320, stageEl.clientWidth || 780),
+    width: stageEl.clientWidth || 320,
     height: 280,
     layout: {
       attributionLogo: false,

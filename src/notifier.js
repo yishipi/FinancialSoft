@@ -1,7 +1,26 @@
+import { isAbsolute } from 'node:path';
 import { AppError } from './input.js';
 import { esc as escapeHtml } from './mailer.js';
-import { enabledNotificationChannels, notificationConfig } from './notificationChannels.js';
+import { enabledNotificationChannels, notificationConfig, notificationErrorMessage } from './notificationChannels.js';
 import { isChandelierExitSignal } from './signalActions.js';
+
+/** Bark 正文按 UTF-8 字节计数，路径可完整放下时才附加。 */
+function barkReviewBody(brief, pathLabel) {
+  const encodedBytes = value => Buffer.byteLength(JSON.stringify(value)) - 2;
+  const budget = 2800;
+  const full = brief + pathLabel;
+  if (encodedBytes(full) <= budget) return full;
+  if (encodedBytes(brief) <= budget) return brief;
+  const suffix = '…（完整正文见软件看板）';
+  let bytes = encodedBytes(suffix);
+  let clipped = '';
+  for (const char of brief) {
+    bytes += encodedBytes(char);
+    if (bytes > budget) break;
+    clipped += char;
+  }
+  return clipped + suffix;
+}
 
 /**
  * 多通道实时通知分发器：
@@ -107,24 +126,29 @@ export class NotificationService {
     return { sent: true, channels: okList, failed: failList, signalIdsByChannel };
   }
 
-  /** 推送本地盘后复盘完毕通知与核心简报（全通道统一短简报 + 本地归档路径）。 */
-  async sendDailyReview({ reviewDate, title, brief, reviewPath = '' }) {
+  /** 推送盘后简报，补推时跳过当前报告版本已送达的通道。 */
+  async sendDailyReview({ reviewDate, title, brief, reviewPath = '', deliveredChannels = [] }) {
     const settings = this.store.settings();
-    const channels = this.enabledChannels(settings);
-    if (!channels.length) return { sent: false, channels: [], failed: [], error: '未启用任何推送通道' };
+    const enabled = this.enabledChannels(settings);
+    if (!enabled.length) return { sent: false, channels: [], failed: [], error: '未启用任何推送通道' };
+    const channels = enabled.filter(channel => !deliveredChannels.includes(channel));
+    if (!channels.length) return { sent: false, alreadyDelivered: true, channels: [], failed: [], error: '' };
 
     const pushTitle = `【复盘完毕】${title || `${reviewDate} A股盘后复盘`}`;
-    const body = reviewPath ? `${brief}\n\n完整复盘已保存：${reviewPath}` : String(brief || '');
+    const text = String(brief || '');
+    const localPath = reviewPath && isAbsolute(reviewPath) && !/^[/\\]{2}/.test(reviewPath) ? reviewPath : '';
+    const pathLabel = localPath ? '\n\n完整复盘已保存：' + localPath : '';
+    const body = text + pathLabel;
     const settled = await Promise.all(channels.map(async ch => {
       if (ch === 'smtp') {
         try {
-          await this.mailService.sendDailyReviewDigest({ reviewDate, title, brief, reviewPath });
+          await this.mailService.sendDailyReviewDigest({ reviewDate, title, brief: text, reviewPath: localPath });
           return { channel: 'smtp', ok: true, error: '' };
         } catch (err) {
           return { channel: 'smtp', ok: false, error: err?.message || String(err) };
         }
       }
-      return await this.sendPushChannel(ch, settings.push[ch], pushTitle, body, 'daily_review', reviewDate);
+      return await this.sendPushChannel(ch, settings.push[ch], pushTitle, ch === 'bark' ? barkReviewBody(text, pathLabel) : body, 'daily_review', reviewDate);
     }));
     const okList = settled.filter(r => r.ok).map(r => r.channel);
     const failList = settled.filter(r => !r.ok).map(r => `${r.channel}:${r.error}`);
@@ -195,7 +219,7 @@ export class NotificationService {
       if (channel === 'bark') {
         if (!cfg?.deviceKey) throw new Error('未填写 Bark Device Key');
         const base = (cfg.serverUrl || 'https://api.day.app').replace(/\/+$/, '');
-        recipient = `Bark(${cfg.deviceKey.slice(0, 6)}…)`;
+        recipient = 'Bark';
         const res = await this.fetchImpl(`${base}/push`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -274,7 +298,7 @@ export class NotificationService {
       this.store.logEmail({ kind, channel, targetKey, recipient, subject: title, status: 'sent' });
       return { channel, ok: true, error: '' };
     } catch (error) {
-      const msg = error.name === 'AbortError' ? '推送请求超时' : (error.message || String(error));
+      const msg = error.name === 'AbortError' ? '推送请求超时' : notificationErrorMessage(channel, cfg, error);
       this.store.logEmail({ kind, channel, targetKey, recipient, subject: title, status: 'failed', error: msg });
       return { channel, ok: false, error: msg };
     } finally {

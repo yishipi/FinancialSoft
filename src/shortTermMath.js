@@ -6,13 +6,12 @@ import { hasUnobservedWeekday, tradingDateEvidence } from './tradingClock.js';
  *   1. RSRS 阻力支撑相对强度（OLS 斜率 + 修正标准分 + 右偏标准分，支持整序列预计算）
  *   2. R-Breaker 日内六价位（突破 + 冲高回落反转）
  *   3. Dual Thrust 非对称通道突破
- *   4. VWAP 分时偏离度 Z-Score（日内均值回归）
- *   5. 隔夜收益 vs 日内收益拆分（A股 T+1 短线反转/延续因子）
+ *   4. 隔夜收益 vs 日内收益拆分（A股 T+1 短线反转/延续因子）
  * 二、进阶数学：
- *   6. 3状态高斯 HMM 隐马尔可夫市场状态识别（趋势拉升 / 震荡横盘 / 恐慌下跌）
- *   7. 二维常速度卡尔曼滤波（Kalman Filter 实时降噪与速度估计）
- *   8. DTW 动态时间规整历史相似形态统计（未来 1/3/5 日胜率与盈亏比）
- *   9. 协整配对价差与 AR(1) 回归半衰期（Pairs Cointegration Spread Z-Score）
+ *   5. 3状态高斯 HMM 隐马尔可夫市场状态识别（趋势拉升 / 震荡横盘 / 恐慌下跌）
+ *   6. 二维常速度卡尔曼滤波（Kalman Filter 实时降噪与速度估计）
+ *   7. DTW 动态时间规整历史相似形态统计（未来 1/3/5 日胜率与盈亏比）
+ *   8. 协整配对价差与 AR(1) 回归半衰期（Pairs Cointegration Spread Z-Score）
  */
 
 function mean(arr) {
@@ -217,47 +216,7 @@ export function calcDualThrust(completedBars, currentOpen, currentPrice, lookbac
 }
 
 /**
- * 4. VWAP 日内偏离度 Z-Score（均值回归 / 日内做T核心信号）
- */
-export function calcVwapZScore(trends, currentPrice) {
-  if (!trends || !trends.avgPrice) return null;
-  const price = currentPrice ?? trends.lastPrice;
-  const vwap = trends.avgPrice;
-  const diffPct = +(((price - vwap) / vwap) * 100).toFixed(2);
-  const points = Array.isArray(trends.points) ? trends.points : [];
-
-  let zScore = 0;
-  let sigmaPct = 0;
-  if (points.length >= 10) {
-    const spreads = points.map(p => ((p.price - p.vwap) / p.vwap) * 100).filter(Number.isFinite);
-    const mu = mean(spreads);
-    const sd = stdDev(spreads, mu);
-    sigmaPct = +sd.toFixed(3);
-    zScore = sd > 0.05 ? +((diffPct - mu) / sd).toFixed(2) : 0;
-  } else {
-    zScore = +(diffPct / 0.8).toFixed(2);
-  }
-
-  let signal = 'neutral';
-  let label = `分时紧贴均价线(${vwap})附近`;
-  if (zScore >= 2.0 && diffPct >= 1.2) {
-    signal = 'overbought_t_sell';
-    label = `大幅偏离 VWAP 上方（Z=${zScore}，+${diffPct}%），警惕日内回踩/适合高抛做T`;
-  } else if (zScore <= -2.0 && diffPct <= -1.2) {
-    signal = 'oversold_t_buy';
-    label = `深度偏离 VWAP 下方（Z=${zScore}，${diffPct}%），关注分时企稳低吸做T`;
-  } else if (diffPct >= 0.4) {
-    signal = 'above_vwap';
-    label = `站稳分时均价线上方（+${diffPct}%）`;
-  } else if (diffPct <= -0.4) {
-    signal = 'below_vwap';
-    label = `承压于分时均价线下方（${diffPct}%）`;
-  }
-  return { vwap, diffPct, sigmaPct, zScore, signal, label };
-}
-
-/**
- * 5. A股 T+1 隔夜收益 vs 日内收益拆分因子（completedBars 为不含当日的完整交易日）
+ * 4. A股 T+1 隔夜收益 vs 日内收益拆分因子（completedBars 为不含当日的完整交易日）
  */
 export function calcOvernightIntraday(completedBars, quote) {
   if (!quote?.prevClose || !quote?.open || !quote?.price) return null;
@@ -296,7 +255,7 @@ export function calcOvernightIntraday(completedBars, quote) {
 }
 
 /**
- * 6. 三状态高斯隐马尔可夫模型（HMM）市场微观状态识别
+ * 5. 三状态高斯隐马尔可夫模型（HMM）市场微观状态识别
  * 观测特征：[5日均对数收益率（按 baseVol/√5 精确缩放）, 5日滚动波动率]
  * 隐状态：0=trend_up(趋势拉升), 1=range(震荡横盘), 2=downtrend(恐慌下跌)
  */
@@ -307,7 +266,7 @@ export function detectMarketRegimeHMM(bars) {
       label: '震荡横盘态',
       probabilities: { trend_up: 0.25, range: 0.5, downtrend: 0.25 },
       confidence: 50,
-      strategyAdvice: '数据周期较短，默认按震荡市处理（优先参考 VWAP 均值回归与支撑阻力）'
+      strategyAdvice: '数据周期较短，默认按震荡市处理（优先参考均值回归与支撑阻力）'
     };
   }
 
@@ -373,7 +332,7 @@ export function detectMarketRegimeHMM(bars) {
     },
     range: {
       label: '震荡横盘态',
-      strategyAdvice: '宜高抛低吸：提高 VWAP 偏离度 Z-Score、R-Breaker 反转与协整均值回归权重，切忌追高突破'
+      strategyAdvice: '宜高抛低吸：提高 R-Breaker 反转与协整均值回归权重，切忌追高突破'
     },
     downtrend: {
       label: '恐慌下跌态',
@@ -391,7 +350,7 @@ export function detectMarketRegimeHMM(bars) {
 }
 
 /**
- * 7. 二维常速度卡尔曼滤波器（Kalman Filter）
+ * 6. 二维常速度卡尔曼滤波器（Kalman Filter）
  */
 export function calcKalmanTrend(closes, processNoise = 1e-4, measureNoise = 8e-3) {
   if (!Array.isArray(closes) || closes.length < 10) return null;
@@ -443,7 +402,7 @@ export function calcKalmanTrend(closes, processNoise = 1e-4, measureNoise = 8e-3
 }
 
 /**
- * 8. DTW（动态时间规整）历史相似形态统计
+ * 7. DTW（动态时间规整）历史相似形态统计
  * 逐日滑窗搜索历史最相似片段，限制精选比例（仅保留前 ~30% 且 DTW 距离 <= 1.25 的真正相似形态）。
  */
 export function calcDTWAnalogues(bars, window = 12, topK = 15) {
@@ -524,7 +483,7 @@ export function calcDTWAnalogues(bars, window = 12, topK = 15) {
 }
 
 /**
- * 9. 协整配对价差与均值回归半衰期（目标标的 vs 大盘/同类基准）
+ * 8. 协整配对价差与均值回归半衰期（目标标的 vs 大盘/同类基准）
  * 只在截至最新交易日的连续共同区间拟合，残差相邻项对应一个交易日。
  */
 export function calcPairsSpread(targetBars, benchmarkBars, window = 45, holidays = []) {

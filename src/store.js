@@ -3,14 +3,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nextCronTime } from './cron.js';
-import { AppError, hasValidOhlc, isBarDate, isTradableSymbol, mustFind, record } from './input.js';
-import { aggregateIntradayByDay, intradayCloseTimes, isCompleteIntradayDay, isIntradayCloseTime } from './intradayKlines.js';
-import { chandelierHistoryStart, createStopInputSnapshot, holdingValuationStatus, parseStopInputSnapshot, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
+import { AppError, isTradableSymbol, mustFind, record } from './input.js';
+import { LEGACY_STRATEGY_LABELS, RETIRED_STRATEGY_IDS } from './legacyStrategies.js';
+import { chandelierHistoryStart, createStopInputSnapshot, hasChandelierCheckpoint, holdingValuationStatus, parseStopInputSnapshot, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { currentStyleBenchmark, normalizeBenchmarkCode } from './market/styleBenchmark.js';
 import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION, DEFAULT_SLIPPAGE_RATE } from './tradingCosts.js';
 import { NOTIFICATION_CHANNELS, publicNotificationConfig, SECRET_MASK } from './notificationChannels.js';
-import { isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
-import { DEFAULT_REVIEW_TIME, reviewScheduleMinutes, validateAgyCliPath } from './dailyReviewConfig.js';
+import { DEFAULT_REVIEW_TIME, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 import { marketSnapshotDependencies, quoteDependenciesCurrent } from './market/snapshot.js';
 import { ACTION_RANK, decisionSettingsKey, isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot } from './sectorRadar.js';
@@ -23,15 +22,6 @@ const SIGNAL_EVALUATION_VERSION = 1;
 const NEEDS_EVALUATION = `(evaluationVersion <> ${SIGNAL_EVALUATION_VERSION}
   OR evalRet1d IS NULL OR evalRet3d IS NULL OR evalRet5d IS NULL)`;
 const SIGNAL_HISTORY_LIMIT = 1500;
-const knownVolume = value => Number.isFinite(value) && value >= 0 ? value : null;
-const VALID_INTRADAY_ROW = `
-  low > 0 AND low <= MIN(open, close) AND high >= MAX(open, close)
-  AND barDate GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-  AND date(barDate, '+0 days') = barDate
-  AND length(barTime)=16 AND substr(barTime,1,11)=barDate || ' '
-  AND substr(barTime,12) IN (SELECT value FROM json_each(?))
-`;
-
 const alertStateSchema = `CREATE TABLE IF NOT EXISTS alert_state (
   targetKey TEXT NOT NULL,
   channel TEXT NOT NULL DEFAULT '',
@@ -74,6 +64,7 @@ const schema = `
     stopLossPrice REAL,
     costPrice REAL,
     preferredStrategy TEXT NOT NULL DEFAULT 'auto',
+    legacyStrategyMigrated TEXT,
     positionStatus TEXT NOT NULL DEFAULT 'flat',
     hasOpenedPosition INTEGER NOT NULL DEFAULT 0,
     holdingShares REAL,
@@ -129,41 +120,6 @@ const schema = `
     payload TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_radar_snapshots_time ON radar_snapshots(capturedAt DESC);
-
-  CREATE TABLE IF NOT EXISTS intraday_bars (
-    secid TEXT NOT NULL,
-    period TEXT NOT NULL,
-    barTime TEXT NOT NULL,
-    barDate TEXT NOT NULL,
-    open REAL NOT NULL,
-    close REAL NOT NULL,
-    high REAL NOT NULL,
-    low REAL NOT NULL,
-    volume REAL,
-    PRIMARY KEY (secid, period, barTime)
-  );
-  CREATE INDEX IF NOT EXISTS idx_intraday_lookup ON intraday_bars(secid, period, barTime);
-
-  CREATE TABLE IF NOT EXISTS intraday_revisions (
-    secid TEXT NOT NULL,
-    period TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    PRIMARY KEY (secid, period)
-  );
-  CREATE TRIGGER IF NOT EXISTS intraday_revision_insert AFTER INSERT ON intraday_bars BEGIN
-    INSERT INTO intraday_revisions VALUES (NEW.secid, NEW.period, 1)
-    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
-  END;
-  CREATE TRIGGER IF NOT EXISTS intraday_revision_update AFTER UPDATE ON intraday_bars
-    WHEN NEW.open IS NOT OLD.open OR NEW.close IS NOT OLD.close OR NEW.high IS NOT OLD.high
-      OR NEW.low IS NOT OLD.low OR NEW.volume IS NOT OLD.volume OR NEW.barDate IS NOT OLD.barDate BEGIN
-    INSERT INTO intraday_revisions VALUES (NEW.secid, NEW.period, 1)
-    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
-  END;
-  CREATE TRIGGER IF NOT EXISTS intraday_revision_delete AFTER DELETE ON intraday_bars BEGIN
-    INSERT INTO intraday_revisions VALUES (OLD.secid, OLD.period, 1)
-    ON CONFLICT(secid, period) DO UPDATE SET revision=revision+1;
-  END;
 
   CREATE TABLE IF NOT EXISTS market_daily_history (
     symbol TEXT PRIMARY KEY,
@@ -348,17 +304,15 @@ export const DEFAULT_SETTINGS = {
     baseUrl: 'https://api.deepseek.com/v1',
     apiKey: '',
     model: 'deepseek-chat',
-    triggerOnAlert: true,
+    triggerOnAlert: false,
     timeoutSeconds: 25
   },
   dailyReview: {
     enabled: false,
     scheduleTime: DEFAULT_REVIEW_TIME,
-    cliPath: 'agy',
     model: '',
-    effort: 'medium',
-    allowWebSearch: true,
-    timeoutSeconds: 180,
+    includeExactAmounts: false,
+    timeoutSeconds: 120,
     autoPush: true
   }
 };
@@ -477,6 +431,8 @@ export class FinancialStore {
     this.db.exec(`UPDATE watchlist SET hasOpenedPosition=1 WHERE hasOpenedPosition=0
       AND (positionStatus IN ('holding', 'sold_watch') OR positionOpenedAt IS NOT NULL OR lastSellAt IS NOT NULL)`);
     addCol('watchlist', 'decisionRevision', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('watchlist', 'legacyStrategyMigrated', 'TEXT');
+    this.#migrateRetiredWatchStrategies();
     addCol('watchlist', 'benchmarkCode', "TEXT NOT NULL DEFAULT 'auto'");
     addCol('watchlist', 'stopInitPrice', 'REAL');
     addCol('watchlist', 'stopEffectivePrice', 'REAL');
@@ -489,6 +445,24 @@ export class FinancialStore {
     addCol('market_daily_references', 'confirmed', 'INTEGER NOT NULL DEFAULT 0');
     addCol('market_daily_history', 'sourceDomain', "TEXT NOT NULL DEFAULT 'sandbox'");
     this.#migrateMarketReferenceKey();
+  }
+
+  /** 启动时原子切换停用策略及旧冷却。决策版本递增后，旧信号仅供查阅。 */
+  #migrateRetiredWatchStrategies() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const placeholders = RETIRED_STRATEGY_IDS.map(() => '?').join(', ');
+      const targets = this.db.prepare(`UPDATE watchlist SET
+        legacyStrategyMigrated=CASE WHEN positionStatus='holding' THEN preferredStrategy END,
+        preferredStrategy='auto', decisionRevision=decisionRevision+1
+        WHERE preferredStrategy IN (${placeholders}) RETURNING secid`).all(...RETIRED_STRATEGY_IDS);
+      const clearAlert = this.db.prepare('DELETE FROM alert_state WHERE targetKey=?');
+      for (const { secid } of targets) clearAlert.run(secid);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /** 迁移历史锚点时保留原来源，切换模式后两域可以各自确认同一天。 */
@@ -591,7 +565,6 @@ export class FinancialStore {
 
   saveSettings(patch) {
     const current = this.settings({ strict: true });
-    if (patch.dailyReview?.cliPath !== undefined) validateAgyCliPath(patch.dailyReview.cliPath === '' ? undefined : patch.dailyReview.cliPath);
     const nextTradingCosts = { ...current.tradingCosts, ...(patch.tradingCosts || {}) };
     const next = mergeSettings({
       ...current,
@@ -694,6 +667,7 @@ export class FinancialStore {
     targetBuyPrice = null, targetSellPrice = null, stopLossPrice = null,
     preferredStrategy = 'auto', benchmarkCode, note = '', expectedRevision, ...positionPatch
   }) {
+    if (Object.hasOwn(LEGACY_STRATEGY_LABELS, preferredStrategy)) throw new AppError('此专属策略已下线');
     const existingBySecid = this.db.prepare('SELECT id FROM watchlist WHERE secid=?').get(secid);
     if (existingBySecid && existingBySecid.id !== id) {
       throw new AppError(`标的 ${code} 已在自选列表中`);
@@ -735,6 +709,9 @@ export class FinancialStore {
         targetBuyPrice=excluded.targetBuyPrice, targetSellPrice=excluded.targetSellPrice,
         stopLossPrice=excluded.stopLossPrice, costPrice=excluded.costPrice,
         preferredStrategy=excluded.preferredStrategy, benchmarkCode=excluded.benchmarkCode,
+        legacyStrategyMigrated=CASE WHEN excluded.positionStatus='holding' AND
+          (excluded.preferredStrategy='auto' OR excluded.preferredStrategy=watchlist.preferredStrategy)
+          THEN watchlist.legacyStrategyMigrated END,
         positionStatus=excluded.positionStatus, hasOpenedPosition=excluded.hasOpenedPosition,
         holdingShares=excluded.holdingShares, lockedShares=excluded.lockedShares, lockedSharesDate=excluded.lockedSharesDate,
         peakPrice=excluded.peakPrice, manualPeakPrice=excluded.manualPeakPrice,
@@ -825,6 +802,7 @@ export class FinancialStore {
         peakPrice=?, manualPeakPrice=?, positionOpenedAt=?, positionBasisAt=?, positionBasisBreakKey=?, pendingValuationRebaseDate=?, trimmedOnce=?, lastSellPrice=?, lastSellAt=?, lastStopLossAt=?,
         entryDayPeak=?, peakNeedsReview=?, targetBuyPrice=?, targetSellPrice=?, stopLossPrice=?,
         stopInitPrice=?, stopEffectivePrice=?, stopStage=?, stopAnchorBasisAt=?, stopLastFinalizedDate=?, stopHistoryRevision=?, stopInputSnapshot=?,
+        legacyStrategyMigrated=CASE WHEN ?='holding' THEN legacyStrategyMigrated END,
         decisionRevision=decisionRevision+1
       WHERE id=? AND decisionRevision=?
     `).run(positionStatus, hasOpenedPosition, costPrice, holdingShares, lockedShares, lockedSharesDate,
@@ -835,7 +813,7 @@ export class FinancialStore {
       samePosition ? item.stopInitPrice : null, samePosition ? item.stopEffectivePrice : null,
       samePosition ? item.stopStage : null, samePosition ? item.stopAnchorBasisAt : null,
       samePosition ? item.stopLastFinalizedDate : null, samePosition ? item.stopHistoryRevision : null,
-      nextStopInputSnapshot, id, item.decisionRevision);
+      nextStopInputSnapshot, positionStatus, id, item.decisionRevision);
     if (!updated.changes) throw watchRevisionChanged();
     return this.watchItem(id);
   }
@@ -964,14 +942,39 @@ export class FinancialStore {
     for (const { date, mode } of conflicts) clear.run(symbol, sourceDomain, date, mode);
   }
 
-  /** 吊灯依赖区间从建仓 ATR 预热起算，独立于当前快照的近窗起点。 */
-  chandelierPriceConflict(item, through, holidays, sourceDomain = this.activeSourceDomain ?? 'sandbox') {
+  /** 吊灯从建仓 ATR 预热起核验长窗缺口和跨来源价格争议。 */
+  chandelierUnverifiedDate(item, through, holidays, sourceDomain = this.activeSourceDomain ?? 'sandbox') {
     if (item?.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend' || !through) return undefined;
+    const archiveDate = this.db.prepare(`SELECT json_extract(snapshot, '$.archiveUnavailableThrough') AS date
+      FROM market_daily_history WHERE symbol=? AND sourceDomain=?`).get(item.tencentCode, sourceDomain)?.date;
     const conflicts = this.marketPriceConflicts(item.tencentCode, sourceDomain);
-    if (!conflicts.length) return undefined;
+    if (!archiveDate && !conflicts.length) return undefined;
     const first = chandelierHistoryStart(positionBasisTimestamp(item), holidays);
     const calendar = tradingDateEvidence([], holidays);
-    return conflicts.find(({ date }) => date >= first && date <= through && tradingDateState(date, calendar) !== 'closed')?.date;
+    const inDependency = date => date >= first && date <= through && tradingDateState(date, calendar) !== 'closed';
+    const conflictDate = conflicts.find(({ date }) => inDependency(date))?.date;
+    return inDependency(archiveDate) && (!conflictDate || archiveDate < conflictDate) ? archiveDate : conflictDate;
+  }
+
+  /** 账本检查点经行情版本、持仓基准和定稿日核验后，才能供页面与盘后复盘使用。 */
+  holdingRiskStatus(item, now, holidays, history = this.readMarketHistory(item.tencentCode)) {
+    const valuation = holdingValuationStatus(item, history, getShanghaiTime(now).dateStr);
+    if (item.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend') return valuation;
+    const paused = reason => ({ ...valuation, chandelierProtection: { status: 'unavailable', reason } });
+    if (!item.enabled) return paused('标的已停用');
+    if (valuation.valuationPauseReason) return paused(valuation.valuationPauseReason);
+    if (item.stopStage === 'needs_review') return paused('更新持仓时确认当前基准后恢复');
+    const date = latestCompletedTradingDate(now, holidays);
+    if (!history?.valid || !this.acceptsMarketHistoryRevision(item.tencentCode, history.priceRevision,
+      history.raw.at(-1)?.date, now, holidays)) return paused('等待当前行情通道的已核验定稿日 K');
+    const dispute = this.chandelierUnverifiedDate(item, date, holidays, history.sourceDomain);
+    if (dispute) return paused(`${dispute} 日 K 仍待核验`);
+    if (!(item.stopEffectivePrice > 0)) return { ...valuation, chandelierProtection: { status: 'pending_init' } };
+    if (item.stopLastFinalizedDate !== date ||
+        !hasChandelierCheckpoint(item, positionBasisTimestamp(item), `${history.sourceDomain}:${history.priceRevision}`)) {
+      return paused('保护线待按最新定稿日 K 重新核算');
+    }
+    return { ...valuation, chandelierProtection: { status: 'active', stopStage: item.stopStage, stopEffectivePrice: item.stopEffectivePrice } };
   }
 
   #invalidateChandelierCheckpoint(id) {
@@ -998,7 +1001,7 @@ export class FinancialStore {
     if (item?.positionStatus !== 'holding') return;
     const basisDate = toShanghaiDateStr(positionBasisTimestamp(item));
     const peakAffected = basisDate && conflicts.some(({ date, mode }) => mode === 'raw' && date >= basisDate);
-    const checkpointAffected = item.stopLastFinalizedDate && this.chandelierPriceConflict(item, item.stopLastFinalizedDate,
+    const checkpointAffected = item.stopLastFinalizedDate && this.chandelierUnverifiedDate(item, item.stopLastFinalizedDate,
       parseHolidays(this.settings().holidays), sourceDomain);
     if (peakAffected) {
       const entryPeakAffected = conflicts.some(({ date, mode }) => mode === 'raw' && date === basisDate);
@@ -1076,9 +1079,9 @@ export class FinancialStore {
       FROM market_daily_references WHERE symbol=? AND date>=? ORDER BY date`).all(symbol, firstDate);
   }
 
-  /** 日线版本与依赖它的复盘结果以及同批分钟归档一并提交。 */
+  /** 原子发布日线版本、复盘失效记录与旧库归档清理。 */
   publishMarketHistory(symbol, { stockRebaseDate, confirmedReference, correctedReferences = [], historicalReferences = [],
-    restoredHistoryDates = [], resolvedPriceConflicts = [], ...snapshot }, archives = [], { sourceDomain = 'sandbox' } = {}) {
+    restoredHistoryDates = [], resolvedPriceConflicts = [], ...snapshot }, { sourceDomain = 'sandbox' } = {}) {
     this.db.exec('BEGIN');
     try {
       const previous = this.readMarketHistory(symbol.tencentCode);
@@ -1099,7 +1102,7 @@ export class FinancialStore {
       for (const reference of correctedReferences) {
         if (reference.date !== confirmedReference?.date) this.saveMarketReference(symbol.tencentCode, reference.date, reference, true, sourceDomain);
       }
-      if (stockRebaseDate || domainChanged) this.db.prepare('DELETE FROM intraday_bars WHERE secid=?').run(symbol.secid);
+      if (stockRebaseDate || domainChanged) this.#invalidateLegacyMinuteArchive(symbol.secid);
       if (stockRebaseDate || domainChanged || restoredRiskChanged) {
         this.db.prepare('DELETE FROM latest_target_snapshots WHERE targetKey=?')
           .run(symbol.tencentCode === 'sh000001' ? 'MARKET' : symbol.secid);
@@ -1125,7 +1128,8 @@ export class FinancialStore {
         if (calendarChanges.size) this.invalidateSignalEvaluation(null, [...calendarChanges]);
       }
       const revisionChanged = previous && previous.priceRevision !== snapshot.priceRevision;
-      if (stockRebaseDate || domainChanged || revisionChanged || snapshot.highRevisionDates?.length || affectedDates.length || restoredRiskChanged) {
+      const newArchiveGap = snapshot.archiveUnavailableThrough && snapshot.archiveUnavailableThrough !== previous?.archiveUnavailableThrough;
+      if (stockRebaseDate || domainChanged || revisionChanged || snapshot.highRevisionDates?.length || affectedDates.length || restoredRiskChanged || newArchiveGap) {
         const item = restoredHolding ?? this.findWatchBySecid(symbol.secid);
         if (item?.positionStatus === 'holding') {
           const since = toShanghaiDateStr(positionBasisTimestamp(item));
@@ -1140,8 +1144,10 @@ export class FinancialStore {
             this.db.prepare('UPDATE watchlist SET peakNeedsReview=1 WHERE id=?').run(item.id);
           }
           const stopRevisionDates = affectedDates.concat(snapshot.highRevisionDates ?? []);
+          const archiveAffectsStop = newArchiveGap && this.chandelierUnverifiedDate(item, item.stopLastFinalizedDate,
+            parseHolidays(this.settings().holidays), sourceDomain);
           const affectsChandelier = Boolean(
-            stockRebaseDate || domainChanged || restoredRisk.stop ||
+            stockRebaseDate || domainChanged || restoredRisk.stop || archiveAffectsStop ||
             (item.stopLastFinalizedDate && stopRevisionDates.some(date => date <= item.stopLastFinalizedDate)) ||
             (!item.stopLastFinalizedDate && item.stopInitPrice != null && affectedDates.length > 0)
           );
@@ -1154,9 +1160,8 @@ export class FinancialStore {
           }
         }
       }
-      const result = this.#replaceIntradayArchives(symbol.secid, archives);
       this.db.exec('COMMIT');
-      return { ...result, domainChanged, priceRevision: snapshot.priceRevision };
+      return { domainChanged, priceRevision: snapshot.priceRevision };
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -1188,8 +1193,23 @@ export class FinancialStore {
 
   /** 绑定单标的专属策略（如回测页一键设为实盘策略）。 */
   setWatchPreferredStrategy(id, strategy, expectedRevision) {
-    checkWatchRevision(this.watchItem(id), expectedRevision);
-    this.db.prepare('UPDATE watchlist SET preferredStrategy=?, decisionRevision=decisionRevision+1 WHERE id=?').run(strategy, id);
+    if (Object.hasOwn(LEGACY_STRATEGY_LABELS, strategy)) throw new AppError('此专属策略已下线');
+    const item = this.watchItem(id);
+    checkWatchRevision(item, expectedRevision);
+    const migration = strategy !== 'auto' && strategy !== item.preferredStrategy ? null : item.legacyStrategyMigrated;
+    const updated = this.db.prepare(`UPDATE watchlist SET preferredStrategy=?, legacyStrategyMigrated=?, decisionRevision=decisionRevision+1
+      WHERE id=? AND decisionRevision=?`).run(strategy, migration, id, item.decisionRevision);
+    if (!updated.changes) throw watchRevisionChanged();
+    return this.watchItem(id);
+  }
+
+  /** 确认本次旧策略迁移，不改变当前策略或决策版本。 */
+  acknowledgeWatchStrategyMigration(id, expectedRevision) {
+    const item = this.watchItem(id);
+    checkWatchRevision(item, expectedRevision);
+    const updated = this.db.prepare('UPDATE watchlist SET legacyStrategyMigrated=NULL WHERE id=? AND decisionRevision=?')
+      .run(id, item.decisionRevision);
+    if (!updated.changes) throw watchRevisionChanged();
     return this.watchItem(id);
   }
 
@@ -1311,7 +1331,9 @@ export class FinancialStore {
     const prevHist = this.latestHistorySignal(signal.targetKey);
     const elapsedHistMs = prevHist ? (Date.parse(signal.capturedAt) - Date.parse(prevHist.capturedAt)) : Infinity;
     const actionChanged = !existingLatest || existingLatest.action !== signal.action;
-    const decisionChanged = existingLatest?.levels?.decisionSettingsKey !== signal.levels?.decisionSettingsKey;
+    const decisionChanged = existingLatest?.levels?.decisionSettingsKey !== signal.levels?.decisionSettingsKey ||
+      existingLatest?.levels?.decisionRevision !== signal.levels?.decisionRevision ||
+      existingLatest?.levels?.watchId !== signal.levels?.watchId;
     const writeHistory = forceHistory || !prevHist || actionChanged || decisionChanged || elapsedHistMs >= 30 * 60_000;
 
     // 实时快照与历史归档彻底解耦，且在非归档刷新时保持快照槽位 ID 稳定：
@@ -1631,11 +1653,12 @@ export class FinancialStore {
   }
 
   /** 实际发送时重新核对行情时效，复核和摘要等待期间的报价也可能过期。 */
-  acceptsSignalQuote(signal, now = Date.now(), holidays = parseHolidays(this.settings().holidays)) {
+  acceptsSignalQuote(signal, now = Date.now(), holidays = parseHolidays(this.settings().holidays), { allowLegacyObservation = false } = {}) {
     const levels = signal?.levels;
     if (levels?.quoteUnverified || levels?.quoteTradePending || levels?.positionQuotePending || levels?.dataPausedReason) return false;
     const dependencies = levels?.quoteDependencies ?? levels?.marketQuoteDependencies ?? [];
     if (!quoteDependenciesCurrent(dependencies, now, holidays)) return false;
+    if (allowLegacyObservation && levels?.quoteObservedAt == null) return Number.isFinite(signal.price) && signal.price > 0;
     return isMarketQuoteCurrent({ ...levels, price: signal.price }, now, holidays);
   }
 
@@ -1647,22 +1670,23 @@ export class FinancialStore {
   }
 
   /** 实时判断要求日 K 版本一致，并覆盖当前日历规定的最近收盘。 */
-  acceptsSignalHistory(signal, symbol, now = Date.now(), holidays = parseHolidays(this.settings().holidays)) {
+  acceptsSignalHistory(signal, symbol, now = Date.now(), holidays = parseHolidays(this.settings().holidays), options = {}) {
     const levels = signal?.levels;
-    if (levels?.activeStrategy === 'atr_vol_trend' && signal.targetKey && this.chandelierPriceConflict(this.findWatchBySecid(signal.targetKey),
+    if (levels?.activeStrategy === 'atr_vol_trend' && signal.targetKey && this.chandelierUnverifiedDate(this.findWatchBySecid(signal.targetKey),
       latestCompletedTradingDate(now, holidays), holidays)) return false;
     if (levels?.activeStrategy === 'atr_vol_trend' && !isChandelierExitSignal(signal) &&
-        !this.acceptsStyleSignalHistory(signal.targetKey, levels, now, holidays)) return false;
+        !this.acceptsStyleSignalHistory(signal.targetKey, levels, now, holidays, options)) return false;
     if (levels?.benchmarkHistoryRevision != null && !this.acceptsMarketHistoryRevision('sh000001',
-      levels.benchmarkHistoryRevision, levels.benchmarkHistoryLastDate, now, holidays)) return false;
-    return this.acceptsMarketHistoryRevision(symbol, levels?.marketHistoryRevision, levels?.marketHistoryLastDate, now, holidays);
+      levels.benchmarkHistoryRevision, levels.benchmarkHistoryLastDate, now, holidays, options)) return false;
+    return this.acceptsMarketHistoryRevision(symbol, levels?.marketHistoryRevision, levels?.marketHistoryLastDate, now, holidays, options);
   }
 
   /** 需要风格数据的策略只接受当前有双源凭证的实际生效基准。 */
-  acceptsStyleSignalHistory(targetKey, levels, now, holidays) {
+  acceptsStyleSignalHistory(targetKey, levels, now, holidays, { allowAdvancedLastDate = false } = {}) {
     const styleCode = levels.effectiveStyleBenchmarkCode;
     if (!this.acceptsMarketHistoryRevision(styleCode, levels.styleBenchmarkHistoryRevision,
-      levels.styleBenchmarkLastDate, now, holidays, { requireDualSource: true })) return false;
+      levels.styleBenchmarkLastDate, now, holidays, { requireDualSource: true, allowAdvancedLastDate })) return false;
+    if (allowAdvancedLastDate) return true;
     const watch = targetKey && this.findWatchBySecid(targetKey);
     if (!watch) return true;
     const current = currentStyleBenchmark(watch, watch.benchmarkCode,
@@ -1670,7 +1694,7 @@ export class FinancialStore {
     return current?.effectiveStyleBenchmarkCode === styleCode;
   }
 
-  acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { requireDualSource = false } = {}) {
+  acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { requireDualSource = false, allowAdvancedLastDate = false } = {}) {
     if (!symbol || !Number.isInteger(revision) || !lastDate) return false;
     const history = this.db.prepare(`SELECT valid, sourceDomain, json_extract(snapshot, '$.priceRevision') AS revision,
       json_extract(snapshot, '$.finalizedDate') AS finalizedDate,
@@ -1679,9 +1703,12 @@ export class FinancialStore {
       FROM market_daily_history WHERE symbol=?`).get(symbol);
     const requiredDate = latestCompletedTradingDate(now, holidays);
     const requiresFinalProof = history?.sourceDomain === 'gateway' || requireDualSource;
+    // 盘后回顾以生成时间为准，日线正常追加后仍允许回顾同一价格版本的旧信号。
+    const dateMatches = allowAdvancedLastDate ? history?.lastDate >= lastDate : history?.lastDate === lastDate;
+    const closeMatches = allowAdvancedLastDate ? history?.lastDate >= requiredDate : history?.lastDate === requiredDate;
     return Boolean(history?.valid && (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
-      history.revision === revision && history.lastDate === lastDate && lastDate >= requiredDate &&
-      (!requiresFinalProof || (lastDate === requiredDate && (history.finalizedDate ?? lastDate) === lastDate && history.proofCount >= 2)));
+      history.revision === revision && dateMatches && lastDate >= requiredDate &&
+      (!requiresFinalProof || (closeMatches && (history.finalizedDate ?? history.lastDate) === history.lastDate && history.proofCount >= 2)));
   }
 
   recentSignals({ targetKey = '', action = '', limit = 80 } = {}) {
@@ -1825,197 +1852,10 @@ export class FinancialStore {
     return { id };
   }
 
-  /** 沉淀分钟级 K 线到本地 SQLite（自动按 secid+period+barTime 去重更新），越用历史越长。 */
-  upsertIntradayBars(secid, period, bars = []) {
-    if (!secid || !period || !Array.isArray(bars) || !bars.length) return 0;
-    this.db.exec('BEGIN');
-    try {
-      const count = this.#writeIntradayBars(secid, period, bars);
-      this.db.exec('COMMIT');
-      return count;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  #writeIntradayBars(secid, period, bars, { keepVolume = false } = {}) {
-    const stmt = this.db.prepare(`
-      INSERT INTO intraday_bars (secid, period, barTime, barDate, open, close, high, low, volume)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(secid, period, barTime) DO UPDATE SET
-        open=excluded.open, close=excluded.close, high=excluded.high, low=excluded.low,
-        volume=${keepVolume ? 'COALESCE(intraday_bars.volume, excluded.volume)' : 'excluded.volume'}
-    `);
-    let count = 0;
-    for (const b of bars) {
-      const ts = String(b.ts || b.barTime || b.date || '');
-      const d = String(b.date || ts.slice(0, 10));
-      if (!isBarDate(d) || ts.length !== 16 || !ts.startsWith(d + ' ') ||
-          !isIntradayCloseTime(ts.slice(11), period) || !hasValidOhlc(b)) continue;
-      stmt.run(secid, period, ts, d, b.open, b.close, b.high, b.low, knownVolume(b.volume));
-      count++;
-    }
-    return count;
-  }
-
-  #deleteIntradayGhosts(secid, period, dates, times) {
-    return this.db.prepare(`DELETE FROM intraday_bars WHERE secid=? AND period=? AND barDate IN (SELECT value FROM json_each(?))
-      AND barTime NOT IN (SELECT value FROM json_each(?))`)
-      .run(secid, period, JSON.stringify([...dates]), JSON.stringify([...times])).changes;
-  }
-
-  /**
-   * 对账以日 K 校验价格和时间栅格，成交量只取首次写入的分钟行情。
-   */
-  reconcileIntradayBars(secid, period, bars = [], { replaceRange = true, verified = true, verifiedDates } = {}) {
-    const empty = { written: 0, deletedGhosts: 0, updatedCount: 0, driftDetected: false };
-    if (!secid || !period || !Array.isArray(bars) || !bars.length) return empty;
-
-    const dedup = new Map();
-    for (const b of bars) {
-      const ts = String(b?.ts || b?.barTime || b?.date || '').trim();
-      const d = String(b?.date || ts.slice(0, 10)).trim();
-      if (!isBarDate(d) || ts.length !== 16 || !ts.startsWith(d + ' ') ||
-          !isIntradayCloseTime(ts.slice(11), period) || !hasValidOhlc(b)) continue;
-      dedup.set(ts, {
-        ts,
-        date: d,
-        time: ts.slice(11),
-        open: b.open,
-        close: b.close,
-        high: b.high,
-        low: b.low,
-        volume: knownVolume(b.volume)
-      });
-    }
-    const clean = [...dedup.values()].sort((a, b) => a.ts.localeCompare(b.ts));
-    if (!clean.length) return empty;
-    const completeDays = new Set();
-    if (replaceRange && clean.length === bars.length) {
-      for (const day of aggregateIntradayByDay(clean, period).values()) {
-        if (isCompleteIntradayDay(day, period) && (verified || verifiedDates?.has(day.date))) completeDays.add(day.date);
-      }
-    }
-
-    const minTs = clean[0].ts;
-    const maxTs = clean[clean.length - 1].ts;
-    const priceFields = ['open', 'close', 'high', 'low'];
-
-    this.db.exec('BEGIN');
-    try {
-      const existing = this.db.prepare(`
-        SELECT barTime, open, close, high, low, volume
-        FROM intraday_bars
-        WHERE secid=? AND period=? AND barTime >= ? AND barTime <= ?
-      `).all(secid, period, minTs, maxTs);
-
-      let deletedGhosts = 0;
-      let overlapCount = 0;
-      let updatedCount = 0;
-      let significantDriftCount = 0;
-      const conflicts = new Set();
-      const volumeConflicts = [];
-
-      for (const cur of existing) {
-        const inc = dedup.get(cur.barTime);
-        if (!inc) continue;
-        overlapCount++;
-        const changed = priceFields.some(field => inc[field] !== cur[field]);
-        if (inc.volume != null && cur.volume != null && inc.volume !== cur.volume) volumeConflicts.push(cur.barTime);
-        const drifted = priceFields.some(field =>
-          cur[field] > 0 && Math.abs(inc[field] - cur[field]) / cur[field] > 0.015);
-        if (drifted) significantDriftCount++;
-        if (changed && !verified && !verifiedDates?.has(inc.date)) conflicts.add(cur.barTime);
-        else if (changed) updatedCount++;
-      }
-
-      const driftDetected = overlapCount >= 5 && significantDriftCount >= Math.max(4, Math.ceil(overlapCount * 0.5));
-      if (completeDays.size) {
-        deletedGhosts = this.#deleteIntradayGhosts(secid, period, completeDays, dedup.keys());
-      }
-      const writable = clean.filter(bar => !conflicts.has(bar.ts) && (!driftDetected || verified || verifiedDates?.has(bar.date)));
-      const written = this.#writeIntradayBars(secid, period, writable, { keepVolume: true });
-      this.db.exec('COMMIT');
-      return { written, deletedGhosts, updatedCount, driftDetected, ...(conflicts.size ? { conflictTimes: [...conflicts] } : {}),
-        ...(volumeConflicts.length ? { volumeConflictTimes: volumeConflicts } : {}) };
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  /** 一次事务替换各周期已核验的交易日区间。 */
-  replaceIntradayArchives(secid, archives) {
-    this.db.exec('BEGIN');
-    try {
-      const result = this.#replaceIntradayArchives(secid, archives);
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  #replaceIntradayArchives(secid, archives) {
-    let clearedIntradayRows = 0;
-    const intradayCounts = {};
-    const count = this.db.prepare(`SELECT COUNT(*) AS count FROM intraday_bars
-      WHERE secid=? AND period=? AND barDate IN (SELECT value FROM json_each(?))`);
-    for (const [period, bars] of archives) {
-      if (!bars.length) throw new AppError(`${period} K 线为空，已保留本地归档`);
-      const dates = [...new Set(bars.map(bar => bar.date))];
-      clearedIntradayRows += count.get(secid, period, JSON.stringify(dates)).count;
-      this.#deleteIntradayGhosts(secid, period, dates, bars.map(bar => bar.ts));
-      intradayCounts[period] = this.#writeIntradayBars(secid, period, bars, { keepVolume: true });
-      if (intradayCounts[period] !== bars.length) {
-        throw new AppError(`${period} K 线写入不完整，已保留本地归档`);
-      }
-    }
-    return { clearedIntradayRows, intradayCounts };
-  }
-
-  /** 读取本地已沉淀的指定周期分钟K线（按时间升序）。 */
-  listIntradayBars(secid, period, limit = 4000) {
-    const rows = this.db.prepare(`
-      SELECT barTime, barDate, open, close, high, low, volume
-      FROM intraday_bars
-      WHERE secid=? AND period=?
-        AND ${VALID_INTRADAY_ROW}
-      ORDER BY barTime DESC
-      LIMIT ?
-    `).all(secid, period, JSON.stringify(intradayCloseTimes(period)), limit);
-    rows.reverse();
-    return rows.map(r => ({
-      ts: r.barTime,
-      date: r.barDate,
-      time: r.barTime.slice(11),
-      open: r.open,
-      close: r.close,
-      high: r.high,
-      low: r.low,
-      volume: r.volume
-    }));
-  }
-
-  intradayArchiveRevision(secid, period) {
-    return this.db.prepare('SELECT revision FROM intraday_revisions WHERE secid=? AND period=?').get(secid, period)?.revision ?? 0;
-  }
-
-  /** 查询某标的本地已沉淀的分钟K线统计（根数与日期跨度）。 */
-  intradayArchiveStats(secid, period) {
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS count, MIN(barDate) AS firstDate, MAX(barDate) AS lastDate, COUNT(DISTINCT barDate) AS tradingDays
-      FROM intraday_bars
-      WHERE secid=? AND period=? AND ${VALID_INTRADAY_ROW}
-    `).get(secid, period, JSON.stringify(intradayCloseTimes(period)));
-    return {
-      count: row?.count || 0,
-      firstDate: row?.firstDate || '',
-      lastDate: row?.lastDate || '',
-      tradingDays: row?.tradingDays || 0
-    };
+  /** 换价格口径时清理旧版归档。新库没有这张表。 */
+  #invalidateLegacyMinuteArchive(secid) {
+    const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intraday_bars'").get();
+    if (table) this.db.prepare('DELETE FROM intraday_bars WHERE secid=?').run(secid);
   }
 
   close() {
@@ -2075,13 +1915,6 @@ function positionShareLock(previous, { holding, samePosition, holdingShares, pos
 
 function mergeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  let reviewCli = { path: 'agy', error: '' };
-  try {
-    const value = src.dailyReview?.cliPath;
-    reviewCli.path = validateAgyCliPath(value === '' ? undefined : value);
-  } catch (error) {
-    reviewCli.error = error.message;
-  }
   const srcPush = src.push && typeof src.push === 'object' ? src.push : {};
   const marketMode = ['sandbox', 'hybrid', 'gateway'].includes(src.marketMode)
     ? src.marketMode
@@ -2107,18 +1940,15 @@ function mergeSettings(raw) {
       pushplus: { ...DEFAULT_SETTINGS.push.pushplus, ...(srcPush.pushplus || {}) },
       serverchan: { ...DEFAULT_SETTINGS.push.serverchan, ...(srcPush.serverchan || {}) }
     },
-    llm: { ...DEFAULT_SETTINGS.llm, ...(src.llm || {}) },
+    llm: { ...DEFAULT_SETTINGS.llm, ...(src.llm || {}),
+      triggerOnAlert: src.llm?.triggerOnAlert === true,
+      timeoutSeconds: Math.trunc(validNum(src.llm?.timeoutSeconds, 5, 120, DEFAULT_SETTINGS.llm.timeoutSeconds)) },
     dailyReview: {
-      ...DEFAULT_SETTINGS.dailyReview,
-      ...(src.dailyReview && typeof src.dailyReview === 'object' ? src.dailyReview : {}),
-      enabled: Boolean(src.dailyReview?.enabled) && !reviewCli.error,
+      enabled: Boolean(src.dailyReview?.enabled),
       scheduleTime: reviewScheduleMinutes(src.dailyReview?.scheduleTime) != null ? src.dailyReview.scheduleTime : DEFAULT_REVIEW_TIME,
-      cliPath: reviewCli.path,
-      cliPathError: reviewCli.error,
       model: typeof src.dailyReview?.model === 'string' ? src.dailyReview.model.trim() : '',
-      effort: ['low', 'medium', 'high'].includes(src.dailyReview?.effort) ? src.dailyReview.effort : DEFAULT_SETTINGS.dailyReview.effort,
-      allowWebSearch: src.dailyReview?.allowWebSearch !== false,
-      timeoutSeconds: validNum(src.dailyReview?.timeoutSeconds, 30, 600, DEFAULT_SETTINGS.dailyReview.timeoutSeconds),
+      includeExactAmounts: src.dailyReview?.includeExactAmounts === true,
+      timeoutSeconds: Math.trunc(validNum(src.dailyReview?.timeoutSeconds, 30, 300, DEFAULT_SETTINGS.dailyReview.timeoutSeconds)),
       autoPush: src.dailyReview?.autoPush !== false
     }
   };

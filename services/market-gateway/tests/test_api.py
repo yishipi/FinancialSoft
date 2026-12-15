@@ -707,10 +707,12 @@ def test_overview_fund_flow_and_announcements_with_cninfo_fallback():
         assert ov["degraded"] is False
         assert ov["data"]["breadth"] == {"up": 4000, "down": 1000, "flat": 100, "upRatio": 80.0,
                                             "coverage": "sh-sz", "quoteObservedAt": ts_close * 1000, "upstreamVendor": "eastmoney"}
+        assert all("breadthEvidence" not in row for row in ov["data"]["indices"])
 
         ff = api.get("/v1/fund-flow?symbol=sh600519").json()
         assert ff["data"]["mainNetInflow"] == -12500000.0
         assert ff["data"]["quoteUnverified"] is False
+        assert "evidence" not in ff["data"]
         assert capability(api, "eastmoney", "fundFlow")["ready"] is True
 
         ann1 = api.get("/v1/announcements?symbol=sh600519").json()
@@ -839,9 +841,14 @@ def test_intraday_finalizes_after_the_close_minute(now, expected_count):
 def test_fund_flow_missing_and_auction_do_not_damage_health_but_invalid_data_does():
     observed = ["2026-11-30 10:00,100"]
     data = {"code": "600519", "market": 1, "klines": observed}
-    with client(lambda _: httpx.Response(200, json={"data": data}), now="2026-11-30T10:00:00+08:00") as api:
+    received_at = int(datetime.fromisoformat("2026-11-30T10:00:00+08:00").timestamp() * 1000)
+    app = create_app(clock=lambda: received_at, token="", capture_shadow_evidence=True,
+                     transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"data": data})))
+    with TestClient(app) as api:
         url = "/v1/fund-flow?symbol=sh600519"
-        assert api.get(url).status_code == 200
+        response = api.get(url)
+        assert response.status_code == 200
+        assert response.json()["data"]["evidence"] == {"secid": "1.600519", "receivedAt": received_at, "row": observed[0]}
         initial = capability(api, "eastmoney", "fundFlow")
         for values in ([], ["2026-11-30 09:25,100"]):
             data["klines"] = values
@@ -868,13 +875,19 @@ def test_overview_rechecks_cached_quotes_and_rejects_inconsistent_price_bounds()
                  "f104": 9, "f105": 1, "f106": 1} for code, market in [("000001", 1), ("399001", 0)]]
         return httpx.Response(200, json={"data": {"diff": rows}})
 
-    app = create_app(clock=lambda: now, transport=httpx.MockTransport(upstream), token="", cache_enabled=True)
+    app = create_app(clock=lambda: now, transport=httpx.MockTransport(upstream), token="", cache_enabled=True, capture_shadow_evidence=True)
     with TestClient(app) as api:
         url = "/v1/market/overview"
-        assert api.get(url).json()["data"]["breadth"]["upRatio"] == 90
+        data = api.get(url).json()["data"]
+        assert data["breadth"]["upRatio"] == 90
+        for index in data["indices"]:
+            evidence = index["breadthEvidence"]
+            assert evidence["provider"] == "eastmoney" and evidence["receivedAt"] == now
+            assert evidence["row"]["f12"] == index["code"] and evidence["row"]["f104"] == index["upCount"]
         now = stamp("13:07:00")
         stale = api.get(url).json()
         assert stale["degraded"] and stale["data"]["breadth"] is None and calls == 1
+        assert stale["data"]["indices"][0]["breadthEvidence"]["receivedAt"] == stamp("13:06:59")
     high = 2950
     with client(upstream, now="2026-11-30T13:01:00+08:00") as api:
         bad = api.get(url).json()

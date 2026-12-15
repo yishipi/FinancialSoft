@@ -41,6 +41,8 @@ nav button[aria-current] { color: #fff; background: #263b74; font-weight: 620; }
 .connection { display: flex; align-items: center; gap: 8px; margin: auto 0 2px 8px; color: #b9c6de; font-size: 12px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8e9eba; }
 .connection.online .dot { background: #34d399; }
+.offline-status { margin: 6px 0 0 8px; color: #fcd34d; font-size: 12px; }
+.tab-label { display: none; }
 
 .workspace { padding: 30px clamp(18px, 3.5vw, 48px) 52px; max-width: 1480px; width: 100%; margin: 0 auto; }
 .page-heading { display: flex; justify-content: space-between; gap: 18px; align-items: flex-start; margin-bottom: 22px; flex-wrap: wrap; }
@@ -306,15 +308,6 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .two-col, .settings-grid, .push-grid { grid-template-columns: 1fr; }
   .radar-grid { grid-template-columns: 1fr; }
 }
-@media (max-width: 780px) {
-  body { display: block; }
-  .sidebar { height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; }
-  .brand { margin: 0; flex: 1; }
-  nav { display: flex; width: 100%; overflow-x: auto; }
-  nav button { padding: 7px 10px; font-size: 12px; white-space: nowrap; }
-  .connection { margin: 0; }
-}
-
 /* M2: 离线日 K 线买卖点叠加图（严格零内联样式，静态署名） */
 .kline-box {
   border: 1px solid var(--line, #e2e8f0);
@@ -434,3 +427,36 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 .quick-fix-row { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
 .cron-presets { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .weight-warn { color: #b45309; font-weight: 600; }
+
+@media (max-width: 768px) {
+  body { display: block; }
+  .sidebar { position: static; height: auto; padding: max(12px, env(safe-area-inset-top)) 14px 12px; }
+  .brand { margin: 0 0 8px; }
+  .connection, .offline-status { margin-left: 0; }
+  .workspace { padding: 16px 12px calc(78px + env(safe-area-inset-bottom)); }
+  .section, .section-body, .table-scroll, .kline-box { min-width: 0; }
+  .table-scroll { max-width: 100%; overscroll-behavior-inline: contain; }
+  .sidebar nav {
+    position: fixed; z-index: 10; bottom: 0; inset-inline: 0;
+    display: grid; grid-template-columns: repeat(7, minmax(44px, 1fr)); gap: 0;
+    overflow-x: auto; background: #0f172a;
+    padding: 4px env(safe-area-inset-right) calc(4px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  }
+  .sidebar nav button {
+    position: relative; flex-direction: column; justify-content: center; min-height: 48px;
+    padding: 3px 0; gap: 1px; white-space: nowrap;
+  }
+  .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .sidebar nav .tab-label { display: block; width: auto; font-size: 11px; line-height: 1.4; }
+  .nav-badge { position: absolute; inset-inline-end: 1px; top: 0; font-size: 10px; height: 16px; }
+  .notice { inset-inline: 12px; bottom: calc(64px + env(safe-area-inset-bottom)); max-width: none; }
+  dialog {
+    inset: 0; margin: 0; width: 100%; max-width: none; height: 100dvh; max-height: none;
+    border: 0; border-radius: 0;
+  }
+  dialog[open] form { display: flex; flex-direction: column; height: 100%; }
+  dialog .form-fields { flex: 1; min-height: 0; overflow-y: auto; }
+  dialog header { padding-top: max(14px, env(safe-area-inset-top)); }
+  dialog footer { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+  dialog input, dialog select, dialog textarea { font-size: 16px; }
+}

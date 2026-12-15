@@ -1,4 +1,3 @@
-import { MINUTE_PRICES_ENABLED } from './market/features.js';
 import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION } from './tradingCosts.js';
 
 /** 综合分析和短线引擎共用的信号动作与分数阈值。 */
@@ -36,8 +35,9 @@ export function decisionSettingsKey(settings) {
   if (!settings?.strategyMode || typeof settings.strategyMode !== 'string' || typeof settings.holidays !== 'string') return null;
   const thresholds = [settings.strongSellThreshold, settings.sellThreshold, settings.buyThreshold, settings.strongBuyThreshold];
   if (!thresholds.every((value, i) => Number.isInteger(value) && value > (thresholds[i - 1] ?? 0) && value < 100)) return null;
+  // 保留旧日线签名中的 false 槽位，已有信号仍可按相同设置核验。
   return JSON.stringify([settings.strategyMode, settings.buyThreshold, settings.strongBuyThreshold,
-    settings.sellThreshold, settings.strongSellThreshold, settings.holidays, MINUTE_PRICES_ENABLED, settings.tradingCosts?.commissionRate ?? DEFAULT_COMMISSION_RATE,
+    settings.sellThreshold, settings.strongSellThreshold, settings.holidays, false, settings.tradingCosts?.commissionRate ?? DEFAULT_COMMISSION_RATE,
     settings.tradingCosts?.minCommission ?? DEFAULT_MIN_COMMISSION]);
 }
 

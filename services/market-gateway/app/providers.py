@@ -44,10 +44,11 @@ NO_QUOTE = re.compile(r'\s*v_pv_none_match="1";\s*')
 class WebMarketSources:
     """抓取并校验网页行情，保留实际供应商和来源原始时间。"""
 
-    def __init__(self, http: httpx.AsyncClient, clock, calendar: TradingCalendar):
+    def __init__(self, http: httpx.AsyncClient, clock, calendar: TradingCalendar, *, capture_shadow_evidence: bool = False):
         self.http = http
         self.clock = clock
         self.calendar = calendar
+        self.capture_shadow_evidence = capture_shadow_evidence
         self._em_sem = asyncio.Semaphore(3)
         self._cninfo_catalog = SingleflightTtlCache(max_entries=1)
 
@@ -285,6 +286,8 @@ class WebMarketSources:
                    for key, field in zip(("upCount", "downCount", "flatCount"), ("f104", "f105", "f106"))
                    for count in (numeric(row.get(field)),)},
             }
+            if self.capture_shadow_evidence:
+                by_secid[secid]["breadthEvidence"] = {"provider": "eastmoney", "receivedAt": received_at, "row": row}
         indices = [by_secid[secid] for secid in CORE_INDEX_SECIDS if secid in by_secid]
         if not indices:
             raise GatewayError(502, "provider_unavailable", "东财大盘指数解析为空")
@@ -326,7 +329,7 @@ class WebMarketSources:
         minute = trading_minute(observed)
         if not (570 <= minute <= 690 or 780 <= minute <= 900) or not self.calendar.quote_is_current(observed, now):
             return None
-        return {
+        result = {
             **symbol.fields(),
             "source": "gateway-eastmoney",
             "upstreamVendor": "eastmoney",
@@ -336,6 +339,9 @@ class WebMarketSources:
             "quoteUnverified": False,
             "mainNetInflow": inflow,
         }
+        if self.capture_shadow_evidence:
+            result["evidence"] = {"secid": symbol.secid, "receivedAt": received_at, "row": line}
+        return result
 
     async def eastmoney_announcements(self, symbol: Symbol, limit: int) -> list[dict]:
         """核验东财公告的证券身份和日期，合法空列表仍可缓存。"""

@@ -66,7 +66,7 @@ def now_ms() -> int:
 
 
 def create_app(*, clock=now_ms, transport=None, token: str | None = None, holidays=None,
-               on_shutdown=None, cache_enabled: bool | None = None) -> FastAPI:
+               on_shutdown=None, cache_enabled: bool | None = None, capture_shadow_evidence: bool = False) -> FastAPI:
     """装配独立行情服务。返回的日 K 仅是单一来源候选窗口。"""
     configured_token = os.getenv("MARKET_GATEWAY_TOKEN", "") if token is None else token
     instance_id = os.getenv("MARKET_GATEWAY_INSTANCE", "")
@@ -86,7 +86,7 @@ def create_app(*, clock=now_ms, transport=None, token: str | None = None, holida
         app.state.health = ProviderHealth(clock)
         app.state.cache = SingleflightTtlCache()
         async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(4, connect=2)) as http:
-            app.state.sources = WebMarketSources(http, clock, calendar)
+            app.state.sources = WebMarketSources(http, clock, calendar, capture_shadow_evidence=capture_shadow_evidence)
             yield
 
     app = FastAPI(title="FinancialSoft 行情网关", lifespan=lifespan)

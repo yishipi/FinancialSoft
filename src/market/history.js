@@ -259,11 +259,10 @@ function calculateRevisions(previous, next) {
 
 /** 管理持久化日 K 窗口，每个上海日期首次访问整段对账，成功后各调用方共享一个版本。 */
 export class MarketHistory {
-  constructor(store, now, sources = dailySources, { evictIntradayCache, onArchiveVerification, sourceDomain = 'sandbox' } = {}) {
+  constructor(store, now, sources = dailySources, { onArchiveVerification, sourceDomain = 'sandbox' } = {}) {
     this.store = store;
     this.now = now;
     this.sources = sources;
-    this.evictIntradayCache = evictIntradayCache;
     this.onArchiveVerification = onArchiveVerification;
     this.sourceDomain = sourceDomain;
     this.pending = new Map();
@@ -399,29 +398,10 @@ export class MarketHistory {
       const noNewLongRows = error[NO_SOURCE_ROWS] || error[ONLY_CACHED_ROWS];
       const fallback = error[OUTSIDE_RECENT_WINDOW];
       if (retryRecent && (noNewLongRows || fallback)) {
-        if (fallback?.verificationError) this.onArchiveVerification?.(fallback.verificationError);
-        let staged;
         try {
-          staged = await this.stage(context, symbol, fallbackLimit, { ...stageOptions, recent: true, fallbackLimit: 0,
-            priorObservations: fallback?.observations });
+          return await this.#stageRecent(context, symbol, stageOptions, fallback, requestedCount, previous);
         } catch (recentError) {
-          // 补取没有得到新行情时，仍可使用本轮较早核验过的同日候选。
-          if (recentError[NO_SOURCE_ROWS] && fallback?.candidate && this.#isStageCurrent(fallback.candidate, stageOptions)) {
-            return fallback.candidate;
-          }
           error = recentError;
-        }
-        if (staged) {
-          if (this.#keepsBroaderWindow(symbol, fallback?.candidate, staged, stageOptions)) return fallback.candidate;
-          const excludedDate = fallback?.date;
-          const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = staged;
-          if (verification && !fallback?.verificationError) this.onArchiveVerification?.(verification.verificationError);
-          const limited = { ...snapshot, archiveLimited: true, archiveRequestedCount: requestedCount, archiveUnavailableThrough: excludedDate,
-            archiveVerificationRequired: Boolean(fallback?.verificationError || verification) };
-          // 仅在撤下已发布的历史时额外换版。近窗自身的变更已由 stage 核算。
-          if (!excludedDate || !snapshotBars(previous).some(bar => bar.date <= excludedDate)) return limited;
-          return { ...limited, revisionDates: [...new Set([...staged.revisionDates, excludedDate])].sort(),
-            priceRevision: Math.max(staged.priceRevision, (previous?.priceRevision ?? 0) + 1) };
         }
       }
       const previousStart = snapshotBars(previous)[0]?.date;
@@ -523,12 +503,71 @@ export class MarketHistory {
 
   /** 回测、重建和实时采集共用定稿校验，跨越收盘定稿界线时重新读取窗口。 */
   async stage(context, symbol, limit, options = {}) {
+    if (!options.force) return this.#stageCurrent(context, symbol, limit, options);
+    const { previous } = this.#previousWindow(symbol, options.previous);
+    const requestedCount = dailyWindowSize(Math.max(limit, previous?.archiveRequestedCount ?? 0), previous, options.recent);
+    try {
+      return await this.#stageCurrent(context, symbol, requestedCount, options);
+    } catch (error) {
+      const fallback = error[OUTSIDE_RECENT_WINDOW];
+      try {
+        if (!fallback?.date) throw error;
+        return await this.#stageRecent(context, symbol, options, fallback, requestedCount, previous);
+      } catch (recentError) {
+        if (previous?.valid && !this.#isStageCurrent(previous, options)) {
+          this.store.invalidateMarketHistory(symbol.tencentCode);
+        }
+        throw recentError;
+      }
+    }
+  }
+
+  async #stageCurrent(context, symbol, limit, options) {
     let next = await this.#stageWindow(context, symbol, limit, options);
     if (!this.#isStageCurrent(next, options)) {
       next = await this.#stageWindow(context, symbol, limit, options);
       if (!this.#isStageCurrent(next, options)) throw unavailable();
     }
+    if (!next.archiveLimited) {
+      const { previous } = this.#previousWindow(symbol, options.previous);
+      if (previous?.archiveLimited && snapshotBars(next).length < previous.archiveRequestedCount) {
+        return { ...next, archiveLimited: true, archiveRequestedCount: previous.archiveRequestedCount,
+          archiveUnavailableThrough: previous.archiveUnavailableThrough,
+          archiveVerificationRequired: previous.archiveVerificationRequired };
+      }
+    }
     return next;
+  }
+
+  /** 远端问题允许重新核验近窗。手动重建的定稿证明来自近窗请求本身。 */
+  async #stageRecent(context, symbol, options, fallback, requestedCount, previous) {
+    const { force, fallbackLimit } = options;
+    if (fallback?.verificationError) this.onArchiveVerification?.(fallback.verificationError);
+    let staged;
+    try {
+      staged = await this.#stageCurrent(context, symbol, fallbackLimit, {
+        ...options, recent: true, fallbackLimit: 0, requireDualSource: force || options.requireDualSource,
+        requireFreshFinalProof: force, priorObservations: fallback?.observations
+      });
+    } catch (error) {
+      if (!force && error[NO_SOURCE_ROWS] && fallback?.candidate && this.#isStageCurrent(fallback.candidate, options)) {
+        return fallback.candidate;
+      }
+      if (force && error[NO_SOURCE_ROWS] && fallback?.verificationError) throw fallback.verificationError;
+      throw error;
+    }
+    const raw = snapshotBars(staged);
+    const excludedDate = fallback?.date;
+    if (force && (raw.length < fallbackLimit || !(excludedDate < raw[0]?.date))) throw unavailable();
+    if (!force && this.#keepsBroaderWindow(symbol, fallback?.candidate, staged, options)) return fallback.candidate;
+    const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = staged;
+    if (verification && !fallback?.verificationError) this.onArchiveVerification?.(verification.verificationError);
+    const limited = { ...snapshot, archiveLimited: true, archiveRequestedCount: requestedCount, archiveUnavailableThrough: excludedDate,
+      archiveVerificationRequired: Boolean(fallback?.verificationError || verification) };
+    // 仅在撤下已发布的历史时额外换版。近窗自身的变更已由 stage 核算。
+    if (!excludedDate || !snapshotBars(previous).some(bar => bar.date <= excludedDate)) return limited;
+    return { ...limited, revisionDates: [...new Set([...staged.revisionDates, excludedDate])].sort(),
+      priceRevision: Math.max(staged.priceRevision, (previous?.priceRevision ?? 0) + 1) };
   }
 
   #isStageCurrent(snapshot, { requireCurrent, requireDualSource }) {
@@ -559,7 +598,7 @@ export class MarketHistory {
   /** 试同源原始/前复权配对，再用已验证过身份和日期的独立原始来源对照。 */
   async #stageWindow(context, symbol, limit, { quote, previous: suppliedPrevious,
       requireCurrent = false, requireDualSource = false, force = false, rotationReplay = false, volumeFrom,
-      recent = false, fallbackLimit = 0, priorObservations = [] } = {}) {
+      recent = false, fallbackLimit = 0, requireFreshFinalProof = false, priorObservations = [] } = {}) {
     const { previous, initialRevision, knownStockRebaseDate, knownPriceBasisBreak } = this.#previousWindow(symbol, suppliedPrevious);
     const observedAt = this.now();
     const time = getShanghaiTime(observedAt);
@@ -600,7 +639,7 @@ export class MarketHistory {
     let missingArchiveCoverage = false;
     let sawAlignedPair = false;
     const hasRecentFallback = fallbackLimit > 0 && fallbackLimit < requestedCount;
-    const allowsRecentRetry = !force && hasRecentFallback;
+    const allowsRecentRetry = hasRecentFallback;
     const tolerance = priceTick(symbol.kind) / 2;
     const cachedRaw = !force && !rotationReplay && previous?.valid ? snapshotBars(previous) : [];
     const cachedStart = cachedRaw[0]?.date;
@@ -617,6 +656,11 @@ export class MarketHistory {
     const prices = new Map();
     const observedDates = new Set();
     const finalizedReports = new Map();
+    const previousPrices = force && previous?.valid ? {
+      raw: new Map(snapshotBars(previous).map(bar => [bar.date, bar])),
+      qfq: new Map(snapshotBars(previous, 'adjusted').map(bar => [bar.date, bar]))
+    } : null;
+    let contradictsPrevious = false;
     const needsFinalAnchor = !rotationReplay && !quote && symbol.kind !== 'index';
     const finalRawKey = priceConflictKey('raw', latestCompleted);
     let deferredAdjustedReports = [];
@@ -625,12 +669,16 @@ export class MarketHistory {
     // 长窗保留冲突线索。恢复发布只认本次窗口重新取得的独立报价。
     const observe = ({ id, mode, bars, finalRaw, cutoff }, fresh) => {
       if (finalRaw?.date === latestCompleted) {
-        finalizedReports.set(id, { bar: finalRaw, accepted: bars.at(-1) === finalRaw });
+        finalizedReports.set(id, { bar: finalRaw, accepted: bars.at(-1) === finalRaw, fresh });
       }
       const conflicts = [];
       for (const bar of bars) {
         if (!hasValidOhlc(bar)) continue;
-        observedDates.add(bar.date);
+        const old = previousPrices?.[mode].get(bar.date);
+        if (old && (!equalPrices(bar, old, tolerance) || (mode === 'raw' && volumesDisagree(bar.volume, old.volume)))) {
+          contradictsPrevious = true;
+        }
+        if (fresh) observedDates.add(bar.date);
         const key = priceConflictKey(mode, bar.date);
         const vendors = prices.get(key) ?? new Map();
         if (!pending.has(key) && [...vendors].some(([vendor, other]) =>
@@ -727,7 +775,7 @@ export class MarketHistory {
       const acceptedAdjusted = adjustedWindowTrustworthy ? qfq.filter(bar => !rejected.has(bar.date)) : [];
       let deferredAdjusted;
       for (const [mode, bars] of [['raw', acceptedRaw], ['qfq', acceptedAdjusted]]) {
-        const finalRaw = mode === 'raw' ? raw.at(-1) : undefined;
+        const finalRaw = mode === 'raw' && !through ? raw.at(-1) : undefined;
         if (!bars.length && !finalRaw) continue;
         // 原价不随观察截止日改变；前复权只和同一截止日的窗口比较。
         const observation = { id, mode, bars, finalRaw, cutoff: mode === 'qfq' ? adjustmentCutoff : undefined };
@@ -1015,15 +1063,25 @@ export class MarketHistory {
         // 定稿价格证明独立于成交证明。相同 OHLC 的零成交矛盾由日 K 柱保留为待核验。
         const final = candidate.raw.at(-1);
         if (final.date !== latestCompleted) return false;
-        // 整窗候选保留原始行供配对校验，定稿只能用该来源已通过校验的尾柱投票。
+        // 手动补采时，独立的短原始窗口也可确认末日收盘，整窗覆盖仍由配对候选承担。
         const supportsFinal = id => {
           const report = finalizedReports.get(id);
-          return report?.accepted && equalPrices(report.bar, final, tolerance);
+          if (!report?.accepted || !equalPrices(report.bar, final, tolerance)) return false;
+          if (!requireFreshFinalProof) return true;
+          const tail = {
+            ...report.bar,
+            referencePrevClose: report.bar.referencePrevClose ?? final.referencePrevClose,
+            limitUp: report.bar.limitUp ?? final.limitUp,
+            limitDown: report.bar.limitDown ?? final.limitDown
+          };
+          return report.fresh && finalizedBarPricesConsistent(tail, candidate.raw.at(-2), quote, symbol);
         };
-        const vendors = new Set(rawCandidates.filter(({ id, bars }) =>
-          bars.at(-1).date === latestCompleted && supportsFinal(id)).map(({ id }) => id));
+        const candidateVendors = requireFreshFinalProof ? [...finalizedReports.keys()]
+          : rawCandidates.filter(({ bars }) => bars.at(-1).date === latestCompleted).map(({ id }) => id);
+        const vendors = new Set(candidateVendors.filter(supportsFinal));
         // 已核验的同一收盘柱跨日仍保有独立证据，改价时重新取得双源确认。
-        if (previous?.valid && hasFinalizedProof(previous, final.date) && equalPrices(previous.raw.at(-1), final, tick / 2)) {
+        if (!requireFreshFinalProof && previous?.valid && hasFinalizedProof(previous, final.date) &&
+            equalPrices(previous.raw.at(-1), final, tick / 2)) {
           for (const vendor of previous.finalizedVendors) {
             if (!finalizedReports.has(vendor) || supportsFinal(vendor)) vendors.add(vendor);
           }
@@ -1076,7 +1134,8 @@ export class MarketHistory {
         best = candidate;
         bestVolumeGaps = volumeGaps;
       }
-      return bestVolumeGaps === 0 && (!sawCorrection || best.correctedReferences.length) && best.raw.length >= requestedCount &&
+      return bestVolumeGaps === 0 && (!requireFreshFinalProof || !snapshotBars(best).some(bar => bar.volumeConflict)) &&
+        (!sawCorrection || best.correctedReferences.length) && best.raw.length >= requestedCount &&
         (!expectsClose || best.raw.at(-1).date === checkedDate);
     };
     // 新证据可能确认或撤销旧组合的结论，每次按当前观测重新选窗。
@@ -1191,39 +1250,56 @@ export class MarketHistory {
     };
     const isolateRawWindowArchive = (error, date) => rawCandidates.some(({ bars }) =>
       isolateArchive(error, date, bars.at(-fallbackLimit - 1)?.date));
-    if (!best && pending.size) {
-      const dates = [...observedDates].sort();
-      const start = dates[0] ?? snapshotBars(previous)[0]?.date;
-      const conflicts = [...pending].filter(([key, { date }]) => {
-        if (!(date >= start && date <= latestCompleted && openDate({ date }))) return false;
-        return ![...(prices.get(key)?.values() ?? [])].some(({ bar, fresh, cutoff }) => fresh && matchingSources(key, bar, cutoff) >= 2);
-      });
-      const date = conflicts.map(([, conflict]) => conflict.date).sort().at(-1);
-      if (date) {
-        const affectedDate = unverifiedBarDate > date ? `，${unverifiedBarDate} 日 K 仍待核验` : '';
-        const error = new AppError(`${date} 日 K 行情源价格冲突，等待两家独立行情源确认${affectedDate}`, { code: 'data_unavailable', status: 502 });
-        if (!sawSourceRows) error[NO_SOURCE_ROWS] = true;
-        const excludedDate = unverifiedBarDate > date ? unverifiedBarDate : date;
-        if (isolateArchive(error, excludedDate, dates.at(-fallbackLimit))) throw error;
-        throw archiveVerificationError ?? error;
+    const dates = [...observedDates].sort();
+    const savedBars = snapshotBars(previous);
+    const start = dates[0] ?? savedBars[recent ? Math.max(0, savedBars.length - requestedCount) : 0]?.date;
+    const unresolvedPriceDate = [...pending].filter(([key, { date }]) =>
+      date >= start && date <= latestCompleted && openDate({ date }) &&
+      ![...(prices.get(key)?.values() ?? [])].some(({ bar, fresh, cutoff }) => fresh && matchingSources(key, bar, cutoff) >= 2))
+      .map(([, conflict]) => conflict.date).sort().at(-1);
+    const pendingCorrection = [...corrections.values()].filter(proof => proof.raw.size < 2)
+      .flatMap(proof => proof.dates).sort().at(-1);
+    const incomplete = best && best.raw.length < requestedCount;
+    const nearVolumeConflict = requireFreshFinalProof && snapshotBars(best).some(bar => bar.volumeConflict);
+    if (force && ((contradictsPrevious && (!best || incomplete)) || nearVolumeConflict)) {
+      this.store.invalidateMarketHistory(marketKey);
+    }
+    if (nearVolumeConflict) {
+      throw new AppError('近窗日 K 存在未核验的成交状态，已暂停依赖该标的行情的功能', { code: 'data_unavailable', status: 502 });
+    }
+    if (force && hasRecentFallback && (incomplete || !best) && !observedReference?.conflict) {
+      const savedGap = previous?.archiveUnavailableThrough;
+      const candidateStart = snapshotBars(best)[0]?.date;
+      const archiveDate = [unresolvedPriceDate, pendingCorrection, unverifiedBarDate, blockedArchiveDate,
+        savedGap < (candidateStart ?? start) ? savedGap : null].filter(Boolean).sort().at(-1);
+      if (archiveDate) {
+        const error = archiveVerificationError ?? new AppError(`${archiveDate} 日 K 仍待核验，无法完成长窗重建`,
+          { code: 'data_unavailable', status: 502 });
+        if (isolateArchive(error, archiveDate, dates.at(-fallbackLimit))) throw error;
+        if (incomplete) throw error;
       }
+    }
+    if (!best && unresolvedPriceDate) {
+      const date = unresolvedPriceDate;
+      const affectedDate = unverifiedBarDate > date ? `，${unverifiedBarDate} 日 K 仍待核验` : '';
+      const error = new AppError(`${date} 日 K 行情源价格冲突，等待两家独立行情源确认${affectedDate}`, { code: 'data_unavailable', status: 502 });
+      if (!sawSourceRows) error[NO_SOURCE_ROWS] = true;
+      const excludedDate = unverifiedBarDate > date ? unverifiedBarDate : date;
+      if (isolateArchive(error, excludedDate, dates.at(-fallbackLimit))) throw error;
+      throw archiveVerificationError ?? error;
     }
     if (!best && observedReference?.conflict) {
       throw archiveVerificationError ?? new AppError('当日参考前收与已核验记录冲突，等待两家独立行情源确认', { code: 'data_unavailable', status: 502 });
     }
-    if (!best && sawCorrection) {
-      const pendingCorrection = [...corrections.values()].filter(proof => proof.raw.size < 2)
-        .flatMap(proof => proof.dates).sort().at(-1);
-      if (pendingCorrection) {
-        const date = unverifiedBarDate > pendingCorrection ? unverifiedBarDate : pendingCorrection;
-        const error = new AppError(`${pendingCorrection} 历史收盘价更正尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
-        if (isolateRawWindowArchive(error, date)) throw error;
-        throw archiveVerificationError ?? error;
-      }
+    if (!best && pendingCorrection) {
+      const date = unverifiedBarDate > pendingCorrection ? unverifiedBarDate : pendingCorrection;
+      const error = new AppError(`${pendingCorrection} 历史收盘价更正尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
+      if (isolateRawWindowArchive(error, date)) throw error;
+      throw archiveVerificationError ?? error;
     }
     if (!best && requiresFinalProof && sawAlignedPair && !unverifiedBarDate) {
       const error = new AppError(`${latestCompleted} 定稿日 K 尚未获得两家独立行情源确认`, { code: 'data_unavailable', status: 502 });
-      if (allowsRecentRetry && verificationError) throw markRecentRetry(error);
+      if (!force && allowsRecentRetry && verificationError) throw markRecentRetry(error);
       throw archiveVerificationError ?? error;
     }
     if (!best) {
@@ -1235,7 +1311,7 @@ export class MarketHistory {
       if (allowsRecentRetry) {
         if (unverifiedBarDate && isolateRawWindowArchive(error, unverifiedBarDate)) {
           throw error;
-        } else if (!unverifiedBarDate && (verificationError || missingArchiveCoverage || !sawAlignedPair)) {
+        } else if (!force && !unverifiedBarDate && (verificationError || missingArchiveCoverage || !sawAlignedPair)) {
           throw markRecentRetry(error);
         }
       }
@@ -1257,11 +1333,11 @@ export class MarketHistory {
     return withRotationBoundaries(best);
   }
 
-  /** 提交日线和归档，并把最终行情版本同步给调用方的快照。 */
-  publish(symbol, snapshot, archives = []) {
-    const { domainChanged, priceRevision, ...result } = this.store.publishMarketHistory(symbol, snapshot, archives, { sourceDomain: this.sourceDomain });
-    snapshot.priceRevision = priceRevision;
-    return { ...result, cacheEvicted: snapshot.stockRebaseDate || domainChanged ? this.evictIntradayCache?.(symbol) ?? 0 : 0 };
+  /** 提交日线并将落库的行情版本同步到快照。 */
+  publish(symbol, snapshot) {
+    const result = this.store.publishMarketHistory(symbol, snapshot, { sourceDomain: this.sourceDomain });
+    snapshot.priceRevision = result.priceRevision;
+    return result;
   }
 }
 
@@ -1491,9 +1567,7 @@ export function marketHistoryVersion(snapshot, requiredThrough = '', { requireDu
 }
 
 /** 绑定校验覆盖本次回测实际使用的标的、基准与休市设置。 */
-export function backtestInputVersion(symbolVersion, benchmarkVersion, holidays, archiveRevision) {
+export function backtestInputVersion(symbolVersion, benchmarkVersion, holidays) {
   if (!symbolVersion) return null;
-  const input = [symbolVersion, benchmarkVersion, [...new Set(holidays)].sort()];
-  if (archiveRevision !== undefined) input.push(archiveRevision);
-  return JSON.stringify(input);
+  return JSON.stringify([symbolVersion, benchmarkVersion, [...new Set(holidays)].sort()]);
 }

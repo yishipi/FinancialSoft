@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
 import { publishTestHistory, testHistoryLevels } from '../test-support/publishedHistory.js';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import { analyzeTarget } from '../src/analyzer.js';
 import { affordableBuyShares, compareAllStrategies, evaluateStrategySignal, isLimitUpPrice, runBacktest } from '../src/backtester.js';
@@ -10,19 +7,16 @@ import { buyAndHoldSeries, computePerformanceStats, decisionCoverage } from '../
 import { calcBollinger } from '../src/indicators.js';
 import { detectVerifiedExRightEvent, pointInTimeAdjustedWindow, prepareDailyReplay } from '../src/market/replay.js';
 import { calcMarketVolumePriceRegime, calcVolumePriceFactors, prepareDailyStrategyFactors } from '../src/strategyFactors.js';
-import { compareIntradayStrategies, findDailyMismatchDates, runIntradayBacktest } from '../src/intradayBacktester.js';
-import { buildDailyCalendar, isIntradayBarGap } from '../src/intradayKlines.js';
-import { alignLatestDailyBar, parseIntradayBarRow, SandboxMarketCollector, syncLatestBar } from '../src/marketData.js';
+import { alignLatestDailyBar, syncLatestBar } from '../src/marketData.js';
 import { evaluateHoldingRisk, evaluatePostSaleReentry } from '../src/positionRisk.js';
 import { MarketScanner } from '../src/scanner.js';
 import { evaluateSignalScorecard } from '../src/scorecard.js';
 import { calcRSRS, olsRegression, precomputeRSRSSeries } from '../src/shortTermMath.js';
 import { decisionSettingsKey } from '../src/signalActions.js';
 import { FinancialStore } from '../src/store.js';
-import { filterCompletedIntradayBars, tradingDateEvidence, tradingDateState } from '../src/tradingClock.js';
+import { tradingDateState } from '../src/tradingClock.js';
 
 const symbol = { code: '600000', market: 'SH', kind: 'stock', secid: '1.600000', tencentCode: 'sh600000' };
-const slots = ['10:30', '11:30', '14:00', '15:00'];
 
 function tradingDates(count) {
   const dates = [];
@@ -36,11 +30,6 @@ function tradingDates(count) {
 
 function daily(date, close, open = close, high = Math.max(open, close), low = Math.min(open, close)) {
   return { date, open, close, high, low, volume: 10000 };
-}
-
-function minute(bar, slot) {
-  const time = slots[slot];
-  return { ...bar, time, ts: `${bar.date} ${time}` };
 }
 
 function transform(bar, factor, offset = 0) {
@@ -123,52 +112,6 @@ test('跌停顺延的减半单在止损确认后升级为全卖并进入冷却',
   assert.equal(result.trades[0].shares, 9900);
   assert.match(result.trades[0].reason, /动态止损/);
   assert.equal(result.openPosition, null);
-});
-
-test('追加回测区间之后的日 K 不改变分钟策略已有的成交', () => {
-  const dates = tradingDates(70);
-  let state = 1;
-  const next = () => ((state = (state * 1664525 + 1013904223) >>> 0) / 4294967296);
-  const priorDaily = dates.slice(0, 30).map((date, i) => {
-    const price = 6 + 0.012 * i + 0.07 * Math.sin(i * 0.31);
-    const range = 0.015 + 0.03 * next();
-    return daily(date, price, price, price + range, price - range);
-  });
-  const intradayBars = dates.slice(30, 47).flatMap((date, day) => slots.map((_, slot) => {
-    const price = 6.4 + Math.max(0, day * slots.length + slot - 30) * 0.004 + 0.004 * (next() - 0.5);
-    return minute(daily(date, price, price, price + 0.02, price - 0.01), slot);
-  }));
-  const args = { intradayBars, symbol, strategyId: 'mtf_tail_momentum', slippageRate: 0 };
-  const verifiedDaily = [...priorDaily, ...dates.slice(30, 47).map(date => {
-    const bars = intradayBars.filter(bar => bar.date === date);
-    return daily(date, bars.at(-1).close, bars[0].open, Math.max(...bars.map(bar => bar.high)), Math.min(...bars.map(bar => bar.low)));
-  })];
-  const stale = runIntradayBacktest({ ...args, dailyBars: priorDaily });
-  assert.equal(stale.openPosition, null);
-  const asOfPeriod = runIntradayBacktest({ ...args, dailyBars: verifiedDaily });
-  const withFuture = runIntradayBacktest({
-    ...args, dailyBars: [...verifiedDaily, ...dates.slice(47).map(date => daily(date, 6.5))]
-  });
-  assert.ok(asOfPeriod.openPosition);
-  assert.deepEqual(withFuture.openPosition, asOfPeriod.openPosition);
-  assert.deepEqual(withFuture.equityCurve, asOfPeriod.equityCurve);
-});
-
-test('行情校验阻止坏分钟价格进入或重新读出归档', () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const good = parseIntradayBarRow(['202611231030', '10', '10', '10.1', '9.9', '100']);
-    assert.ok(good);
-    assert.equal(parseIntradayBarRow(['202611231130', '10', '', '10.1', '9.9', '100']), null);
-    assert.equal(parseIntradayBarRow(['202611311030', '10', '10', '10.1', '9.9', '100']), null);
-    assert.equal(store.upsertIntradayBars(symbol.secid, 'm60', [good, { ...good, close: 0 }]), 1);
-    store.db.prepare(`INSERT INTO intraday_bars
-      (secid, period, barTime, barDate, open, close, high, low, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(symbol.secid, 'm60', '2026-11-23 11:30', '2026-11-23', 10, 0, 10.1, 9.9, 100);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), [good]);
-  } finally {
-    store.close();
-  }
 });
 
 async function scorecardResult(raw, qfq, price, previous = null, quoteDate = '', benchmark = []) {
@@ -331,324 +274,19 @@ test('实时补 K 按同口径更新完整价格柱，保留无可靠配对的�
   assert.equal(result[0].low, 10.9);
 });
 
-test('回测绩效共用日末切分与首日收益，分钟回撤保留日内低点', () => {
-  const curve = [
-    { date: '2025-01-02 10:30', day: '2025-01-02', equity: 90, benchmark: 100 },
-    { date: '2025-01-02 15:00', day: '2025-01-02', equity: 110, benchmark: 104 },
-    { date: '2025-01-03 10:30', day: '2025-01-03', equity: 70, benchmark: 102 },
-    { date: '2025-01-03 15:00', day: '2025-01-03', equity: 132, benchmark: 110 },
-    { date: '2025-01-06 10:30', day: '2025-01-06', equity: 105, benchmark: 107 },
-    { date: '2025-01-06 15:00', day: '2025-01-06', equity: 118.8, benchmark: 115 }
+test('日线绩效按交易日切分样本，计入首日收益和最大回撤', () => {
+  const dailyCurve = [
+    { date: '2025-01-02', equity: 110, benchmark: 104 },
+    { date: '2025-01-03', equity: 132, benchmark: 110 },
+    { date: '2025-01-06', equity: 118.8, benchmark: 115 }
   ];
-  const trades = [{ netPnl: 10, returnPct: 10 }];
-  const metrics = computePerformanceStats(curve, trades, 100);
-  const dailyCurve = curve.filter(point => point.date.endsWith('15:00')).map(point => ({
-    date: point.day, equity: point.equity, benchmark: point.benchmark
-  }));
-  const dailyMetrics = computePerformanceStats(dailyCurve, trades, 100);
-  for (const field of ['inSampleEnd', 'isSharpe', 'sharpe', 'oosReturnPct', 'profitLossRatio']) {
-    assert.equal(metrics[field], dailyMetrics[field]);
-  }
+  const metrics = computePerformanceStats(dailyCurve, [{ netPnl: 10, returnPct: 10 }], 100);
   assert.equal(metrics.inSampleEnd, '2025-01-03');
   assert.equal(metrics.isReturnPct, 32);
   assert.equal(metrics.oosReturnPct, -10);
   assert.equal(metrics.isSharpe, 32.98);
-  assert.equal(metrics.maxDrawdownPct, 36.36);
-  assert.equal(dailyMetrics.maxDrawdownPct, 10);
+  assert.equal(metrics.maxDrawdownPct, 10);
   assert.equal(metrics.profitLossRatio, null);
-});
-
-test('完整区间对账清理多余时间戳，已核验的口径修正保留更早归档', () => {
-  // 1) 盘中 10:15 仅保留已定稿分钟K（剔除正在形成的 10:30 柱）；15:10 收盘后全部保留
-  const sampleBars = [
-    { ts: '2026-11-26 15:00', date: '2026-11-26', time: '15:00', open: 10, close: 10, high: 10.1, low: 9.9, volume: 100 },
-    { ts: '2026-11-27 10:30', date: '2026-11-27', time: '10:30', open: 10, close: 10.2, high: 10.3, low: 9.95, volume: 200 }
-  ];
-  assert.equal(filterCompletedIntradayBars(sampleBars, Date.parse('2026-11-27T10:15:00+08:00')).length, 1);
-  assert.equal(filterCompletedIntradayBars(sampleBars, Date.parse('2026-11-27T15:10:00+08:00')).length, 2);
-
-  const store = new FinancialStore(':memory:');
-  try {
-    // 先写入早期归档 + 区间内一条「幽灵时间戳 10:45」+ 一条旧价数据
-    const dates = tradingDates(4);
-    const early = slots.map(tm => ({ ts: `${dates[0]} ${tm}`, date: dates[0], time: tm, open: 10, close: 10, high: 10.1, low: 9.9, volume: 100 }));
-    const overlapOld = [
-      ...slots.map(tm => ({ ts: `${dates[1]} ${tm}`, date: dates[1], time: tm, open: 10, close: 10, high: 10.1, low: 9.9, volume: 100 })),
-      ...slots.map(tm => ({ ts: `${dates[2]} ${tm}`, date: dates[2], time: tm, open: 10, close: 10.05, high: 10.1, low: 9.9, volume: 100 }))
-    ];
-    store.upsertIntradayBars(symbol.secid, 'm60', [...early, ...overlapOld]);
-    store.db.prepare('INSERT INTO intraday_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(symbol.secid, 'm60', `${dates[1]} 10:45`, dates[1], 10, 10, 10.1, 9.9, 50);
-
-    // 2) 上游同区间修正了 dates[2] 15:00 收盘价，且不包含幽灵时间戳 10:45
-    const upstreamClean = [
-      ...slots.map(tm => ({ ts: `${dates[1]} ${tm}`, date: dates[1], time: tm, open: 10, close: 10, high: 10.1, low: 9.9, volume: 100 })),
-      ...slots.map(tm => ({ ts: `${dates[2]} ${tm}`, date: dates[2], time: tm, open: 10, close: tm === '15:00' ? 10.08 : 10.05, high: 10.1, low: 9.9, volume: 100 }))
-    ];
-    const rep1 = store.reconcileIntradayBars(symbol.secid, 'm60', upstreamClean);
-    assert.equal(rep1.deletedGhosts, 1, 'must remove ghost timestamp inside [minTs, maxTs]');
-    assert.equal(rep1.updatedCount, 1, 'must update corrected bar price');
-    assert.equal(rep1.driftDetected, false);
-    const list1 = store.listIntradayBars(symbol.secid, 'm60');
-    assert.equal(list1.length, 12, 'early 4 bars preserved + 8 reconciled bars, ghost removed');
-    assert.ok(list1.every(b => b.time !== '10:45'));
-
-    // 3) 已确认的区间内价格修正无需删掉区间以外的归档。
-    const driftedUpstream = upstreamClean.map(b => transform(b, 0.5));
-    const rep2 = store.reconcileIntradayBars(symbol.secid, 'm60', driftedUpstream);
-    assert.equal(rep2.driftDetected, true, 'systematic basis shift must trigger driftDetected');
-    const list2 = store.listIntradayBars(symbol.secid, 'm60');
-    assert.equal(list2.length, 12);
-    assert.ok(list2.slice(0, 4).every(b => b.close === 10));
-    assert.ok(list2.slice(4).every(b => b.close < 6));
-  } finally {
-    store.close();
-  }
-});
-
-test('分钟归档与不复权日K跨周期锚点核验：自动排除价格不符的脏归档日并支持一键重建本地K线', async () => {
-  const dates = tradingDates(20);
-  const rawDaily = dates.map((d, i) => {
-    const p = +(10 + i * 0.05).toFixed(2);
-    return daily(d, p, p, +(p + 0.1).toFixed(2), +(p - 0.1).toFixed(2));
-  });
-  const intraday = dates.flatMap((d, di) => slots.map(tm => {
-    // 故意污染第 3 个交易日（位于长段之前）的归档收盘价（10.15 -> 13.50，与不复权日K严重不符）
-    const p = di === 2 ? 13.5 : rawDaily[di].close;
-    return minute(daily(d, p, p, +(p + 0.05).toFixed(2), +(p - 0.05).toFixed(2)), slots.indexOf(tm));
-  }));
-
-  const mismatches = findDailyMismatchDates(intraday, rawDaily, 'm60');
-  assert.deepEqual([...mismatches], [dates[2]], 'must pinpoint the exact archived day disagreeing with raw daily K-line');
-
-  const comp = compareIntradayStrategies({
-    intradayBars: intraday,
-    dailyBars: rawDaily,
-    rawDailyBars: rawDaily,
-    symbol,
-    timeframe: 'm60',
-    name: '跨周期锚点核验测试'
-  });
-  assert.deepEqual(comp.mismatchDates, [dates[2]]);
-  assert.ok(comp.diagnosis.includes('核对不一致'), 'diagnosis must warn about mismatched archived day');
-  assert.ok(comp.period.startDate >= dates[3], 'backtest segment must exclude dirty day and start cleanly after it');
-
-  // 重建只替换核验区间。旧样本早于上游窗口，必须保留。
-  const store = new FinancialStore(':memory:');
-  try {
-    store.upsertIntradayBars(symbol.secid, 'm60', intraday);
-    store.upsertIntradayBars(symbol.secid, 'm30', intraday);
-    let minuteResponse = 'empty';
-    let dailyClose = '10.1';
-    const collector = new SandboxMarketCollector({
-      async withResident(_sb, run) {
-        return run({
-          context: {
-            request: {
-              async get(url) {
-                if (url.includes('fqkline')) {
-                  return {
-                    ok: () => true,
-                    async json() {
-                      return {
-                        code: 0,
-                        data: {
-                          sh600000: {
-                            day: [['2026-11-20', '10', dailyClose, '10.2', '9.9', '1000']],
-                            qfqday: [['2026-11-20', '10', dailyClose, '10.2', '9.9', '1000']]
-                          }
-                        }
-                      };
-                    }
-                  };
-                }
-                if (url.includes('mkline')) {
-                  if (minuteResponse === 'failure' || url.includes(',m30,')) return { ok: () => false, status: () => 502 };
-                  return {
-                    ok: () => true,
-                    async json() {
-                      return {
-                        code: 0,
-                        data: {
-                          sh600000: {
-                            m60: minuteResponse === 'empty' ? [] : [
-                              ['202611201030', '10', '10.05', '10.1', '9.95', '250'],
-                              ['202611201130', '10.05', '10.08', '10.12', '10.0', '250'],
-                              ['202611201400', '10.08', '10.09', '10.15', '10.02', '250'],
-                              ['202611201500', '10.09', '10.1', '10.2', '10.05', '250']
-                            ].slice(0, minuteResponse === 'short' ? 1 : 4)
-                          }
-                        }
-                      };
-                    }
-                  };
-                }
-                return { ok: () => false, status: () => 404 };
-              }
-            }
-          }
-        });
-      }
-    }, store, { minutePricesEnabled: true, now: () => Date.parse('2026-11-20T16:00:00+08:00') });
-    const oldM60 = store.listIntradayBars(symbol.secid, 'm60');
-    const oldM30 = store.listIntradayBars(symbol.secid, 'm30');
-    const dayOnly = await collector.rebuildTargetKlines(symbol, { periods: [] });
-    assert.equal(dayOnly.clearedIntradayRows, 0);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), oldM60);
-    await assert.rejects(collector.rebuildTargetKlines(symbol, { periods: ['m60'] }), { status: 502 });
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), oldM60);
-    minuteResponse = 'short';
-    dailyClose = '10.11';
-    await assert.rejects(collector.rebuildTargetKlines(symbol, { periods: ['m60'] }), /无完整且可核验的交易日/);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), oldM60);
-    assert.equal((await collector.collectDailyKline(symbol, 360, { adjust: 'raw' })).at(-1).close, 10.1);
-    assert.equal((await collector.collectDailyKline(symbol, 360)).at(-1).close, 10.1);
-    assert.equal(collector.klineCache.has(`${symbol.tencentCode}:m60:320`), false);
-    dailyClose = '10.1';
-    minuteResponse = 'ready';
-    await assert.rejects(collector.rebuildTargetKlines(symbol, { periods: ['m60', 'm30'] }), { status: 502 });
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), oldM60);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm30'), oldM30);
-    const inWindow = slots.map((_, i) => minute(daily('2026-11-20', 9), i));
-    store.upsertIntradayBars(symbol.secid, 'm60', inWindow);
-    collector.klineCache.set('sh600000:day:qfq:260', { fetchedAt: Date.now(), bars: [{ date: '2020-01-01', close: 1 }] });
-    const rebuilt = await collector.rebuildTargetKlines(symbol, { periods: ['m60'] });
-    assert.equal(rebuilt.cacheEvicted, 1);
-    assert.equal(rebuilt.clearedIntradayRows, inWindow.length);
-    assert.equal(rebuilt.dailyQfqCount, 1);
-    assert.equal(rebuilt.dailyRawCount, 1);
-    assert.equal(rebuilt.intradayCounts.m60, 4);
-    const after = store.listIntradayBars(symbol.secid, 'm60');
-    assert.equal(after.length, oldM60.length + 4);
-    assert.deepEqual(after.slice(0, -4), oldM60);
-    assert.equal(after.at(-1).close, 10.1);
-    assert.equal(after.at(-1).volume, inWindow.at(-1).volume);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm30'), oldM30);
-  } finally {
-    store.close();
-  }
-});
-
-test('缺中间分钟柱的当天不会因为未覆盖日内极值被整天排除', () => {
-  const dates = tradingDates(13);
-  const rawDailyBars = dates.map((date, day) => daily(date, 10, 10, day === 1 ? 10.6 : 10));
-  const intradayBars = dates.flatMap(date => slots.map((_, slot) => minute(daily(date, 10), slot)))
-    .filter(bar => bar.ts !== `${dates[1]} 11:30`);
-  const comparison = compareIntradayStrategies({ intradayBars, dailyBars: rawDailyBars, rawDailyBars, symbol });
-  assert.deepEqual(comparison.mismatchDates, []);
-  assert.equal(comparison.period.barCount, 16);
-});
-
-test('自动对账保留合法本地分钟柱，且拒绝与日 K 口径不符的上游覆盖', async () => {
-  const dates = tradingDates(18);
-  const original = dates.flatMap(date => slots.map((_, slot) => minute(daily(date, 10), slot)));
-  const day = dates.map(date => [date, 10, 10, 10, 10, 100]);
-  const store = new FinancialStore(':memory:');
-  let divergent = false;
-  try {
-    store.upsertIntradayBars(symbol.secid, 'm60', original);
-    const collector = new SandboxMarketCollector({
-      async withResident(_sb, run) {
-        return run({ context: { request: {
-          async get(url) {
-            let sh600000;
-            if (url.includes('fqkline')) sh600000 = { day, qfqday: day };
-            else if (url.includes('mkline')) {
-              sh600000 = { m60: original.slice(-40).map((bar, i) => {
-                const p = divergent ? 5 : 10;
-                return [bar.ts.replace(/\D/g, ''), p, !divergent && i === 15 ? '' : p, p, p, bar.volume];
-              }) };
-            } else return { ok: () => false, status: () => 502 };
-            return { ok: () => true, async json() { return { code: 0, data: { sh600000 } }; } };
-          }
-        } } });
-      }
-    }, store, { minutePricesEnabled: true, now: () => Date.parse(`${dates.at(-1)}T16:00:00+08:00`) });
-    collector.fetchQuoteWithFallback = async () => ({ name: '对账标的' });
-    const partial = await collector.collectIntradayBacktestHistory(symbol);
-    assert.equal(partial.reconcileReport.upstreamUnavailable, true);
-    assert.deepEqual(partial.intradayBars, original);
-    collector.klineCache.delete('sh600000:m60:320');
-    divergent = true;
-    const rejected = await collector.collectIntradayBacktestHistory(symbol);
-    assert.equal(rejected.reconcileReport.upstreamUnavailable, true);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), original);
-  } finally {
-    store.close();
-  }
-});
-
-test('盘中缓存跨过分钟收盘边界时重新采集定稿价再写入归档', async () => {
-  const date = '2026-11-27';
-  const initial = Date.parse(`${date}T11:29:59+08:00`);
-  const finalized = Date.parse(`${date}T11:31:00+08:00`);
-  const store = new FinancialStore(':memory:');
-  let requests = 0;
-  let now = initial;
-  try {
-    const collector = new SandboxMarketCollector({
-      async withResident(_sb, run) {
-        return run({ context: { request: {
-          async get(url) {
-            if (url.includes('fqkline')) {
-              const code = new URL(url).searchParams.get('param').split(',')[0];
-              return { ok: () => true, json: async () => ({ code: 0, data: { [code]: { day: [['2026-11-26', 10, 10, 10, 10, 100]] } } }) };
-            }
-            if (!url.includes('mkline') || !url.includes('proxy.finance.qq.com')) return { ok: () => false, status: () => 502 };
-            requests++;
-            const close = now === initial ? 10.2 : 10.8;
-            return { ok: () => true, async json() {
-              return { code: 0, data: { sh600000: { m30: [
-                ['202611261500', 10, 10, 10, 10, 100],
-                ['202611271100', 10, 10, 10, 10, 100],
-                ['202611271130', 10, close, close, 10, 100]
-              ] } } };
-            } };
-          }
-        } } });
-      }
-    }, store, { minutePricesEnabled: true, now: () => now });
-    const scan = (price, quoteObservedAt) => collector.collectTargetBundle(symbol, {
-      name: '行情测试', quoteDate: date, quoteObservedAt, price, prevClose: 10, open: 10, high: price, low: 10
-    });
-    const first = await scan(10, initial);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm30').filter(bar => bar.date === date).length, 1);
-    assert.equal(first.min30Kline.at(-1).time, '11:00');
-    now = finalized;
-    await scan(10.8, finalized - 60_000);
-    assert.equal(requests, 2);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm30').at(-1).close, 10.8);
-  } finally {
-    store.close();
-  }
-});
-
-test('归档拒绝午休分钟柱和单根未核验的价格漂移', () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const date = '2026-11-20';
-    const original = minute(daily(date, 10), 0);
-    store.upsertIntradayBars(symbol.secid, 'm60', [original]);
-    const collector = new SandboxMarketCollector({}, store, { minutePricesEnabled: true });
-    const incoming = { finalized: [transform(original, 0.5)], complete: true };
-    const rejected = collector.archiveIntradaySnapshot(symbol.secid, 'm60', incoming, []);
-    assert.deepEqual(rejected.reconcileReport.conflictTimes, [original.ts]);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[0].close, 10);
-    collector.archiveIntradaySnapshot(symbol.secid, 'm60', incoming, [daily(date, 5)]);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[0].close, 5);
-
-    const prices = [10, 10, 10, 10, 100];
-    assert.equal(parseIntradayBarRow(['202611201230', ...prices], 'm60'), null);
-    assert.ok(parseIntradayBarRow(['202611200945', ...prices], 'm15'));
-    assert.ok(parseIntradayBarRow(['202611201330', ...prices], 'm30'));
-    assert.ok(parseIntradayBarRow(['202611201400', ...prices], 'm60'));
-    assert.equal(store.upsertIntradayBars(symbol.secid, 'm60', [{ ...original, ts: `${date} 12:30` }]), 0);
-    store.db.prepare('INSERT INTO intraday_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(symbol.secid, 'm60', `${date} 12:30`, date, ...prices);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60').map(bar => bar.time), ['10:30']);
-  } finally {
-    store.close();
-  }
 });
 
 test('同日开盘相同时仍须用前收检查整个日 K 口径', () => {
@@ -823,50 +461,6 @@ test('定时计划仍发送已核验的部分雷达结果，并记录有效数�
   }
 });
 
-test('分钟归档只删除已核验日期，读取和统计排除同一批旧坏数据', async () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const raw = tradingDates(3).map(date => daily(date, 10));
-    const rows = dailyBars => dailyBars.flatMap(bar => slots.map((_, i) => minute(bar, i)));
-    const partial = [raw[0], raw[2]];
-    const finalized = rows(partial);
-    const snapshot = { bars: finalized, finalized, complete: true };
-    const dailyRows = partial.map(bar => [bar.date, bar.open, bar.close, bar.high, bar.low, bar.volume]);
-    const minuteRows = rows(raw).map(bar => [bar.ts.replace(/[- :]/g, ''), bar.open, bar.close, bar.high, bar.low, bar.volume]);
-    const context = { request: { async get(url) {
-      const node = url.includes('mkline') ? { m60: minuteRows } : { day: dailyRows, qfqday: dailyRows };
-      return { ok: () => true, async json() { return { code: 0, data: { [symbol.tencentCode]: node } }; } };
-    } } };
-    const collector = new SandboxMarketCollector({ withResident: (_, fn) => fn({ context }) }, store,
-      { minutePricesEnabled: true, now: () => Date.parse(`${raw.at(-1).date}T16:00:00+08:00`) });
-    store.upsertIntradayBars(symbol.secid, 'm60', rows(raw));
-    const rebuilt = await collector.rebuildTargetKlines(symbol, { periods: ['m60'] });
-    assert.equal(rebuilt.clearedIntradayRows, 8);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), rows(raw));
-    const reconciled = collector.archiveIntradaySnapshot(symbol.secid, 'm60', snapshot, partial);
-    assert.equal(reconciled.reconcileReport.deletedGhosts, 0);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60'), rows(raw));
-    const insert = store.db.prepare('INSERT INTO intraday_bars VALUES (?,?,?,?,?,?,?,?,?)');
-    insert.run(symbol.secid, 'm60', '2026-04-18 12:30', '2026-04-18', 10, 10, 10, 10, 100);
-    insert.run(symbol.secid, 'm60', '2026-02-30 15:00', '2026-02-30', 10, 10, 10, 10, 100);
-    assert.deepEqual(store.intradayArchiveStats(symbol.secid, 'm60'), {
-      count: 12, firstDate: raw[0].date, lastDate: raw[2].date, tradingDays: 3
-    });
-  } finally {
-    store.close();
-  }
-});
-
-test('分钟回测在缺少除权日的前复权配对时切段', () => {
-  const dates = tradingDates(41);
-  const rawDailyBars = dates.map((date, i) => daily(date, i < 13 ? 10 : 5));
-  const intradayBars = rawDailyBars.flatMap(bar => slots.map((_, i) => minute(bar, i)));
-  const dailyBars = dates.filter((_, i) => i !== 13).map(date => daily(date, 5));
-  const result = compareIntradayStrategies({ intradayBars, rawDailyBars, dailyBars, symbol });
-  assert.equal(result.results[0].benchmarkReturnPct, 0);
-  assert.match(result.results[0].gapNotice, new RegExp(dates[13]));
-});
-
 test('基准不可用时 Scorecard 不用 T+2 补位，已有错评退出有效样本', async () => {
   const [base, next, later] = ['2026-11-20', '2026-11-23', '2026-11-24'];
   const data = [daily(base, 10), daily(next, 10.1), daily(later, 11)];
@@ -909,30 +503,6 @@ test('汇总任务完成后保留运行中编辑的新计划时间', async () =>
   }
 });
 
-test('日 K 的价格区间无法证明单根中间分钟柱可覆盖原值', () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const date = '2026-11-20';
-    const original = minute(daily(date, 10), 2);
-    const disputed = minute(daily(date, 5), 2);
-    const dailyBar = daily(date, 10, 10, 10, 5);
-    store.upsertIntradayBars(symbol.secid, 'm60', [original]);
-    const collector = new SandboxMarketCollector({}, store, { minutePricesEnabled: true });
-    const report = collector.archiveIntradaySnapshot(symbol.secid, 'm60', { finalized: [disputed], complete: true }, [dailyBar]);
-    assert.deepEqual(report.reconcileReport.conflictTimes, [original.ts]);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[0].close, 10);
-    const smallChange = { ...minute(daily(date, 9.9), 2), volume: 30 };
-    collector.archiveIntradaySnapshot(symbol.secid, 'm60', { finalized: [smallChange], complete: true }, [dailyBar]);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[0].close, 10);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[0].volume, original.volume);
-    const confirmed = slots.map((_, i) => i === 2 ? disputed : minute(daily(date, 10), i));
-    collector.archiveIntradaySnapshot(symbol.secid, 'm60', { finalized: confirmed, complete: true }, [dailyBar]);
-    assert.equal(store.listIntradayBars(symbol.secid, 'm60')[2].close, 5);
-  } finally {
-    store.close();
-  }
-});
-
 test('旧行情或较早发起的同时间行情不能回写持仓和最新信号', async () => {
   const store = new FinancialStore(':memory:');
   try {
@@ -966,17 +536,6 @@ test('旧行情或较早发起的同时间行情不能回写持仓和最新信�
   } finally {
     store.close();
   }
-});
-
-test('跨日断层依据独立交易日，收盘后仍剔除未来柱', () => {
-  const [day1, day2, day3] = ['2026-11-23', '2026-11-24', '2026-11-25'];
-  const a = daily(day1, 10), b = daily(day2, 10), c = daily(day3, 10);
-  const prior = minute(a, 3), current = minute(c, 0);
-  assert.equal(isIntradayBarGap(prior, current, 'm60', buildDailyCalendar([a, c])), true);
-  assert.equal(isIntradayBarGap(prior, current, 'm60', buildDailyCalendar([a, c], [], [a, b, c])), true);
-  assert.equal(isIntradayBarGap(prior, current, 'm60', buildDailyCalendar([a, c], [], [a, c])), true);
-  assert.equal(isIntradayBarGap(prior, current, 'm60', buildDailyCalendar([a, c], [], [a, c], [day2])), false);
-  assert.deepEqual(filterCompletedIntradayBars([prior, current], Date.parse(day1 + 'T16:00:00+08:00')), [prior]);
 });
 
 test('墙钟回拨后的新扫描只按上游时间和同会话顺序比较', () => {
@@ -1074,29 +633,6 @@ test('采集中的换仓隔离旧报价，无日期回退不能覆盖已确认�
   } finally { store.close(); }
 });
 
-test('网络分钟刷新失败后，正常采集入口可读取并回测已核验的本地窗口', async () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const days = tradingDates(80).map(date => daily(date, 10));
-    const collector = new SandboxMarketCollector({ withResident: (_, run) => run({ context: {} }) }, store,
-      { minutePricesEnabled: true, now: () => Date.parse(`${days.at(-1).date}T16:00:00+08:00`) });
-    const archive = days.slice(-20).flatMap(bar => slots.map((_, i) => minute(bar, i)));
-    store.upsertIntradayBars(symbol.secid, 'm60', archive);
-    collector.history.sources = [
-      { id: 'primary', bars: async (_, symbol) => symbol.kind === 'index' ? days.slice(0, -1) : days },
-      { id: 'backup', bars: async (_, symbol) => symbol.kind === 'index' ? days : [] }
-    ];
-    Object.assign(collector, { fetchQuoteWithFallback: async () => ({ name: '归档标的' }),
-      fetchIntradaySnapshotCached: async () => { throw new Error('离线'); } });
-    const history = await collector.collectIntradayBacktestHistory(symbol, 'm60');
-    assert.equal(history.fetchedCount, 0);
-    assert.equal(history.intradayBars.length, 80);
-    assert.equal(history.marketDailyBars.at(-1).date, days.at(-1).date);
-    assert.equal(store.readMarketHistory('sh000001').sources[0], 'backup');
-    assert.match(compareIntradayStrategies({ ...history, timeframe: 'm60' }).diagnosis, /使用本地至/);
-  } finally { store.close(); }
-});
-
 test('AI 复核完成前卖出或修改策略，旧自动提醒失效', async () => {
   const store = new FinancialStore(':memory:');
   try {
@@ -1106,7 +642,7 @@ test('AI 复核完成前卖出或修改策略，旧自动提醒失效', async ()
       costPrice: 10, stopLossPrice: 9.5, positionOpenedAt: '2025-01-03' });
     const sends = [];
     for (const edit of [
-      () => store.setWatchPreferredStrategy(item.id, 'rsrs'),
+      () => store.setWatchPreferredStrategy(item.id, 'asymmetric_reentry'),
       () => store.updateWatchPosition(item.id, { positionStatus: 'sold_watch', lastSellPrice: 9 })
     ]) {
       const reviewStarted = Promise.withResolvers();
@@ -1130,37 +666,13 @@ test('AI 复核完成前卖出或修改策略，旧自动提醒失效', async ()
   } finally { store.close(); }
 });
 
-test('日线输入缺失时分钟策略不参与排名，样本外决策点也不能用于选优', () => {
+test('样本外决策点不能用于日线策略选优', () => {
   const dates = tradingDates(80);
   const days = dates.map(date => daily(date, 10));
-  const intradayBars = days.slice(-20).flatMap(bar => slots.map((_, i) => minute(bar, i)));
-  const result = compareIntradayStrategies({ intradayBars, dailyBars: days, marketDailyBars: days,
-    historyEvidence: { marketDailyBars: days }, rawDailyBars: [], requireDailyBasis: true, symbol });
-  assert.equal(result.bestStrategyId, null);
-  assert.equal(result.historyCoverage.usableSignalBars, 0);
-  assert.equal(result.historyCoverage.canRank, false);
-  assert.match(result.diagnosis, /不复权日K缺失/);
   const oosOnly = decisionCoverage(days, (_, i) => i > 60);
   assert.equal(oosOnly.usableSignalDays, 19);
   assert.equal(oosOnly.inSampleSignalBars, 0);
   assert.equal(oosOnly.canRank, false);
-});
-
-test('平盘日的价格证据不能覆盖分钟成交量，新柱仍按行情入档', () => {
-  const store = new FinancialStore(':memory:');
-  try {
-    const quote = daily('2025-01-06', 10);
-    const old = { ...minute(quote, 2), volume: 100 };
-    const newBar = { ...minute(quote, 3), volume: 200 };
-    store.upsertIntradayBars(symbol.secid, 'm60', [old]);
-    const collector = new SandboxMarketCollector({}, store, { minutePricesEnabled: true });
-    const result = collector.archiveIntradaySnapshot(symbol.secid, 'm60', {
-      finalized: [{ ...old, volume: 1 }, newBar], complete: true
-    }, [quote]);
-    assert.deepEqual(result.reconcileReport.volumeConflictTimes, [old.ts]);
-    assert.equal(result.reconcileReport.updatedCount, 0);
-    assert.deepEqual(store.listIntradayBars(symbol.secid, 'm60').map(bar => bar.volume), [100, 200]);
-  } finally { store.close(); }
 });
 
 test('复盘撤销按各期限已保存的基准日和期末日判断', () => {
@@ -1211,35 +723,24 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   assert.equal(bullFactors.vp.volReady, true);
   assert.ok(bullFactors.vp.volRatio20 >= 1.8);
 
-  const bullSignal = evaluateStrategySignal('market_vp_trend', bullFactors.subBars, bullFactors.subCloses, false, bullFactors.rsrs, 0, { preparedFactors: bullFactors });
-  const bearSignal = evaluateStrategySignal('market_vp_trend', bearFactors.subBars, bearFactors.subCloses, false, bearFactors.rsrs, 0, { preparedFactors: bearFactors });
-  assert.equal(bullSignal.action, 'buy');
-  assert.equal(bullSignal.positionScale, 1);
-  assert.equal(bearSignal.action, 'hold');
-  for (const market of [[], bullMarket.slice(0, 89), bullMarket.map(bar => ({ ...bar, volume: null }))]) {
-    const factors = prepareDailyStrategyFactors(sub90, market);
-    assert.equal(factors.marketGate.available, false);
-    assert.equal(evaluateStrategySignal('market_vp_trend', factors.subBars, factors.subCloses, false, factors.rsrs, 0, {
-      preparedFactors: factors
-    }).action, 'hold');
-  }
   const oversold = dates.slice(0, 85).map((d, i) => {
     const close = i < 79 ? 10 : 10 - 0.05 * (i - 78);
     return makeBar(d, close, i === 84 ? 650 : 1000, { high: close + 0.02, low: close - 0.05 });
   });
-  for (const [market, expected] of [[[], 'hold'], [bullMarket, 'buy']]) {
+  for (const [market, expected] of [
+    [[], 'hold'], [bullMarket.slice(0, 84), 'hold'], [bullMarket.map(bar => ({ ...bar, volume: null })), 'hold'],
+    [bearMarket, 'hold'], [bullMarket, 'buy']
+  ]) {
     const factors = prepareDailyStrategyFactors(oversold, market);
-    assert.equal(evaluateStrategySignal('vp_mean_reversion', factors.subBars, factors.subCloses, false, factors.rsrs, 0, {
-      preparedFactors: factors
-    }).action, expected);
+    const signal = evaluateStrategySignal('vp_mean_reversion', factors.subBars, factors.subCloses, false, factors.rsrs, 0, { preparedFactors: factors });
+    assert.equal(signal.action, expected);
+    if (expected === 'buy') assert.equal(signal.positionScale, 1);
   }
   const comparison = compareAllStrategies({ bars: stock, symbol });
-  for (const id of ['market_vp_trend', 'vp_mean_reversion']) {
-    const result = comparison.results.find(result => result.strategyId === id);
-    assert.ok(result.comparisonUnavailableReason);
-    assert.ok(result.inSampleUnavailableReason);
-    assert.notEqual(comparison.bestStrategyId, id);
-  }
+  const unavailable = comparison.results.find(result => result.strategyId === 'vp_mean_reversion');
+  assert.ok(unavailable.comparisonUnavailableReason);
+  assert.ok(unavailable.inSampleUnavailableReason);
+  assert.notEqual(comparison.bestStrategyId, unavailable.strategyId);
 
   const complete = compareAllStrategies({ bars: stock, symbol, historyEvidence: { marketDailyBars: bullMarket } });
   const splitDate = complete.results[0].inSampleEnd;
@@ -1248,7 +749,7 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   assert.equal(degraded.bestStrategyId, complete.bestStrategyId);
   const rankingInputs = report => report.results.map(r => [r.strategyId, r.inSampleUnavailableReason, r.isSharpe, r.isExcessReturnPct, r.isMaxDrawdownPct]);
   assert.deepEqual(rankingInputs(degraded), rankingInputs(complete));
-  assert.ok(degraded.results.find(r => r.strategyId === 'market_vp_trend').comparisonUnavailableReason);
+  assert.ok(degraded.results.find(r => r.strategyId === 'vp_mean_reversion').comparisonUnavailableReason);
 
   // 2) 零前视校验：向大盘追加未来暴跌日（date > signalDate），当日状态与决策必须完全一致
   const bullWithFutureCrash = [
@@ -1274,21 +775,21 @@ test('大盘量价闸门阻止空头态买入、支持量价共振与时间止�
   assert.equal(noVolumeStop.action, 'sell');
   assert.match(noVolumeStop.reason, /时间止损/);
 
-  // 4) 实盘 analyzeTarget 绑定 market_vp_trend 同步读取 marketOverview.shKline
-  const watchItem = { ...symbol, name: '量价共振', preferredStrategy: 'market_vp_trend', positionStatus: 'flat' };
-  const last = sub90.at(-1);
+  // 4) 实盘绑定量价均值回归与回测使用同一套定稿大盘门禁
+  const watchItem = { ...symbol, name: '量价均值回归', preferredStrategy: 'vp_mean_reversion', positionStatus: 'flat' };
+  const last = oversold.at(-1);
   const bundle = {
     capturedAt: `${last.date}T15:00:00+08:00`, watchItem,
-    quote: { price: last.close, prevClose: sub90.at(-2).close, pctChange: 4.5, quoteDate: last.date, quoteObservedAt: Date.parse(`${last.date}T15:00:00+08:00`) },
-    dailyKline: sub90, strategyDailyKline: sub90, volumePriceDailyKline: sub90,
+    quote: { price: last.close, prevClose: oversold.at(-2).close, pctChange: 4.5, quoteDate: last.date, quoteObservedAt: Date.parse(`${last.date}T15:00:00+08:00`) },
+    dailyKline: oversold, strategyDailyKline: oversold, volumePriceDailyKline: oversold,
     marketHistoryLastDate: last.date, dailyKlineAligned: true
   };
-  const liveBull = analyzeTarget(bundle, { score: 72, pctChange: 0.8 }, {}, { finalizedDailyBars: bullMarket.slice(0, 90) });
-  const liveBear = analyzeTarget(bundle, { score: 45, pctChange: -1.8 }, {}, { finalizedDailyBars: bearMarket.slice(0, 90) });
+  const liveBull = analyzeTarget(bundle, { score: 72, pctChange: 0.8 }, {}, { finalizedDailyBars: bullMarket.slice(0, 85) });
+  const liveBear = analyzeTarget(bundle, { score: 45, pctChange: -1.8 }, {}, { finalizedDailyBars: bearMarket.slice(0, 85) });
   assert.equal(liveBull.action, 'buy');
   assert.equal(liveBear.action, 'hold');
-  const intraday = analyzeTarget({ ...bundle, volumePriceDailyKline: [], marketHistoryLastDate: sub90.at(-2).date },
-    { score: 72, pctChange: 0.8 }, {}, { shKline: bullMarket.slice(0, 90) });
+  const intraday = analyzeTarget({ ...bundle, volumePriceDailyKline: [], marketHistoryLastDate: oversold.at(-2).date },
+    { score: 72, pctChange: 0.8 }, {}, { shKline: bullMarket.slice(0, 85) });
   assert.equal(intraday.action, 'hold');
   assert.ok(intraday.risks.some(risk => risk.includes('等待当日定稿')));
 });
@@ -1389,9 +890,10 @@ test('送转按披露权益入账，买入成交价不随除权改写，派息�
 
   const factors = series.map((bar, i) => ({
     subBars: series.slice(0, i + 1), subCloses: [], rsrs: { rightSkewScore: i === 1 ? 1 : i === 3 ? -1 : 0 },
-    ma20: bar.close - 0.01, atr: 0
+    ma60: bar.close, atr: 0, boll: null, rsi6: 50,
+    hmm: { state: i >= 3 ? 'downtrend' : 'trend_up' }, kf: { velocityPct: i === 1 ? 0.4 : 0 }
   }));
-  const result = runBacktest({ symbol, strategyId: 'rsrs', initialCapital: 1100, commissionRate: 0, slippageRate: 0,
+  const result = runBacktest({ symbol, strategyId: 'asymmetric_reentry', initialCapital: 1100, commissionRate: 0, slippageRate: 0,
     preparedMarket: { series, factors, warmup: 1, benchmark: [1, 1, 1, 1], corporateActions: new Map([[event.date, event]]) }
   });
   assert.deepEqual(result.trades.map(trade => [trade.entryDate, trade.entryPrice, trade.shares]), [[dates[2], 9.99, 200]]);

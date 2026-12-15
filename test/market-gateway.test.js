@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { countLegacyMinuteBars, createLegacyMinuteArchive, legacyMinuteArchiveExists, seedLegacyMinuteBar } from '../test-support/legacyMinuteArchive.js';
 import { MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from '../src/input.js';
 import { startApp } from '../src/main.js';
 import { MarketGatewayClient } from '../src/market/gatewayClient.js';
@@ -19,6 +20,7 @@ import { MarketScanner } from '../src/scanner.js';
 import { scanSectorRotationRadar } from '../src/sectorRadar.js';
 import { decisionSettingsKey } from '../src/signalActions.js';
 import { FinancialStore } from '../src/store.js';
+import { tradingDateState } from '../src/tradingClock.js';
 
 function startMockGateway(handler) {
   return new Promise((resolve, reject) => {
@@ -62,6 +64,104 @@ async function connectConsole(app) {
     });
     return { status: response.status, data: await response.json() };
   };
+}
+
+for (const legacy of [false, true]) {
+  test(`${legacy ? '旧库' : '空库'}完成日线扫盘、除权发布、行情域切换和回测`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'finsoft-daily-publish-'));
+    const stock = normalizeSymbol('600000');
+    const other = normalizeSymbol('601398');
+    const days = [];
+    for (let offset = 0; days.length < 175; offset++) {
+      const date = new Date(Date.UTC(2025, 0, 2 + offset)).toISOString().slice(0, 10);
+      if (tradingDateState(date) !== 'closed') days.push(date);
+    }
+    const before = days.at(-2), exDate = days.at(-1);
+    let quoteDate = before, quoteTime = '15:00', sessionTime = '16:00', completedDate = before;
+    let price = 10;
+    const at = (day, time) => Date.parse(`${day}T${time}:00+08:00`);
+    const now = () => at(quoteDate, sessionTime);
+    const bar = (date, close) => ({ date, open: close, high: close + 0.5, low: close - 0.5, close, volume: 200 });
+    const dailySource = id => ({ id, async bars(_ctx, symbol, { mode, limit }) {
+      return days.filter(date => date <= completedDate).slice(-limit).map(date => {
+        if (symbol.kind === 'index') return bar(date, 3000);
+        if (date === exDate) {
+          return { ...bar(date, price), referencePrevClose: price,
+            exRightPreviousDate: before, exRightDistribution: '10派5元' };
+        }
+        return bar(date, mode === 'qfq' ? price : 10);
+      });
+    } });
+    let app;
+    try {
+      if (legacy) {
+        const oldDb = new DatabaseSync(join(root, 'finsoft.sqlite'));
+        try {
+          createLegacyMinuteArchive(oldDb);
+          for (const symbol of [stock, other]) seedLegacyMinuteBar(oldDb, symbol.secid, bar(before, 10));
+        } finally { oldDb.close(); }
+      }
+      app = await startApp({ root, port: 0, autoSchedule: false, marketMode: 'sandbox',
+        collectorFactory: (sandbox, store, options) => new SandboxMarketCollector(sandbox, store, { ...options, now }),
+        gatewayOptions: { managed: false, probeIntervalMs: 0,
+          clientFactory: () => ({ health: async () => ({ status: 'ok' }), status: () => ({}) }) }
+      });
+      const { store } = app;
+      const collector = app.scanner.collector;
+      collector.sandboxRuntime.withResident = async (_sandbox, run) => run({ context: null });
+      collector.fetchQuoteWithFallback = async () => ({ ...bar(quoteDate, price), price,
+        name: '日线验收股票', prevClose: price, quoteDate, quoteObservedAt: at(quoteDate, quoteTime) });
+      collector.fetchMainFlow = async () => null;
+      collector.fetchAnnouncementsCached = async () => [];
+      const sources = [dailySource('tencent'), dailySource('sina')];
+      collector.history.configure({ sources });
+      const call = await connectConsole(app);
+      const item = store.saveWatchItem({ ...stock, name: '日线验收股票' });
+      const scan = async () => {
+        const response = await call('/api/scan/target', { id: item.id });
+        assert.equal(response.status, 200, JSON.stringify(response.data));
+        assert.equal(response.data.levels.dataPausedReason, '');
+        assert.equal(response.data.price, price);
+      };
+      await scan();
+      assert.equal(legacyMinuteArchiveExists(store.db), legacy);
+      if (legacy) assert.equal(countLegacyMinuteBars(store.db, stock.secid), 1);
+
+      quoteDate = exDate;
+      quoteTime = sessionTime = '10:01';
+      price = 9.5;
+      await scan();
+      assert.equal(store.readMarketHistory(stock.tencentCode).lastStockRebaseDate, exDate);
+      if (legacy) {
+        assert.equal(countLegacyMinuteBars(store.db, stock.secid), 0);
+        seedLegacyMinuteBar(store.db, stock.secid, bar(before, 10));
+      }
+      const switched = await call('/api/gateway/mode', { mode: 'gateway' });
+      assert.equal(switched.status, 200, JSON.stringify(switched.data));
+      assert.equal(store.readMarketHistory(stock.tencentCode).valid, false);
+      collector.history.configure({ sources });
+      completedDate = exDate;
+      quoteTime = '15:00';
+      sessionTime = '16:00';
+      const backtest = await call('/api/backtest/run', { code: stock.code, days: 90, benchmarkCode: 'sh000001', includeChart: true });
+      assert.equal(backtest.status, 200, JSON.stringify(backtest.data));
+      assert.equal(backtest.data.timeframe, 'day');
+      assert.equal(backtest.data.period.endDate, exDate);
+      assert.equal(backtest.data.period.tradingDays, 90);
+      assert.ok(backtest.data.results.length > 0);
+      assert.ok(backtest.data.historyVersion);
+      assert.equal(store.readMarketHistory(stock.tencentCode).sourceDomain, 'gateway');
+      assert.equal(legacyMinuteArchiveExists(store.db), legacy);
+      if (legacy) {
+        assert.equal(countLegacyMinuteBars(store.db, stock.secid), 0);
+        assert.equal(countLegacyMinuteBars(store.db, other.secid), 1);
+        const revisions = store.db.prepare('SELECT revision FROM intraday_revisions WHERE secid=?').get(stock.secid);
+        assert.equal(revisions.revision, 4);
+      }
+    } finally {
+      try { await app?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+    }
+  });
 }
 
 test('MarketGatewayClient 鉴权、短熔断冷却、验证错误透传与停机接口', async () => {
@@ -386,14 +486,6 @@ test('createGatewayDailySources 保持真实上游供应商 ID 且支持四源�
         }
       };
     }
-    if (url.pathname === '/v1/kline/intraday') {
-      return {
-        json: {
-          ok: true, serverTime: now, source: 'gateway-eastmoney', upstreamVendor: 'eastmoney',
-          data: { period: '30m', lastTs: '2026-11-30 15:00', bars: [{ ts: '2026-11-30 15:00', date: '2026-11-30', open: 10, close: 10.5, high: 10.6, low: 9.9, volume: 120 }] }
-        }
-      };
-    }
     const provider = url.searchParams.get('provider');
     seenProviders.push(provider);
     return {
@@ -435,8 +527,6 @@ test('createGatewayDailySources 保持真实上游供应商 ID 且支持四源�
     const ann = await client.announcements('sh600519');
     assert.equal(ann.tencentCode, 'sh600519');
     assert.equal(ann.items[0].title, '测试公告');
-    const intra = await client.intradayKline('sh600519', { period: '30m', limit: 10 });
-    assert.equal(intra.bars.length, 1);
   } finally {
     await gateway.close();
   }
@@ -533,7 +623,7 @@ test('大盘新定稿版本可接替稍晚的旧时间戳，旧信号仍不可�
   const publish = (domain, revision) => {
     const bar = { date, open: 3000, high: 3010, low: 2990, close: 3000, volume: 100 };
     store.publishMarketHistory(symbol, { kind: 'index', raw: [bar], adjusted: [bar], priceRevision: revision,
-      revisionDates: [], calendarRevisionDates: [], finalizedDate: date, finalizedVendors: ['tencent', 'sina'] }, [], { sourceDomain: domain });
+      revisionDates: [], calendarRevisionDates: [], finalizedDate: date, finalizedVendors: ['tencent', 'sina'] }, { sourceDomain: domain });
   };
   const observe = (revision, stamp, session, action) => {
     const capturedAt = new Date(now).toISOString();
@@ -856,7 +946,7 @@ test('网页实时热切换行情通道：sandbox ↔ gateway ↔ hybrid 持久�
     const bars = [{ date: '2026-11-30', open: 1500, high: 1520, low: 1495, close: 1510, volume: 1000 }];
     app.store.publishMarketHistory(symbol, {
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
-    }, [], { sourceDomain: 'sandbox' });
+    }, { sourceDomain: 'sandbox' });
     const watch = app.store.listWatchlist().find(item => item.tencentCode === 'sh600519');
     app.store.openInitialStockPosition(watch.id, { expectedRevision: watch.decisionRevision, costPrice: 1505, holdingShares: 100 });
 
@@ -876,7 +966,7 @@ test('网页实时热切换行情通道：sandbox ↔ gateway ↔ hybrid 持久�
     app.store.publishMarketHistory(symbol, {
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 2, revisionDates: [], calendarRevisionDates: [],
       finalizedDate: '2026-11-30', finalizedVendors: ['tencent', 'sina']
-    }, [], { sourceDomain: 'gateway' });
+    }, { sourceDomain: 'gateway' });
     const gwManagerBeforeHybrid = app.gatewayManager;
     const toHybrid = await call('/api/gateway/mode', { mode: 'hybrid' });
     assert.equal(toHybrid.status, 200);
@@ -1231,7 +1321,7 @@ test('单标日 K 写入失败后，迟到的公告完成前保留扫盘锁，�
     const bars = [{ date: '2026-11-27', open: 1500, high: 1500, low: 1500, close: 1500, volume: 100 }];
     app.store.publishMarketHistory(symbol, {
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
-    }, [], { sourceDomain: 'gateway' });
+    }, { sourceDomain: 'gateway' });
     const collector = app.scanner.collector;
     t.mock.method(collector, 'fetchQuoteWithFallback', async () => ({
       source: 'gateway-tencent', name: watch.name, price: 1500, open: 1500, high: 1500, low: 1500, prevClose: 1500,

@@ -1,39 +1,30 @@
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readdirSync,
+  closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync,
   readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { AppError, busyError, hasValidOhlc, isBarDate, normalizeSymbol } from './input.js';
-import { DEFAULT_REVIEW_TIME, reviewScheduleMinutes, validateAgyCliPath } from './dailyReviewConfig.js';
-import { hasHistoryGap } from './market/history.js';
+import { AppError, busyError, hasValidOhlc, isBarDate, normalizeSymbol, record } from './input.js';
+import { generateDailyReviewWithAI, isDailyReviewAiConfigured, probeDailyReviewAi, resolveAiEndpointConfig, sanitizeErrorMessage } from './llm.js';
+import { hasHistoryGap, marketHistoryVersion } from './market/history.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
-import { holdingValuationStatus, toShanghaiDateStr } from './positionRisk.js';
+import { toShanghaiDateStr } from './positionRisk.js';
 import { matchesFinalClose, matchesFinalQuote, priceTick } from './priceBasis.js';
+import { DISABLED_NEWS_PROVIDER, sanitizeNewsContext } from './reviewPayload.js';
 import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from './sectorRadar.js';
-import { getShanghaiTime, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
-
-const REVIEW_SCHEMA = {
-  type: 'object',
-  required: ['title', 'brief', 'markdown'],
-  properties: {
-    title: { type: 'string' },
-    brief: { type: 'string' },
-    markdown: { type: 'string' }
-  }
-};
+import { isChandelierExitSignal } from './signalActions.js';
+import { DEFAULT_REVIEW_TIME, getShanghaiTime, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const SCHEDULE_WINDOW_MINUTES = 15;
-const SNAPSHOT_VERSION = 4;
-const MAX_CLI_OUTPUT = 512 * 1024;
+const SNAPSHOT_VERSION = 5;
+const NO_NEWS = Object.freeze({ status: 'disabled', provider: 'none', items: [] });
 
 /** 判断北京时间是否落入交易日定时触发窗口（如 15:30~15:45），且当日尚未完成。 */
 export function shouldTriggerScheduledReview(nowMs, cfg, holidays, existingMeta, lastAttempt) {
-  if (!cfg?.enabled) return false;
+  if (!cfg?.enabled || cfg.aiConfigured !== true) return false;
   const evidence = tradingDateEvidence([], Array.isArray(holidays) ? holidays : [...(holidays || [])]);
   const parts = getShanghaiTime(nowMs);
   if (tradingDateState(parts.dateStr, evidence) === 'closed') return false;
@@ -42,67 +33,6 @@ export function shouldTriggerScheduledReview(nowMs, cfg, holidays, existingMeta,
   if (existingMeta?.status === 'done' || existingMeta?.status === 'running') return false;
   if (lastAttempt?.scheduledAt || lastAttempt?.trigger === 'scheduled') return false;
   return true;
-}
-
-/** 从 agy --output-format json 的 stdout 中稳健提取 { title, brief, markdown }。 */
-export function extractAgyStructuredOutput(stdout) {
-  const raw = String(stdout || '').trim();
-  if (!raw) throw new Error('agy CLI 未返回任何输出');
-  const envelope = extractJsonFromText(raw);
-  if (envelope && typeof envelope === 'object') {
-    if (envelope.status && envelope.status !== 'SUCCESS') {
-      throw new Error(envelope.error || `agy CLI 执行状态异常: ${envelope.status}`);
-    }
-    const structured = envelope.structured_output;
-    if (isValidReviewPayload(structured)) return normalizeReviewPayload(structured);
-    if (typeof envelope.response === 'string') {
-      const parsed = extractJsonFromText(envelope.response);
-      if (isValidReviewPayload(parsed)) return normalizeReviewPayload(parsed);
-    }
-    if (isValidReviewPayload(envelope)) return normalizeReviewPayload(envelope);
-  }
-  throw new Error('agy CLI 未返回符合结构要求的复盘 JSON');
-}
-
-function isValidReviewPayload(obj) {
-  return Boolean(
-    obj && typeof obj === 'object' &&
-    typeof obj.title === 'string' && obj.title.trim() &&
-    typeof obj.brief === 'string' && obj.brief.trim() &&
-    typeof obj.markdown === 'string' && obj.markdown.trim()
-  );
-}
-
-function normalizeReviewPayload(obj) {
-  return {
-    title: obj.title.trim().slice(0, 80),
-    brief: obj.brief.trim().slice(0, 650),
-    markdown: obj.markdown.trim()
-  };
-}
-
-function tryParseJson(text) {
-  try { return JSON.parse(text); } catch { return null; }
-}
-
-function extractJsonFromText(raw) {
-  const cleaned = String(raw || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-  const direct = tryParseJson(cleaned);
-  if (direct) return direct;
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start !== -1 && end > start) {
-    const embedded = tryParseJson(cleaned.slice(start, end + 1));
-    if (embedded) return embedded;
-    const lines = cleaned.split('\n');
-    for (const line of lines.reverse()) {
-      const value = tryParseJson(line.trim());
-      if (value?.structured_output || value?.response || value?.status || isValidReviewPayload(value)) return value;
-    }
-    const objectLine = cleaned.search(/^\s*\{/m);
-    if (objectLine >= 0 && objectLine < end) return tryParseJson(cleaned.slice(objectLine, end + 1));
-  }
-  return null;
 }
 
 /** 列出已归档复盘日期（降序）。 */
@@ -254,6 +184,13 @@ function closeChange(close, prevClose) {
   return close > 0 && prevClose > 0 ? +((close / prevClose - 1) * 100).toFixed(2) : null;
 }
 
+/** 固定报告所用日 K 的数据域、价格版本、已核验覆盖和长窗缺口。 */
+function reportHistoryVersion(history) {
+  const version = marketHistoryVersion(history, '', { requireDualSource: history?.sourceDomain === 'gateway' });
+  return version && JSON.stringify([history.sourceDomain, version, history.archiveUnavailableThrough ?? null,
+    new Set(history.finalizedVendors).size >= 2]);
+}
+
 /** 从 SQLite 导出当日完整复盘数据包 snapshot.json。 */
 export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now(), scanSummary = null, marketPause = '', pausedTargets } = {}) {
   const settings = store.settings({ strict: false });
@@ -269,7 +206,22 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
   const marketSig = marketPayload?.signal;
   const benchmark = store.readMarketHistory('sh000001');
   const calendar = tradingDateEvidence(benchmark?.valid ? benchmark.raw : [], holidays);
-  const marketClose = finalizedHistory(store, 'sh000001', reviewDate, nowMs, holidays, calendar);
+  const marketVersions = new Map();
+  const rememberHistory = (symbol, history) => {
+    if (!marketVersions.has(symbol)) marketVersions.set(symbol, reportHistoryVersion(history ?? store.readMarketHistory(symbol)));
+  };
+  const closingHistory = symbol => {
+    const finalized = finalizedHistory(store, symbol, reviewDate, nowMs, holidays, calendar);
+    if (finalized) rememberHistory(symbol, finalized.history);
+    return finalized;
+  };
+  const rememberSignal = (signal, symbol) => {
+    rememberHistory(symbol);
+    if (signal.levels?.activeStrategy === 'atr_vol_trend' && !isChandelierExitSignal(signal)) {
+      rememberHistory(signal.levels.effectiveStyleBenchmarkCode);
+    }
+  };
+  const marketClose = closingHistory('sh000001');
   const sh = marketPayload?.indices.find(i => i.code === '000001');
   const hasFinalMarket = Boolean(marketClose && marketSig && isClosingObservation(sh, reviewDate) &&
     matchesFinalQuote(sh, marketClose.bar, priceTick('index')) && matchesFinalClose(marketSig.price, sh.price, priceTick('index')));
@@ -296,7 +248,7 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
 
   const etfRadar = RADAR_ETF_POOL.map(meta => {
     const tc = normalizeSymbol(meta.code, 'etf').tencentCode;
-    const finalized = finalizedHistory(store, tc, reviewDate, nowMs, holidays, calendar);
+    const finalized = closingHistory(tc);
     const observed = radarByCode.get(meta.code);
     const ranked = finalized && matchesFinalClose(observed?.price, finalized.bar.close, priceTick('etf')) ? observed : null;
     const close = finalized?.bar.close ?? null;
@@ -322,13 +274,13 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
   const watchlistNonHolding = [];
 
   for (const item of watchlist) {
-    const finalized = finalizedHistory(store, item.tencentCode, reviewDate, nowMs, holidays, calendar);
+    const finalized = closingHistory(item.tencentCode);
     const observed = targetSignals.get(item.secid);
     const sig = finalized && matchesFinalClose(observed?.price, finalized.bar.close, priceTick(item.kind)) ? observed : null;
+    if (sig) rememberSignal(sig, item.tencentCode);
     const latestPrice = finalized?.bar.close ?? null;
     const prevClose = finalized?.prevClose;
-    const { valuationBasisPending, valuationPauseReason } = holdingValuationStatus(
-      item, finalized?.history ?? store.readMarketHistory(item.tencentCode), reviewDate);
+    const { valuationBasisPending, valuationPauseReason, chandelierProtection } = store.holdingRiskStatus(item, nowMs, holidays, finalized?.history);
 
     const base = {
       code: item.code,
@@ -346,8 +298,9 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
       reasons: sig?.reasons || [],
       risks: sig?.risks || [],
       pausedReason: valuationPauseReason || (finalized ? '' : '缺少当日已核验定稿日 K'),
-      stopStage: item.stopStage || null,
-      stopEffectivePrice: item.stopEffectivePrice ?? null,
+      chandelierProtectionStatus: chandelierProtection?.status ?? null,
+      stopStage: chandelierProtection?.stopStage ?? null,
+      stopEffectivePrice: chandelierProtection?.stopEffectivePrice ?? null,
       technical: finalized ? computeTechnicalAnchor(finalized.technicalBars) : null
     };
 
@@ -389,25 +342,35 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
       ? +((h.shares * h.close / totalMarketValue) * 100).toFixed(1) : null;
   }
 
+  const watchSymbols = new Map(watchlist.map(item => [item.secid, item.tencentCode]));
   const todaySignals = store.recentSignals({ limit: 40 })
-    .filter(s => s.levels?.quoteDate === reviewDate && s.capturedAt && toShanghaiDateStr(s.capturedAt) === reviewDate &&
-      Date.parse(s.capturedAt) <= nowMs && store.acceptsSignalQuote(s, Date.parse(s.capturedAt), holidays))
+    .filter(signal => {
+      const capturedAt = Date.parse(signal.capturedAt);
+      const symbol = signal.targetKey === 'MARKET' ? 'sh000001' : watchSymbols.get(signal.targetKey);
+      return Boolean(symbol && signal.levels?.quoteDate === reviewDate && toShanghaiDateStr(signal.capturedAt) === reviewDate &&
+        capturedAt <= nowMs && store.acceptsSignalQuote(signal, capturedAt, holidays) &&
+        store.acceptsSignalHistory(signal, symbol, capturedAt, holidays, { allowAdvancedLastDate: true }));
+    })
     .slice(0, 20)
-    .map(s => ({
-      capturedAt: s.capturedAt,
-      targetName: s.targetName,
-      price: s.price,
-      pctChange: s.pctChange,
-      score: s.score,
-      actionLabel: s.actionLabel,
-      reasons: (s.reasons || []).slice(0, 2),
-      risks: (s.risks || []).slice(0, 2)
-    }));
+    .map(s => {
+      rememberSignal(s, s.targetKey === 'MARKET' ? 'sh000001' : watchSymbols.get(s.targetKey));
+      return {
+        capturedAt: s.capturedAt,
+        targetName: s.targetName,
+        price: s.price,
+        pctChange: s.pctChange,
+        score: s.score,
+        actionLabel: s.actionLabel,
+        reasons: (s.reasons || []).slice(0, 2),
+        risks: (s.risks || []).slice(0, 2)
+      };
+    });
 
   return {
     schemaVersion: SNAPSHOT_VERSION,
     reviewDate,
     generatedAt: new Date(nowMs).toISOString(),
+    marketEvidence: { histories: Object.fromEntries(marketVersions), holidays: [...new Set(holidays)].sort() },
     scanSummary,
     hasUnverifiedClose: activeHoldings.some(h => h.unverifiedClose),
     market: {
@@ -441,147 +404,45 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
       holdings,
       watchlistNonHolding
     },
-    todaySignals
+    todaySignalsVerified: true,
+    todaySignals,
+    newsContext: NO_NEWS
   };
 }
-
-function buildReviewPrompt({ reviewDate, hasPrevReview, allowWebSearch }) {
-  const parts = [
-    `请基于当前工作目录中的 snapshot.json，完成 ${reviewDate} A 股盘后复盘。`,
-    hasPrevReview ? '当前目录同时提供上一交易日复盘 prev_review.md，请顺带对照昨日提示的关键支撑/风险今日是否兑现。' : '',
-    allowWebSearch
-      ? '允许联网搜索今日 A 股板块涨跌催化、核心新闻与机构观点，用于解释盘面驱动与潜在消息面风险。'
-      : '禁止联网，只基于当前目录的本地数据进行客观分析。',
-    '硬性要求：1) 所有指数点位、成交额、ETF 涨跌幅和用户持仓盈亏/成本/均线一律以 snapshot.json 为唯一事实源，严禁被网页二手数据覆盖或编造数字。空值表示数据缺失，部分估值不能算全仓占比或总盈亏。todaySignals 仅用于回顾当日信号；2) 禁止修改或删除当前目录任何文件；3) 严格返回符合 JSON Schema 的三个字段：title（<=40字）、brief（300~450字精简简报，含大盘定调+机会+风险+持仓核心提醒，适合手机推送）、markdown（结构化完整盘后复盘正文，含大盘全景、热点与ETF轮动、机会、风险、逐只持仓与仓位集中度诊断，末尾附简短客观免责声明）。'
-  ];
-  return parts.filter(Boolean).join(' ');
-}
-
-/** 先回收整棵进程树，再在系统工具失败时回收直接子进程。 */
-async function killProcessTree(child) {
-  if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
-  if (process.platform === 'win32') {
-    try {
-      const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-      const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' });
-      const killed = await new Promise(done => {
-        killer.once('error', () => done(false));
-        killer.once('close', code => done(code === 0));
-      });
-      if (killed) return;
-    } catch {}
-  } else {
-    try { process.kill(-child.pid, 'SIGKILL'); return; } catch {}
-  }
-  try { child.kill('SIGKILL'); } catch {}
-}
-
-/** 探测和复盘共用本机可执行文件边界、输出上限和退出机制。 */
-function captureAgy(cliPath, args, { cwd, signal, timeoutMs, spawnImpl = spawn }) {
-  const executable = validateAgyCliPath(cliPath);
-  signal?.throwIfAborted();
-  return new Promise((done, reject) => {
-    let stdout = '';
-    let stderr = '';
-    let child;
-    try {
-      child = spawnImpl(executable, args, { cwd, shell: false, windowsHide: true,
-        detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (error) {
-      return reject(new AppError(`无法启动 ${executable}：${error.message}`, { status: 502, code: 'cli_unavailable' }));
-    }
-    let stopError;
-    let stopped;
-    const stop = error => {
-      if (stopError) return;
-      stopError = error;
-      stopped = killProcessTree(child);
-    };
-    const abort = () => stop(signal.reason);
-    const timer = setTimeout(() => stop(new AppError('agy CLI 执行超时', { status: 504, code: 'cli_timeout' })), timeoutMs);
-    timer.unref?.();
-    const append = (current, chunk) => {
-      if (stopError) return current;
-      if (stdout.length + stderr.length + chunk.length <= MAX_CLI_OUTPUT) return current + chunk;
-      stop(new AppError('agy CLI 输出超过允许大小', { status: 502, code: 'cli_output_too_large' }));
-      return current;
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    child.stdout.setEncoding('utf8').on('data', chunk => { stdout = append(stdout, chunk); });
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = append(stderr, chunk); });
-    child.once('error', error => {
-      stopError ??= new AppError(error.code === 'ENOENT' ? `未找到 ${executable}，请确认已安装 agy 或填写本机绝对路径` : error.message,
-        { status: 502, code: 'cli_unavailable' });
-    });
-    child.once('close', async code => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
-      await stopped;
-      if (stopError) reject(stopError);
-      else done({ code, stdout, stderr });
-    });
-    if (signal?.aborted) abort();
-  });
-}
-
-/** 运行结构化复盘，等待实际进程退出后再完成归档或清理。 */
-export async function runAgyCli({ cliPath = 'agy', cwd, schemaPath, prompt, model = '', effort = 'medium', timeoutSeconds = 180, signal, spawnImpl }) {
-  const args = ['--output-format', 'json', '--json-schema', schemaPath, '--disable-slash-commands',
-    '--effort', effort || 'medium', '--print-timeout', `${timeoutSeconds}s`];
-  if (model) args.push('--model', model);
-  args.push(`--print=${prompt}`);
-  const { code, stdout, stderr } = await captureAgy(cliPath, args, { cwd, signal, timeoutMs: timeoutSeconds * 1000, spawnImpl });
-  if (code !== 0) {
-    const detail = stderr.trim().split('\n').filter(Boolean).slice(-3).join(' | ').slice(0, 500) || `退出码 ${code}`;
-    throw new Error(`agy CLI 执行失败：${detail}`);
-  }
-  return extractAgyStructuredOutput(stdout);
-}
-
-/** 探测本地 CLI 可执行性（--help 轻量检查，不消耗模型额度）。 */
-export async function probeAgyCli(cliPath = 'agy', timeoutMs = 8000, { signal, spawnImpl } = {}) {
-  const { stdout, stderr, code } = await captureAgy(cliPath, ['--help'], { signal, spawnImpl, timeoutMs });
-  const flags = new Set(`${stdout}\n${stderr}`.match(/--[\w-]+/g));
-  const required = ['--print', '--json-schema', '--output-format', '--disable-slash-commands', '--effort', '--print-timeout'];
-  const missing = required.filter(flag => !flags.has(flag));
-  if (code !== 0 || missing.length) {
-    const reason = code !== 0 ? `帮助命令退出码 ${code}` : `缺少 ${missing.join(' / ')} 参数`;
-    throw new AppError(`"${cliPath}" 不是受支持的 agy CLI（${reason}）`, { status: 400, code: 'cli_invalid' });
-  }
-  return { ok: true, cliPath, supportsJsonSchema: true };
-}
-
+/** 判断复盘锁的持有进程是否存活。无访问权限时保留锁。 */
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
+  } catch (error) {
+    return error.code === 'EPERM';
   }
 }
 
-/**
- * 极简本地 AI 盘后复盘服务：
- * - 按 reviews/YYYY-MM-DD/ 隔离落盘；
- * - 交易日 15:30 独立触发（先全量扫盘与雷达，再调 agy CLI，复盘完毕推简报）；
- * - 单次触发、跨进程文件锁、超时强杀，与主扫盘/回测彻底隔离。
- */
+function readLockPid(contents) {
+  try { return Number(JSON.parse(contents)?.pid); } catch { return NaN; }
+}
+
+/** 管理盘后行情刷新、AI 请求、报告发布和简报送达。 */
 export class DailyReviewService {
   #lifetime = new AbortController();
   #pushes = new Map();
 
   constructor({ store, scanner, collector, notifier, reviewsDir, now = () => Date.now(),
-    withMarketOp = fn => fn(), cliRunner = runAgyCli, cliProber = probeAgyCli }) {
+    withMarketOp = fn => fn(), assertMarketAvailable = () => {}, reviewGenerator = generateDailyReviewWithAI,
+    aiFetch, newsProvider = DISABLED_NEWS_PROVIDER }) {
     this.store = store;
     this.scanner = scanner;
     this.collector = collector;
     this.notifier = notifier;
     this.reviewsDir = reviewsDir;
     this.now = now;
-    this.cliRunner = cliRunner;
-    this.cliProber = cliProber;
+    this.reviewGenerator = reviewGenerator;
+    this.aiFetch = aiFetch;
+    this.newsProvider = newsProvider;
     this.withMarketOp = withMarketOp;
+    this.assertMarketAvailable = assertMarketAvailable;
     this.timer = null;
     this.running = false;
     this.runningDate = null;
@@ -616,7 +477,7 @@ export class DailyReviewService {
     if (this.running || this.#lifetime.signal.aborted) return false;
     try {
       const settings = this.store.settings({ strict: true });
-      const cfg = settings.dailyReview;
+      const cfg = { ...settings.dailyReview, aiConfigured: isDailyReviewAiConfigured(settings) };
       const holidays = parseHolidays(settings.holidays);
       const nowMs = this.now();
       const today = getShanghaiTime(nowMs).dateStr;
@@ -646,7 +507,8 @@ export class DailyReviewService {
       runningDate: this.runningDate,
       runningTrigger: this.runningTrigger,
       runningStartedAt: this.runningStartedAt,
-      reviewsDir: this.reviewsDir
+      reviewsDir: this.reviewsDir,
+      aiConfigured: isDailyReviewAiConfigured(this.store.settings({ strict: false }))
     };
     try {
       const { records, unreadableDates } = readReviewCatalog(this.reviewsDir);
@@ -690,7 +552,7 @@ export class DailyReviewService {
     return { started: true, running: true, reviewDate, message: `已启动 ${reviewDate} 盘后复盘（后台独立执行）` };
   }
 
-  /** 同步等待一次复盘完成（测试或独立 CLI 脚本调用）。 */
+  /** 等待一次复盘完成，供独立命令或测试调用。 */
   async runNow(options = {}) {
     if (this.running) {
       throw new AppError(`正在执行 ${this.runningDate} 盘后复盘，请稍候`, { status: 409, code: 'review_running' });
@@ -705,16 +567,20 @@ export class DailyReviewService {
 
   #startRun(options) {
     this.#lifetime.signal.throwIfAborted();
+    this.assertMarketAvailable();
     const { reviewDate } = options;
     const settings = this.store.settings({ strict: true });
-    if (settings.dailyReview.cliPathError) throw new AppError(settings.dailyReview.cliPathError, { status: 400, code: 'cli_invalid' });
+    const config = resolveAiEndpointConfig({}, settings.llm, settings.dailyReview.model);
+    if (!config.baseUrl || !config.apiKey || !config.effectiveModel) {
+      throw new AppError('尚未配置 AI API，请先在系统设置填写接口地址、模型与 API Key', { status: 409, code: 'ai_not_configured' });
+    }
     const historical = this.#validateGenerationDate(reviewDate, settings);
     const release = this.#acquireCrossProcessLock();
     this.running = true;
     this.runningDate = reviewDate;
     this.runningTrigger = options.trigger || 'manual';
     this.runningStartedAt = new Date(this.now()).toISOString();
-    const task = this.#execute(options, settings.dailyReview, historical).finally(() => {
+    const task = this.#execute(options, settings.dailyReview, config, historical).finally(() => {
       try { release(); } finally {
         this.running = false;
         this.runningDate = null;
@@ -727,7 +593,7 @@ export class DailyReviewService {
     return task;
   }
 
-  /** 原地补推指定日期已落盘的简报（不重跑 CLI）。 */
+  /** 原地补推已落盘的简报。 */
   async pushSavedReview(date = '') {
     this.#lifetime.signal.throwIfAborted();
     const dates = listReviewDates(this.reviewsDir);
@@ -741,34 +607,40 @@ export class DailyReviewService {
       throw new AppError('当日复盘正在执行，请完成后再推送', { status: 409, code: 'review_running' });
     }
     const { pushRes, meta } = await this.#pushReport(rec);
-    if (!pushRes.sent) {
+    if (!pushRes.sent && !pushRes.alreadyDelivered) {
       throw new AppError(`复盘简报推送失败：${pushRes.error || '未启用任何推送通道'}`, { status: 502, code: 'notify_failed' });
     }
-    return { ok: true, reviewDate, channels: pushRes.channels, failed: pushRes.failed || [], error: pushRes.error || '', meta };
+    return { ok: true, reviewDate, channels: pushRes.channels, alreadyDelivered: pushRes.alreadyDelivered === true,
+      failed: pushRes.failed || [], error: pushRes.error || '', meta };
   }
 
-  async #pushReport(rec) {
+  async #pushReport(rec, liveSnapshot = null) {
     const pending = this.#pushes.get(rec.dir);
     if (pending) return await pending;
-    const task = this.#sendReport(rec).finally(() => this.#pushes.delete(rec.dir));
+    const task = this.#sendReport(rec, liveSnapshot).finally(() => this.#pushes.delete(rec.dir));
     this.#pushes.set(rec.dir, task);
     return await task;
   }
 
-  async #sendReport(rec) {
+  async #sendReport(rec, liveSnapshot) {
+    const metaPath = join(rec.dir, 'meta.json');
+    const latest = readJson(metaPath) ?? rec.meta;
+    if (liveSnapshot || rec.reviewDate === getShanghaiTime(this.now()).dateStr) {
+      this.#assertCurrentMarketEvidence(liveSnapshot ?? readJson(join(rec.dir, 'snapshot.json')));
+    }
     let pushRes;
     try {
       pushRes = await this.notifier.sendDailyReview({
         reviewDate: rec.reviewDate,
         title: rec.meta.title,
         brief: rec.meta.brief,
-        reviewPath: rec.reviewPath
+        reviewPath: rec.reviewPath,
+        deliveredChannels: latest.pushChannels || []
       });
     } catch (error) {
       pushRes = { sent: false, channels: [], failed: [], error: error.message };
     }
-    const metaPath = join(rec.dir, 'meta.json');
-    const latest = readJson(metaPath) ?? rec.meta;
+    if (pushRes.alreadyDelivered) return { pushRes, meta: latest };
     const meta = {
       ...latest,
       pushed: Boolean(latest.pushed || pushRes.sent),
@@ -781,12 +653,24 @@ export class DailyReviewService {
     return { pushRes, meta };
   }
 
-  async testCli(overridePath = '') {
+  /** 当天复盘进入异步处理后，交付前须再次核对同一批已核验行情。 */
+  #assertCurrentMarketEvidence(snapshot) {
+    const evidence = snapshot?.marketEvidence;
+    const holidays = [...new Set(parseHolidays(this.store.settings().holidays))].sort();
+    if (!evidence?.histories?.sh000001 || JSON.stringify(evidence.holidays) !== JSON.stringify(holidays) ||
+        Object.entries(evidence.histories).some(([symbol, version]) =>
+          !version || reportHistoryVersion(this.store.readMarketHistory(symbol)) !== version)) {
+      throw new AppError('复盘所用日 K 已更新、失效或缺少版本凭证，请重新生成复盘', { status: 409, code: 'review_market_changed' });
+    }
+  }
+
+  /** 测试未保存的 AI 设置，沿用保存接口的端点和密钥规则。 */
+  async testAi(input = {}) {
     this.#lifetime.signal.throwIfAborted();
-    const cfg = this.store.settings({ strict: true }).dailyReview;
-    if (overridePath === '' && cfg.cliPathError) throw new AppError(cfg.cliPathError, { status: 400, code: 'cli_invalid' });
-    const cliPath = validateAgyCliPath(overridePath === '' ? cfg.cliPath : overridePath);
-    return await this.cliProber(cliPath, undefined, { signal: this.#lifetime.signal });
+    const settings = this.store.settings({ strict: true });
+    const draft = input.llm == null ? {} : record(input.llm, '大模型配置');
+    const config = resolveAiEndpointConfig(draft, settings.llm, input.model ?? settings.dailyReview.model);
+    return await probeDailyReviewAi({ config, signal: this.#lifetime.signal, fetchImpl: this.aiFetch });
   }
 
   #resolveDate(date) {
@@ -815,7 +699,10 @@ export class DailyReviewService {
     if (date < today) {
       const report = readReviewRecord(this.reviewsDir, date);
       const snapshot = report?.meta && readJson(join(report.dir, 'snapshot.json'));
-      if (snapshot?.schemaVersion === SNAPSHOT_VERSION && snapshot.reviewDate === date && snapshot.market?.finalized) return snapshot;
+      if (Number.isInteger(snapshot?.schemaVersion) && snapshot.schemaVersion >= 4 && snapshot.schemaVersion <= SNAPSHOT_VERSION &&
+          snapshot.reviewDate === date && snapshot.market?.finalized) {
+        return { ...snapshot, schemaVersion: SNAPSHOT_VERSION, newsContext: snapshot.newsContext ?? NO_NEWS };
+      }
       throw new AppError('该日期没有已核验的复盘快照，无法重建当时的行情和持仓', { status: 409, code: 'review_snapshot_missing' });
     }
     if (date !== today || latestCompletedTradingDate(now, parseHolidays(settings.holidays)) !== today) {
@@ -846,7 +733,7 @@ export class DailyReviewService {
           let prior;
           try { prior = readFileSync(this.lockFile, 'utf8'); }
           catch (readError) { if (readError.code !== 'ENOENT') throw readError; }
-          if (attempt === 0 && !isProcessAlive(Number(tryParseJson(prior)?.pid))) {
+          if (attempt === 0 && !isProcessAlive(readLockPid(prior))) {
             if (prior !== undefined) removeIfUnchanged(prior);
             continue;
           }
@@ -895,10 +782,10 @@ export class DailyReviewService {
     }
   }
 
-  async #execute({ reviewDate, trigger = 'manual', skipScan = false, push }, cfg, historical) {
+  async #execute({ reviewDate, trigger = 'manual', skipScan = false, push }, cfg, config, historical) {
     const signal = this.#lifetime.signal;
     const shouldPush = push !== undefined ? Boolean(push) : cfg.autoPush !== false;
-    const timeoutSeconds = cfg.timeoutSeconds || 180;
+    const timeoutSeconds = cfg.timeoutSeconds;
     const dayDir = join(this.reviewsDir, reviewDate);
     const version = randomUUID();
     const dir = join(dayDir, 'runs', version);
@@ -936,35 +823,19 @@ export class DailyReviewService {
         throw new AppError(`缺少 ${reviewDate} 已核验的大盘收盘行情，复盘已暂停${reason ? `（${reason}）` : ''}`,
           { status: 409, code: 'review_market_unavailable' });
       }
+      const includeExactAmounts = cfg.includeExactAmounts === true;
+      if (!historical) snapshot = { ...snapshot, newsContext: await this.#collectNewsContext(reviewDate, signal) };
+      signal.throwIfAborted();
+      if (!historical) this.#assertCurrentMarketEvidence(snapshot);
       mkdirSync(dir, { recursive: true });
       writeJsonAtomic(join(dir, 'snapshot.json'), snapshot);
-
-      // 携带上一交易日复盘（供连续复盘对照）
-      const previous = readReviewCatalog(this.reviewsDir).records.find(record => record.reviewDate < reviewDate && record.meta);
-      let hasPrevReview = false;
-      if (previous) {
-        try {
-          copyFileSync(previous.reviewPath, join(dir, 'prev_review.md'));
-          hasPrevReview = true;
-        } catch {}
-      }
-
-      const schemaPath = join(dir, 'schema.json');
-      writeFileSync(schemaPath, JSON.stringify(REVIEW_SCHEMA), 'utf8');
-      const prompt = buildReviewPrompt({ reviewDate, hasPrevReview, allowWebSearch: cfg.allowWebSearch !== false });
-
-      const result = await this.cliRunner({
-        cliPath: validateAgyCliPath(cfg.cliPath),
-        cwd: dir,
-        schemaPath,
-        prompt,
-        model: cfg.model || '',
-        effort: cfg.effort || 'medium',
-        timeoutSeconds,
-        signal
+      const result = await this.reviewGenerator({
+        config, snapshot, includeExactAmounts,
+        previousReview: includeExactAmounts ? this.#previousReviewMarkdown(reviewDate, config.apiKey) : '',
+        timeoutSeconds, signal, fetchImpl: this.aiFetch
       });
       signal.throwIfAborted();
-      if (!isValidReviewPayload(result)) throw new Error('CLI 未返回完整复盘内容');
+      if (!historical) this.#assertCurrentMarketEvidence(snapshot);
 
       writeFileSync(reviewPath, `${result.markdown}\n`, 'utf8');
       const finishedMs = this.now();
@@ -975,9 +846,8 @@ export class DailyReviewService {
         startedAt,
         finishedAt: new Date(finishedMs).toISOString(),
         durationMs: Math.max(0, finishedMs - startedMs),
-        cliPath: cfg.cliPath || 'agy',
-        model: cfg.model || '',
-        allowWebSearch: cfg.allowWebSearch !== false,
+        model: config.effectiveModel,
+        amountsRedacted: !includeExactAmounts,
         title: result.title,
         brief: result.brief,
         scanSummary,
@@ -992,7 +862,9 @@ export class DailyReviewService {
       published = true;
       writeJsonAtomic(attemptPath, { ...attempt, status: 'done', finishedAt: meta.finishedAt });
       const record = { reviewDate, dir, reviewPath, reportVersion: version, meta, markdown: result.markdown };
-      if (shouldPush && this.notifier?.sendDailyReview) record.meta = (await this.#pushReport(record)).meta;
+      if (shouldPush && this.notifier?.sendDailyReview) {
+        record.meta = (await this.#pushReport(record, historical ? null : snapshot)).meta;
+      }
       return record;
     } catch (error) {
       if (published) throw error;
@@ -1005,14 +877,43 @@ export class DailyReviewService {
         startedAt,
         finishedAt: new Date(finishedMs).toISOString(),
         durationMs: Math.max(0, finishedMs - startedMs),
-        cliPath: cfg.cliPath || 'agy',
-        model: cfg.model || '',
+        model: config.effectiveModel,
         pushed: false,
         pushError: '',
-        error: error?.message || String(error)
+        error: sanitizeErrorMessage(error?.message || error, config.apiKey)
       };
       writeJsonAtomic(attemptPath, failMeta);
-      throw error;
+      if (failMeta.error === error?.message) throw error;
+      throw new AppError(failMeta.error, { status: error?.status ?? 500, code: error?.code ?? 'review_failed' });
+    }
+  }
+
+  /** 上一份正文仅在用户允许精确上下文的请求中读取。 */
+  #previousReviewMarkdown(reviewDate, apiKey) {
+    try {
+      const previous = readReviewCatalog(this.reviewsDir).records.find(record => record.reviewDate < reviewDate && record.meta);
+      if (!previous) return '';
+      const markdown = readReviewBody(previous.reviewPath, true)?.markdown ?? '';
+      return sanitizeErrorMessage(markdown, apiKey).replaceAll(this.reviewsDir, '[本地归档]');
+    } catch {
+      return '';
+    }
+  }
+
+  /** 给可选新闻提供器独立的时间预算。提供器忽略取消时复盘仍可继续。 */
+  async #collectNewsContext(reviewDate, signal) {
+    const newsSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+    const stop = Promise.withResolvers();
+    const onAbort = () => stop.resolve();
+    newsSignal.addEventListener('abort', onAbort, { once: true });
+    try {
+      newsSignal.throwIfAborted();
+      const news = await Promise.race([this.newsProvider.fetchNewsContext({ reviewDate, signal: newsSignal }), stop.promise]);
+      return sanitizeNewsContext(news ?? { status: 'unavailable', provider: this.newsProvider.id });
+    } catch {
+      return sanitizeNewsContext({ status: 'unavailable', provider: this.newsProvider.id });
+    } finally {
+      newsSignal.removeEventListener('abort', onAbort);
     }
   }
 }

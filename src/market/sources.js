@@ -1,5 +1,4 @@
 import { AppError, hasValidDailyVolume, hasValidOhlc, isBarDate, MARKET_VERIFICATION_REQUIRED } from '../input.js';
-import { isIntradayCloseTime } from '../intradayKlines.js';
 
 export const EM_HEADERS = {
   Referer: 'https://quote.eastmoney.com/',
@@ -95,27 +94,13 @@ function parseDailyRow([date, open, close, high, low, volume, event], scale, kee
   return hasValidOhlc(bar) ? bar : null;
 }
 
-/** 仅接受 A 股分钟结束时间，统一为上海时区的无偏移时间字符串。 */
-export function parseIntradayBarRow(row, period, scale = 1) {
-  if (!Array.isArray(row) || row.length < 5) return null;
-  const stamp = String(row[0] ?? '').trim().match(/^(\d{4})-?(\d{2})-?(\d{2})[ T]?(\d{2}):?(\d{2})(?::?00)?$/);
-  if (!stamp) return null;
-  const [, y, m, d, hour, minute] = stamp;
-  const time = `${hour}:${minute}`;
-  const bar = parseDailyRow([`${y}-${m}-${d}`, ...row.slice(1, 6)], scale);
-  return bar && isIntradayCloseTime(time, period) ? { ...bar, ts: `${bar.date} ${time}`, time } : null;
-}
-
 /** 不接受截去坏行后的价格序列。重复时间也交由下一来源重试。 */
-function parseSeries(rows, period, limit, scale = 1, keepExRightDate = false) {
+function parseSeries(rows, limit, scale = 1, keepExRightDate = false) {
   if (!Array.isArray(rows) || !rows.length) return [];
-  const parsed = rows.map(row => Array.isArray(row)
-    ? period ? parseIntradayBarRow(row, period, scale) : parseDailyRow(row, scale, keepExRightDate)
-    : null);
-  if (parsed.some(bar => !bar || (!period && !hasValidDailyVolume(bar)))) return [];
-  const key = period ? 'ts' : 'date';
-  if (new Set(parsed.map(bar => bar[key])).size !== parsed.length) return [];
-  return parsed.sort((a, b) => a[key].localeCompare(b[key])).slice(-limit);
+  const parsed = rows.map(row => Array.isArray(row) ? parseDailyRow(row, scale, keepExRightDate) : null);
+  if (parsed.some(bar => !bar || !hasValidDailyVolume(bar))) return [];
+  if (new Set(parsed.map(bar => bar.date)).size !== parsed.length) return [];
+  return parsed.sort((a, b) => a.date.localeCompare(b.date)).slice(-limit);
 }
 
 async function get(context, url, headers, parse) {
@@ -125,17 +110,16 @@ async function get(context, url, headers, parse) {
 const tencent = (endpoint, dailyRoute = 'fqkline/get') => ({
   id: 'tencent',
   supportsHistoricalThrough: true,
-  async bars(context, { tencentCode }, { period, mode, limit, adjustedDates, through = '' }) {
+  async bars(context, { tencentCode }, { mode, limit, adjustedDates, through = '' }) {
     // 日线接口要求保留复权参数的槽位，不复权时提交空值。
-    const route = period ? `kline/mkline?param=${tencentCode},${period},,${limit}`
-      : `${dailyRoute}?param=${tencentCode},day,,${through},${limit},${mode === 'qfq' ? 'qfq' : ''}`;
+    const route = `${dailyRoute}?param=${tencentCode},day,,${through},${limit},${mode === 'qfq' ? 'qfq' : ''}`;
     const data = await get(context, `${endpoint}/${route}`, QQ_HEADERS);
     if (data?.code !== 0) return [];
     const node = data?.data?.[tencentCode];
     // 隐式 day 回退不能覆盖重叠交易日已有的复权证据。
     const fallback = Array.isArray(node?.day) && !node.day.some(row => adjustedDates?.has(row?.[0])) ? node.day : undefined;
-    const rows = period ? node?.[period] : mode === 'qfq' ? node?.qfqday ?? fallback : node?.day;
-    const bars = parseSeries(rows, period, limit, 1, mode === 'qfq' && Array.isArray(node?.qfqday));
+    const rows = mode === 'qfq' ? node?.qfqday ?? fallback : node?.day;
+    const bars = parseSeries(rows, limit, 1, mode === 'qfq' && Array.isArray(node?.qfqday));
     return !through || bars.at(-1)?.date === through ? bars : [];
   }
 });
@@ -143,37 +127,37 @@ const tencent = (endpoint, dailyRoute = 'fqkline/get') => ({
 const eastmoney = {
   id: 'eastmoney',
   supportsHistoricalThrough: true,
-  async bars(context, { secid }, { period, mode, limit, through }) {
+  async bars(context, { secid }, { mode, limit, through }) {
     if (!secid) return [];
     const end = through?.replaceAll('-', '') ?? '20500101';
-    const data = await get(context, `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=${period ? Number(period.slice(1)) : 101}&fqt=${mode === 'qfq' ? 1 : 0}&lmt=${limit}&end=${end}`, EM_HEADERS);
+    const data = await get(context, `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=${mode === 'qfq' ? 1 : 0}&lmt=${limit}&end=${end}`, EM_HEADERS);
     const payload = data?.data;
     if (!matchesEastmoneySecurity(payload, secid) || !Array.isArray(payload.klines)) return [];
-    return parseSeries(payload.klines.map(line => typeof line === 'string' ? line.split(',') : null), period, limit);
+    return parseSeries(payload.klines.map(line => typeof line === 'string' ? line.split(',') : null), limit);
   }
 };
 
 const sina = {
   id: 'sina',
-  async bars(context, { tencentCode }, { period, mode, limit }) {
+  async bars(context, { tencentCode }, { mode, limit }) {
     if (mode === 'qfq' || tencentCode.startsWith('bj')) return [];
-    const data = await get(context, `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${tencentCode}&scale=${period ? Number(period.slice(1)) : 240}&ma=no&datalen=${limit}`, SINA_HEADERS);
+    const data = await get(context, `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${tencentCode}&scale=240&ma=no&datalen=${limit}`, SINA_HEADERS);
     const rows = Array.isArray(data) ? data.map(row => row && [row.day, row.open, row.close, row.high, row.low, row.volume]) : [];
-    return parseSeries(rows, period, limit, 100);
+    return parseSeries(rows, limit, 100);
   }
 };
 
 const sohu = {
   id: 'sohu',
-  async bars(context, { tencentCode, kind }, { period, mode, limit, day }) {
-    if (period || mode === 'qfq' || kind !== 'stock' || tencentCode.startsWith('bj')) return [];
+  async bars(context, { tencentCode, kind }, { mode, limit, day }) {
+    if (mode === 'qfq' || kind !== 'stock' || tencentCode.startsWith('bj')) return [];
     const start = new Date(Date.parse(day) - (limit * 2 + 45) * 86_400_000).toISOString().slice(0, 10).replaceAll('-', '');
     const code = 'cn_' + tencentCode.slice(2);
     const data = await get(context, `https://q.stock.sohu.com/hisHq?code=${code}&start=${start}&end=${day.replaceAll('-', '')}&stat=0&order=A&period=d&rt=json`, SINA_HEADERS,
       async res => JSON.parse(new TextDecoder('gbk').decode(await res.body())));
     const result = Array.isArray(data) && data.find(item => item?.status === 0 && item.code === code);
     const rows = result?.hq?.map(row => Array.isArray(row) ? [row[0], row[1], row[2], row[6], row[5], row[7]] : null);
-    return parseSeries(rows, null, limit);
+    return parseSeries(rows, limit);
   }
 };
 
@@ -181,7 +165,6 @@ const sohu = {
 const tencentFinance = tencent('https://proxy.finance.qq.com/ifzqgtimg/appstock/app', 'newfqkline/get');
 const tencentLegacy = tencent('https://ifzq.gtimg.cn/appstock/app');
 export const dailySources = [tencentFinance, tencent('https://web.ifzq.gtimg.cn/appstock/app'), tencentLegacy, eastmoney, sina, sohu];
-export const minuteSources = [tencentFinance, tencentLegacy, eastmoney, sina];
 
 /** 新浪仅提供有标的身份且带日期的报价，用于独立回退。 */
 export async function fetchSinaQuote(context, code, name) {

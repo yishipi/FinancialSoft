@@ -1,5 +1,4 @@
 import { hasValidDailyVolume, hasValidOhlc, isBarDate, MARKET_VERIFICATION_REQUIRED } from '../input.js';
-import { isIntradayCloseTime } from '../intradayKlines.js';
 
 /** 将 Python 行情网关批量报价条目转换为 Node 侧标准报价对象。 */
 export function normalizeGatewayQuote(item) {
@@ -45,8 +44,8 @@ export function createGatewayDailySources(client) {
     id: vendor,
     via: 'gateway',
     supportsHistoricalThrough: true,
-    async bars(_context, symbol, { period, mode, limit, through }) {
-      if (period || !supports(symbol, mode) || client.isCircuitOpen()) return [];
+    async bars(_context, symbol, { mode, limit, through }) {
+      if (!supports(symbol, mode) || client.isCircuitOpen()) return [];
       try {
         const res = await client.dailyKline(symbol.tencentCode, { mode, limit, provider: vendor, through });
         if (res.tencentCode !== symbol.tencentCode || res.mode !== mode || res.upstreamVendor !== vendor) return [];
@@ -65,29 +64,6 @@ export function createGatewayDailySources(client) {
     makeSource('eastmoney', (symbol, mode) => !(symbol.kind === 'index' && mode === 'qfq')),
     makeSource('sohu', (symbol, mode) => mode === 'raw' && symbol.kind === 'stock' && shenzhenOrShanghai(symbol))
   ];
-}
-
-/** 为分钟行情归档提供与 Node 收盘栅格一致的候选源。 */
-export function createGatewayMinuteSources(client) {
-  if (!client) return [];
-  const periodMap = { m15: '15m', m30: '30m', m60: '60m' };
-  return ['eastmoney', 'sina'].map(vendor => ({
-    id: vendor,
-    via: 'gateway',
-    async bars(_context, symbol, { period, limit }) {
-      const mapped = periodMap[period];
-      if (!mapped || client.isCircuitOpen() || (vendor === 'sina' && symbol.market === 'BJ')) return [];
-      try {
-        const res = await client.intradayKline(symbol.tencentCode, { period: mapped, limit, provider: vendor });
-        if (res.tencentCode !== symbol.tencentCode || res.period !== mapped || res.upstreamVendor !== vendor) return [];
-        return validSeries(res.bars, 'ts', bar => isBarDate(bar.date) && isIntradayCloseTime(bar.time, period) &&
-          bar.ts === `${bar.date} ${bar.time}` && hasValidDailyVolume(bar));
-      } catch (error) {
-        if (error?.code === MARKET_VERIFICATION_REQUIRED) throw error;
-        return [];
-      }
-    }
-  }));
 }
 
 function validSeries(bars, key, validate) {

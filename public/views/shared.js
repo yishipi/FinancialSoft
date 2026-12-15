@@ -1,23 +1,52 @@
 import { esc, fmtPrice } from '../format.js';
 
-/** 自选、看板和持仓弹窗采用同一套吊灯状态与估算口径。 */
-export function renderChandelierRisk(item, signal) {
+/** 自选、看板和持仓弹窗只显示服务端已核验的吊灯保护价。 */
+export function renderChandelierRisk(item, signal, { offline = false } = {}) {
   if (item?.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend') return '';
-  const stop = signal?.levels?.chandelierStop;
-  const stage = item.stopStage === 'needs_review' ? 'needs_review' : stop?.status ?? item.stopStage;
-  const hasActiveStop = stop?.status === 'active' || (!stop && ['init', 'breakeven', 'chandelier'].includes(stage));
-  if ((item.peakNeedsReview && !hasActiveStop) || stage === 'needs_review' || stage === 'paused_review') {
-    return '<div class="hint down"><strong>吊灯保护已暂停</strong> · 更新持仓时确认当前基准后恢复</div>';
+  const protection = item.chandelierProtection;
+  if (offline || !protection || protection.status === 'unavailable') {
+    const reason = offline ? OFFLINE_QUOTE_REASON : protection?.reason || '等待行情核验';
+    return '<div class="hint down"><strong>吊灯保护已暂停</strong> · ' + esc(reason) + '</div>';
   }
-  const price = stop?.stopEffectivePrice ?? item.stopEffectivePrice;
-  if (stage === 'pending_init' || !(price > 0)) return '<div class="hint">吊灯保护待初始化 · 等待已核验定稿日 K</div>';
-  const label = { init: '初始止损', breakeven: '成本保护', chandelier: '吊灯止盈' }[stop?.stopStage ?? item.stopStage] ?? '吊灯保护';
+  if (protection.status === 'pending_init') return '<div class="hint">吊灯保护待初始化 · 等待已核验定稿日 K</div>';
+  const stop = signal?.levels?.chandelierStop;
+  const price = protection.stopEffectivePrice;
+  const label = { init: '初始止损', breakeven: '成本保护', chandelier: '吊灯止盈' }[protection.stopStage] ?? '吊灯保护';
   const estimated = stop?.estimatedNote || (item.holdingShares > 0 ? '按默认费率估算' : '未填股数，暂未计入最低佣金');
   return '<div class="hint"><strong>' + label + ' ' + fmtPrice(price) + '</strong> · ' + esc(estimated) +
     (stop?.gapDetectedAt ? ' · ' + esc(stop.gapReason || '日 K 缺行') + '，暂不推进' : '') + '</div>';
 }
 
 export const OFFLINE_QUOTE_REASON = '本机服务离线，实时行情已暂停';
+
+/** 持仓策略迁移由用户确认，或在回测后绑定新策略。 */
+export function renderStrategyMigrationNotice(item, strategyLabel, offline) {
+  if (item.positionStatus !== 'holding' || !item.legacyStrategyMigrated) return '';
+  const label = strategyLabel(item.legacyStrategyMigrated);
+  return `<div class="pos-banner sell mt-4">
+    <strong>原策略 ${esc(label)} 已下线</strong>
+    <div>当前跟随全局策略。可确认使用当前策略，或回测后改绑 ATR 吊灯等策略。</div>
+    <div class="actions mt-4">
+      <button type="button" class="small" data-ack-migration="${esc(item.id)}" ${offline ? 'disabled' : ''}>确认使用当前策略</button>
+      <button type="button" class="small" data-review-migration="${esc(item.id)}">去回测改绑</button>
+    </div>
+  </div>`;
+}
+
+/** 看板和自选的迁移确认都提交当前账本版本。 */
+export function bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction }) {
+  workspace.querySelectorAll('[data-ack-migration]').forEach(button => {
+    button.onclick = () => {
+      const item = watchlist.find(watch => watch.id === button.dataset.ackMigration);
+      if (!item) return;
+      return runAction('acknowledgeStrategyMigration', { id: item.id, decisionRevision: item.decisionRevision },
+        '已确认使用当前策略', { button, busyText: '确认中…' });
+    };
+  });
+  workspace.querySelectorAll('[data-review-migration]').forEach(button => {
+    button.onclick = () => openBacktest(watchlist.find(watch => watch.id === button.dataset.reviewMigration), { autoRun: false });
+  });
+}
 
 /** 吊灯退出独立于大盘评分，仍服从离线和该标的自己的暂停状态。 */
 export function watchSignalPauseReason(item, signal, { scanner, offline, marketPause = scanner.marketDataError || scanner.marketDecisionError }) {
@@ -44,7 +73,6 @@ export const GLOSSARY = {
   rsrs: 'RSRS 阻力支撑强度：对比一段时间内最高价与最低价的斜率，用来衡量买方托底和卖方抛压哪边更强。右偏标准分 > 0.7 偏强（突破买），< -0.65 偏弱（离场）。',
   rBreaker: 'R-Breaker 日内六价位：按昨日高低收算出的 6 条日内关键价位线（突破/观察/反转），用于在盘中判断追涨突破点或冲高回落的做T卖点。',
   dualThrust: 'Dual Thrust 波动通道：根据前 5 个交易日振幅算出的上下轨区间。向上突破上轨代表动能走强，跌破下轨代表趋势转弱，本软件已加入均线过滤以减少假突破。',
-  vwapZ: 'VWAP 分时偏离 Z-Score：VWAP 是当日成交量加权平均价（全天资金的平均成本）。Z 值衡量现价偏离均价线的程度：负太多说明盘中超跌、正太多说明偏离过远。',
   overnight: '隔夜 vs 日内拆分：把涨跌幅拆成「开盘跳空（隔夜）」和「盘中走势（日内）」。低开高走通常是承接强（弱转强），高开低走则警惕冲高回落风险。',
   kalman: '卡尔曼滤波趋势：给带噪音的股价曲线做「平滑去噪」，算出更干净的每日趋势速度（%/日）。速度为正且加速说明趋势向上，转负说明上行动能衰减。',
   dtw: 'DTW 历史相似形态：在历史 K 线里自动翻找与最近一段走势最像的几个片段，统计历史上相似走势出现后 1日/3日/5日 的上涨概率和平均收益。',
@@ -63,15 +91,9 @@ export const GLOSSARY = {
   inSampleBest: '样本内最优：系统严格只用前 70% 历史数据（结合夏普、超额收益与回撤）选出的冠军算法，绝不偷看后 30% 行情，避免「事后诸葛亮」过拟合。',
   scorecard: 'Signal Scorecard 事后验准：把过去发出过的买卖信号自动对照之后真实走出的 1/3/5 个交易日收盘价，统计买入后是否真涨、卖出后是否真避开了下跌。',
   avgEdge: '平均正向有效幅度：买入信号取后续实际涨跌幅，卖出信号取反向幅度（跌越多代表避坑越成功），汇总衡量历史信号平均每条带来的正向价值。',
-  // 8 套日线策略通俗说明（用于对比矩阵表头与悬停提示）
-  'strat:market_vp_trend': '大盘量价闸门 + 个股量价共振：等日 K 定稿后，判断大盘和个股量价。大盘空头暂停开新仓，震荡时新仓最多使用六成可用资金。',
+  // 日线回测策略通俗说明（用于对比矩阵表头与悬停提示）
   'strat:vp_mean_reversion': '量价确认均值回归：大盘未放量破位时，专等个股超跌后出现「缩量地量企稳」「放量长下影探底」或「资金 OBV 底背离」才低吸，并配 7 天时间止损防接飞刀。',
   'strat:asymmetric_reentry': '宽卖严买 + 卖后回接 V3：针对 A 股高波动设计——买点严格筛选，涨多了果断先卖一半落袋防坐过山车；卖出后自动盯着低位折价接回或突破纠错买回。',
-  'strat:adaptive_short': 'HMM 自适应短线组合 V2：自动识别上涨/震荡/下跌三种市况：上涨期顺势追强，震荡期只在年线/60日线上低吸，下跌期严格空仓，配移动止盈与止损冷却。',
-  'strat:rsrs': 'RSRS 右偏修正斜率：经典量化择时模型，用每日高低价回归斜率衡量市场承接力度；阻力弱、支撑强时买入，承接转弱时果断离场。',
-  'strat:dual_thrust': 'Dual Thrust T+1 改良版：根据前 5 天波动区间画出上下突破轨道，叠加 20 日均线过滤假突破并屏蔽单日暴涨追高，专门为 A 股 T+1 降低无效换手。',
-  'strat:kalman_dtw': '卡尔曼滤波 + DTW 形态：先用卡尔曼滤波滤掉价格毛刺确认上升斜率，再比对历史最相似的 K 线形态，只有未来 3 日历史胜率占优时才出手。',
-  'strat:mean_reversion': '布林/RSI 短线均值回归：经典的「跌过头就反弹」策略——股价跌破布林带下轨且 RSI 严重超卖时分批抢反弹，回到中上轨或触及止损线离场。',
   'strat:atr_vol_trend': 'ATR 波动率定仓 + 吊灯止盈：按标的板块自动匹配风格基准大盘闸门（叠加沪指暴跌兜底），用 20 日实现波动率动态控制仓位，入场后以精准含费成本保护线与单调吊灯追踪止盈护航。',
   minCommission: '最低佣金（元）：券商单笔成交佣金下限，A股出厂默认 5 元；若您的账户开通了「免五」可设为 0 元。小资金交易时，最低佣金会显著抬高保本线。',
   volTargeting: '波动率目标定仓（Volatility Targeting）：近 20 日年化波动率越高、单笔建仓比例越低，反过来低波标的仓位更高，防止高波动品种单次大幅回撤。',
@@ -79,22 +101,12 @@ export const GLOSSARY = {
   chandelierExit: '吊灯移动止盈（Chandelier Exit）：浮盈充分展开后，以建仓后真实最高价减去 2.2 倍当前 ATR 作为追踪保护线，且在同一核验历史内只上移不下移。',
   styleBenchmark: '风格分基准大盘闸门（专供第 9 套）：沪深主板看沪深300、创业板看创业板指、科创板看科创50（不可用时自动回退中证1000）、中小盘看中证1000，并保留沪指放量暴跌熔断兜底。',
   etfRotation: '18 只 ETF 极简轮动（Top 1 · 5 日调仓）：每 5 个交易日从 18 只主线 ETF 中按 20 日平滑动量（斜率×R²）选出最强 1 只持有；上证大盘转空或全池走势不达标时清仓转现金，数据缺失时暂停选优不误平已有持仓。',
-  'strat:mtf_asymmetric_reentry': '多周期宽卖严买：用日线筛选方向，在分钟线上寻找离场和卖后重新买入的位置。',
-  'strat:mtf_tail_momentum': '尾盘动量：关注临近收盘时仍有量价支持的强势走势，在趋势转弱时退出。',
-  'strat:mtf_vwap_t0': '分时均价回归：比较价格和当日成交均价，寻找偏离后的回归机会。成交遵守标的回转交易规则。',
-  'strat:mtf_breakout': '多周期突破：先看日线趋势，再用分钟 K 线的突破和成交量确认进场。'
 };
 
-/** 9 套日K策略在横向矩阵表头中的紧凑简称（按后端 BACKTEST_STRATEGIES 顺序）。 */
+/** 日 K 策略在矩阵中的简称（按后端 BACKTEST_STRATEGIES 顺序）。 */
 export const STRATEGY_SHORT_NAMES = {
-  market_vp_trend: '大盘量价共振',
   vp_mean_reversion: '量价均值回归',
   asymmetric_reentry: '宽卖严买 V3',
-  adaptive_short: 'HMM 短线 V2',
-  rsrs: 'RSRS 斜率',
-  dual_thrust: 'Dual Thrust',
-  kalman_dtw: '卡尔曼 + DTW',
-  mean_reversion: '布林/RSI 回归',
   atr_vol_trend: 'ATR 波动吊灯'
 };
 
@@ -242,7 +254,7 @@ export function summarizePortfolio(watchlist = [], resolveQuote = () => null) {
 }
 
 /** 根据真实暂停/异常根因映射精准快捷处理动作（不放无效万能按钮）。 */
-export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offline, minutePricesEnabled = false } = {}) {
+export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offline } = {}) {
   if (!item?.enabled || offline || pausedReason === OFFLINE_QUOTE_REASON) return null;
   const reason = String(pausedReason || '');
   if (item.positionStatus === 'holding' && (item.stopStage === 'needs_review' || item.peakNeedsReview || item.valuationBasisPending)) {
@@ -255,9 +267,6 @@ export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offl
   if (reason === scanner?.marketDataError || reason === scanner?.marketDecisionError ||
       /^(?:大盘|无法核验当日大盘)|请重新扫盘/.test(reason)) {
     return { type: 'scan_market', label: '重新扫盘' };
-  }
-  if (/分钟.*(?:归档|口径|缺少|缺行)|分钟.*K.*未核验/.test(reason)) {
-    return minutePricesEnabled ? { type: 'rebuild', label: '去重建K线' } : { type: 'inspect', label: '查看回测诊断' };
   }
   if (/两家独立行情源|双源核验|定稿日\s*K|报价已过期|请重新扫描|尚未采集|无法核验当日|成交证据冲突|日\s*K\s*缺行/.test(reason)) {
     return { type: 'rescan', label: '重新核验' };
@@ -272,9 +281,9 @@ export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offl
 export function runPauseQuickAction(type, item, button, { openPositionDialog, openBacktest, promptMarketVerification, runAction }) {
   if (type === 'confirm_basis') return openPositionDialog(item, 'holding', null, { focusBasis: true });
   if (type === 'verify') return promptMarketVerification();
-  if (type === 'scan_market') return runAction('/api/scan/now', {}, '全量扫盘完成', { button, busyText: '扫盘中…' });
-  if (type === 'rescan') return runAction('/api/scan/target', { id: item.id }, '单标重新核验完成', { button, busyText: '核验中…' });
-  if (type === 'rebuild' || type === 'inspect') return openBacktest(item, { autoRun: false, focusRebuild: type === 'rebuild' });
+  if (type === 'scan_market') return runAction('scanNow', {}, '全量扫盘完成', { button, busyText: '扫盘中…' });
+  if (type === 'rescan') return runAction('scanTarget', { id: item.id }, '单标重新核验完成', { button, busyText: '核验中…' });
+  if (type === 'inspect') return openBacktest(item, { autoRun: false });
 }
 
 /** 零依赖、100% XSS 免疫的安全 Markdown 渲染器（零原始 HTML、零内联样式）。 */

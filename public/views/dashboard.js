@@ -1,7 +1,7 @@
 import { channelLabel, esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import {
-  currentWatchSignal, infoTip, OFFLINE_QUOTE_REASON, referenceQuoteForDisplay,
-  renderChandelierRisk, renderDimBars, renderPositionBadge, renderSafeMarkdown,
+  bindStrategyMigrationActions, currentWatchSignal, infoTip, OFFLINE_QUOTE_REASON, referenceQuoteForDisplay,
+  renderChandelierRisk, renderDimBars, renderPositionBadge, renderSafeMarkdown, renderStrategyMigrationNotice,
   resolvePauseQuickAction, runPauseQuickAction, summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
 
@@ -21,7 +21,7 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
     const paused = watchSignalPauseReason(item, latestSignals[item.secid], { scanner, offline: state.offline, marketPause });
     const sig = paused ? null : currentWatchSignal(item, latestSignals[item.secid]);
     const quote = referenceQuoteForDisplay(item, latestSignals[item.secid], { scanner, offline: state.offline });
-    const quickAction = resolvePauseQuickAction(item, paused, { scanner, offline: state.offline, minutePricesEnabled: state.data.minutePricesEnabled });
+    const quickAction = resolvePauseQuickAction(item, paused, { scanner, offline: state.offline });
     return { item, sig, paused, quote, quickAction };
   });
   const quotesById = new Map(targetSignals.map(({ item, quote }) => [item.id, quote]));
@@ -94,22 +94,24 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
     <section class="section" id="daily-review-section">
       <div class="section-header">
         <div>
-          <h2>AI 盘后复盘（本地 <code>agy</code> CLI 独立归档）</h2>
-          <p>${settings.dailyReview?.enabled ? `已启用交易日 ${esc(settings.dailyReview.scheduleTime || '15:30')} 自动全量扫盘并复盘推送` : '可在「系统与通知设置」开启交易日 15:30 自动复盘推送，或随时点击右侧按钮手动触发'}${drSummary.reviewsDir ? ` · 本地目录：<code>${esc(drSummary.reviewsDir)}</code>` : ''}</p>
+          <h2>AI 盘后复盘（本地归档）</h2>
+          <p>${drSummary.aiConfigured === false ? '尚未配置 AI API，请先在系统设置填写接口地址、模型与 API Key。'
+            : settings.dailyReview?.enabled ? `已启用交易日 ${esc(settings.dailyReview.scheduleTime || '15:30')} 自动复盘`
+              : '交易日 15:05 后可手动生成复盘'}${drSummary.reviewsDir ? ` · 本地目录：<code>${esc(drSummary.reviewsDir)}</code>` : ''}</p>
         </div>
         <div class="actions">
           ${drSummary.dates?.length ? `
             <select id="daily-review-date" class="inline-select" aria-label="选择历史复盘日期">
               ${drSummary.dates.map(d => `<option value="${esc(d)}" ${d === selectedReviewDate ? 'selected' : ''}>${esc(d)}</option>`).join('')}
             </select>` : ''}
-          <button type="button" class="small primary" id="btn-run-daily-review" ${drSummary.running || drSummary.archiveError || unreadableReviewDates.includes(drSummary.today) || state.offline ? 'disabled' : ''}>${drSummary.running ? `复盘中 (${esc(drSummary.runningDate || '')})…` : todayDone ? '重新生成今日复盘' : '立即生成今日复盘'}</button>
+          ${drSummary.aiConfigured === false ? '' : `<button type="button" class="small primary" id="btn-run-daily-review" ${drSummary.running || drSummary.archiveError || unreadableReviewDates.includes(drSummary.today) || state.offline ? 'disabled' : ''}>${drSummary.running ? `复盘中 (${esc(drSummary.runningDate || '')})…` : todayDone ? '重新生成今日复盘' : '立即生成今日复盘'}</button>`}
           ${displayMeta?.brief ? `<button type="button" class="small" id="btn-push-daily-review" ${state.offline || drSummary.runningDate === selectedReviewDate ? 'disabled' : ''}>推送简报</button>` : ''}
         </div>
       </div>
       <div class="section-body">
         ${drSummary.archiveError ? `<div class="hint down" role="status">${esc(drSummary.archiveError)}</div>` : ''}
         ${unreadableReviewDates.length ? `<div class="hint down" role="status">有 ${unreadableReviewDates.length} 个日期的复盘归档无法读取，最近异常日期为 ${esc(unreadableReviewDates[0])}。</div>` : ''}
-        ${drSummary.running ? `<div class="hint">正在独立执行 ${esc(drSummary.runningDate || '今日')} 盘后复盘（先全量扫盘再调用本地 agy CLI），期间不影响正常看盘与回测…</div>` : ''}
+        ${drSummary.running ? `<div class="hint">正在生成 ${esc(drSummary.runningDate || '今日')} 盘后复盘…</div>` : ''}
         ${selectedReview?.bodyError ? `<div class="hint down" role="status">${esc(selectedReview.bodyError)}。${selectedReviewDate === drSummary.today ? '可重新生成今日复盘。' : ''}</div>` : ''}
         ${displayAttempt?.status === 'failed' ? `<div class="hint down">最近一次生成失败：${esc(displayAttempt.error)}${displayMeta ? '（当前仍可查看已归档版本）' : ''}</div>` : ''}
         ${displayMeta ? `
@@ -229,6 +231,7 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
                     ${item.preferredStrategy && item.preferredStrategy !== 'auto' ? `<span class="badge busy">${esc(strategyLabel(item.preferredStrategy))}</span>` : ''}
                     ${renderPositionBadge(item)}
                   </div>
+                  ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                 </td>
                 <td class="num ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">${quote ? `${fmtPrice(quote.price)}<br><small>${fmtPct(quote.pctChange)}</small>${quote.unverified ? '<br><span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}</td>
                 <td class="num">${sig?.dimensions.length ? `<strong>${sig.score}</strong><br><small class="muted">置信 ${sig.confidence}%</small>` : '--'}</td>
@@ -241,7 +244,7 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
                   ${quickAction ? `<div class="quick-fix-row"><button type="button" class="mini-btn" data-dash-fix="${esc(quickAction.type)}" data-dash-watch="${esc(item.id)}">${esc(quickAction.label)}</button></div>` : ''}
                 </td>
                 <td class="num">
-                  ${item.preferredStrategy === 'atr_vol_trend' ? renderChandelierRisk(item, sig) : !item.peakNeedsReview && sig?.levels?.trailingStopPrice ? `<strong class="down">移动止盈 ${fmtPrice(sig.levels.trailingStopPrice)}</strong><br>` : ''}
+                  ${item.preferredStrategy === 'atr_vol_trend' ? renderChandelierRisk(item, sig, { offline: state.offline }) : !item.peakNeedsReview && sig?.levels?.trailingStopPrice ? `<strong class="down">移动止盈 ${fmtPrice(sig.levels.trailingStopPrice)}</strong><br>` : ''}
                   ${sig?.levels ? `止损 ${fmtPrice(sig.levels.suggestedStopLoss)}<br>目标 ${fmtPrice(sig.levels.suggestedTakeProfit)}` : '--'}
                 </td>
                 <td>
@@ -254,13 +257,14 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
     </section>
   `;
 
+  bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   const loadReviewDate = async details => {
     if (!details.isConnected || !details.open || !selectedReviewDate || state.offline || loadedReview?.markdown) return;
     const key = `${selectedReviewDate}:${selectedReview.reportVersion}`;
     if (state.dailyReviewRequest?.key === key) return;
     const request = state.dailyReviewRequest = { key };
     try {
-      const res = await api(`/api/review/daily?date=${encodeURIComponent(selectedReviewDate)}`);
+      const res = await api.getDailyReview(selectedReviewDate);
       const current = document.getElementById('daily-review-details');
       if (state.dailyReviewRequest !== request || current?.dataset.detailId !== details.dataset.detailId ||
           current.dataset.version !== res?.review?.reportVersion) return;
@@ -290,23 +294,25 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
   if (runReviewBtn) {
     runReviewBtn.onclick = () => {
       if (todayDone && !confirm('是否重新生成今日盘后复盘？生成成功后会发布新版本。')) return;
-      return runAction('/api/review/daily/run', { force: todayDone }, res => res.message, { button: runReviewBtn, busyText: '启动中…' });
+      return runAction('runDailyReview', { force: todayDone }, res => res.message, { button: runReviewBtn, busyText: '启动中…' });
     };
   }
   const pushReviewBtn = document.getElementById('btn-push-daily-review');
   if (pushReviewBtn) {
-    pushReviewBtn.onclick = () => runAction('/api/review/daily/push', { date: selectedReviewDate }, res => res.error
-      ? { text: `复盘简报部分送达：${res.error}`, isError: true }
-      : `复盘简报已推送 (${res.channels.map(channelLabel).join(' / ')})`, { button: pushReviewBtn, busyText: '推送中…' });
+    pushReviewBtn.onclick = () => runAction('pushDailyReview', { date: selectedReviewDate }, res => {
+      if (res.alreadyDelivered) return '复盘简报已送达所有已启用通道';
+      if (res.error) return { text: `复盘简报部分送达：${res.error}`, isError: true };
+      return `复盘简报已推送 (${res.channels.map(channelLabel).join(' / ')})`;
+    }, { button: pushReviewBtn, busyText: '推送中…' });
   }
 
   const scanBtn = document.getElementById('btn-scan-now');
-  scanBtn.onclick = () => runAction('/api/scan/now', {}, '全量扫盘完成', { button: scanBtn, busyText: '扫盘中…' });
+  scanBtn.onclick = () => runAction('scanNow', {}, '全量扫盘完成', { button: scanBtn, busyText: '扫盘中…' });
   const toggleBtn = document.getElementById('btn-toggle-scan');
-  toggleBtn.onclick = () => runAction('/api/scan/toggle', { enabled: !scanner.enabled }, scanner.enabled ? '已暂停自动扫描' : '已恢复自动扫描', { button: toggleBtn });
+  toggleBtn.onclick = () => runAction('setScanEnabled', { enabled: !scanner.enabled }, scanner.enabled ? '已暂停自动扫描' : '已恢复自动扫描', { button: toggleBtn });
   document.getElementById('btn-dash-verification')?.addEventListener('click', promptMarketVerification);
   const summaryBtn = document.getElementById('btn-send-summary');
-  summaryBtn.onclick = () => runAction('/api/mail/summary', {}, res => {
+  summaryBtn.onclick = () => runAction('sendSummary', {}, res => {
     const issues = [
       ...(res?.failed || []),
       ...(res?.fallbackFailed || []),
@@ -316,7 +322,7 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
     return '即时汇总简报已推送';
   }, { button: summaryBtn, busyText: '推送中…' });
   const radarBtn = document.getElementById('btn-dash-radar');
-  radarBtn.onclick = () => runAction('/api/radar/scan', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
+  radarBtn.onclick = () => runAction('scanRadar', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
   document.getElementById('btn-go-radar').onclick = () => {
     state.backtestTab = 'rotation';
     navigate('backtest');

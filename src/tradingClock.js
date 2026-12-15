@@ -170,6 +170,15 @@ export function parseHolidays(raw) {
   return typeof raw === 'string' ? raw.split(/[\s,;，；]+/).map(date => date.trim()).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)) : [];
 }
 
+export const DEFAULT_REVIEW_TIME = '15:30';
+
+/** 自动复盘只在交易日完成收盘定稿后运行。 */
+export function reviewScheduleMinutes(value) {
+  if (typeof value !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value) || value < '15:05') return null;
+  const [hour, minute] = value.split(':').map(Number);
+  return hour * 60 + minute;
+}
+
 /** 折算北京时间的累计交易分钟，午休期间保持早盘累计值。 */
 export function elapsedTradingMinutes(minutesOfDay) {
   const morning = Math.max(0, Math.min(120, minutesOfDay - 570));
@@ -209,16 +218,6 @@ export function isQuoteTradePending(quote) {
   if (!Number.isFinite(quote?.quoteObservedAt)) return false;
   const { minutesOfDay } = getShanghaiTime(quote.quoteObservedAt);
   return (minutesOfDay >= 555 && minutesOfDay < 565) || (minutesOfDay >= 897 && minutesOfDay < 900);
-}
-
-/** 剔除当前尚未走完的分钟K（盘中时间戳 >= 当前分钟的未定型柱），避免把半成品价格固化入本地归档。 */
-export function filterCompletedIntradayBars(bars = [], nowMs = Date.now()) {
-  if (!Array.isArray(bars) || !bars.length) return [];
-  const t = getShanghaiTime(nowMs);
-  const hh = String(Math.floor(t.minutesOfDay / 60)).padStart(2, '0');
-  const mm = String(t.minutesOfDay % 60).padStart(2, '0');
-  const nowTs = `${t.dateStr} ${hh}:${mm}`;
-  return bars.filter(b => (b.ts || '') < nowTs);
 }
 
 /** 返回该次报价所属交易日之前的 K 线，供日内策略读取昨日数据。 */

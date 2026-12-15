@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "engine": "runBacktest",
+  "input": {"symbol":{"code":"600000","market":"SH","secid":"1.600000","tencentCode":"sh600000","kind":"stock"},"strategyId":"asymmetric_reentry","initialCapital":15000,"commissionRate":0.00025,"minCommission":0,"slippageRate":0,"stopLossPct":0.06,"preparedMarket":{"series":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000},{"date":"2026-01-14","open":9.3,"high":9.3,"low":9.3,"close":9.3,"volume":1000000},{"date":"2026-01-15","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000},{"date":"2026-01-16","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000},{"date":"2026-01-19","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000}],"factors":[{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000}],"subCloses":[10],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":50},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000}],"subCloses":[10,10],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":1},"kf":{"velocityPct":0.5},"rsi6":50},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000}],"subCloses":[10,10,11],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":50},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000}],"subCloses":[10,10,11,10.8],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":1},"kf":{"velocityPct":0.5},"rsi6":50},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":50},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1,9.09],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000},{"date":"2026-01-14","open":9.3,"high":9.3,"low":9.3,"close":9.3,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1,9.09,9.3],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000},{"date":"2026-01-14","open":9.3,"high":9.3,"low":9.3,"close":9.3,"volume":1000000},{"date":"2026-01-15","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1,9.09,9.3,9.4],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000},{"date":"2026-01-14","open":9.3,"high":9.3,"low":9.3,"close":9.3,"volume":1000000},{"date":"2026-01-15","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000},{"date":"2026-01-16","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1,9.09,9.3,9.4,9.4],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80},{"subBars":[{"date":"2026-01-05","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-06","open":10,"high":10,"low":10,"close":10,"volume":1000000},{"date":"2026-01-07","open":11,"high":11,"low":11,"close":11,"volume":1000000},{"date":"2026-01-08","open":10.8,"high":10.8,"low":10.8,"close":10.8,"volume":1000000},{"date":"2026-01-09","open":10.85,"high":10.85,"low":10.85,"close":10.85,"volume":1000000},{"date":"2026-01-12","open":10.1,"high":10.1,"low":10.1,"close":10.1,"volume":1000000},{"date":"2026-01-13","open":9.09,"high":9.09,"low":9.09,"close":9.09,"volume":1000000},{"date":"2026-01-14","open":9.3,"high":9.3,"low":9.3,"close":9.3,"volume":1000000},{"date":"2026-01-15","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000},{"date":"2026-01-16","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000},{"date":"2026-01-19","open":9.4,"high":9.4,"low":9.4,"close":9.4,"volume":1000000}],"subCloses":[10,10,11,10.8,10.85,10.1,9.09,9.3,9.4,9.4,9.4],"hmm":{"state":"trend_up"},"rsrs":{"rightSkewScore":0},"kf":{"velocityPct":0},"rsi6":80}],"benchmark":[1,1,1,1,1,1,1,1,1,1],"warmup":1}},
+  "expected": {
+    "strategyId": "asymmetric_reentry",
+    "returnPct": -13.52,
+    "totalFees": 12.59,
+    "tradeCount": 1,
+    "days": [
+      {
+        "date": "2026-01-06",
+        "equity": 15000,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 15000,
+        "shares": 0,
+        "action": "buy",
+        "pendingSide": "buy",
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-07",
+        "equity": 15000,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 15000,
+        "shares": 0,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-08",
+        "equity": 15000,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 15000,
+        "shares": 0,
+        "action": "buy",
+        "pendingSide": "buy",
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-09",
+        "equity": 14996.47375,
+        "benchmark": 15000,
+        "holding": true,
+        "cash": 891.4737499999992,
+        "shares": 1300,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-12",
+        "equity": 14021.47375,
+        "benchmark": 15000,
+        "holding": true,
+        "cash": 891.4737499999992,
+        "shares": 1300,
+        "action": "hold",
+        "pendingSide": "sell",
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-13",
+        "equity": 12708.47375,
+        "benchmark": 15000,
+        "holding": true,
+        "cash": 891.4737499999992,
+        "shares": 1300,
+        "action": "hold",
+        "pendingSide": "sell",
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-14",
+        "equity": 12972.406250000002,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 12972.406250000002,
+        "shares": 0,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-15",
+        "equity": 12972.406250000002,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 12972.406250000002,
+        "shares": 0,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-16",
+        "equity": 12972.406250000002,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 12972.406250000002,
+        "shares": 0,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      },
+      {
+        "date": "2026-01-19",
+        "equity": 12972.406250000002,
+        "benchmark": 15000,
+        "holding": false,
+        "cash": 12972.406250000002,
+        "shares": 0,
+        "action": "hold",
+        "pendingSide": null,
+        "chandelierStop": null,
+        "stage": null,
+        "corporateAction": null
+      }
+    ],
+    "executions": [
+      {
+        "date": "2026-01-09",
+        "side": "buy",
+        "price": 10.85,
+        "shares": 1300,
+        "fee": 3.52625,
+        "reason": "严买趋势共振：RSRS(1) + 卡尔曼(+0.5%)"
+      },
+      {
+        "date": "2026-01-14",
+        "side": "sell",
+        "price": 9.3,
+        "shares": 1300,
+        "fee": 9.0675,
+        "reason": "触发动态止损(-6.9%)（跌停顺延）"
+      }
+    ]
+  }
+}
