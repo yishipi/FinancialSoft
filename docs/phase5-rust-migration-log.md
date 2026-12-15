@@ -1,0 +1,99 @@
+# Phase 5 Rust 迁移进度与交接日志
+
+> **用途**：供不同 Agent（Codex / Antigravity / 其他模型）与人工开发者无缝接力，固定已验证基线、工具链路径、红线约束、影子验收状态与剩余批次清单。  
+> **配套规范**：[phase5-simplification-and-rust-migration-plan.md](phase5-simplification-and-rust-migration-plan.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)  
+> **目标路线**：路线 2（全量推进 Phase 5：`finsoft-market` 补全 → `finsoft-ai` 与盘后复盘 → 完整 `apps/server` 控制台与定时调度 → `apps/tauri-app` 全终端壳 → Windows 正式切换与回退演练，**Windows 生产账本切换放在最后**）。
+
+---
+
+## 一、运行环境与验证命令（交接必看）
+
+- **操作系统**：Windows x64（PowerShell 5.1）
+- **Node.js**：`v24.19.0`
+- **Rust 工具链**（Codex 安装于独立目录，未写入全局 PATH，调用前需注入环境变量）：
+  - `RUSTUP_HOME = C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust\rustup`
+  - `CARGO_HOME  = C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust\cargo`
+  - 版本：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1`
+  - ⚠️ 注意：位于 `%TEMP%`，勿触发系统临时目录清理；若迁移目录需同步更新此处记录。
+- **Git 仓库注意**：本机目录所有者为 `BUILTIN/Administrators`，执行 git 需带 `-c safe.directory='E:/100.个人/FinancialSoft'`（或全局添加 `safe.directory`）。
+
+### 标准验收命令
+```powershell
+# 1. Rust 全工作区测试（含全部 Node 对照 parity 测试）
+$base = 'C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust'
+$env:RUSTUP_HOME = "$base\rustup"
+$env:CARGO_HOME  = "$base\cargo"
+$env:PATH        = "$base\cargo\bin;$env:PATH"
+cargo test --workspace --locked
+
+# 2. 黄金夹具 & 交易所规则同步检查
+node scripts/export-golden-fixtures.js --check
+node scripts/sync-gateway-market-rules.js --check
+
+# 3. Node 全量测试
+npm test
+
+# 4. Python 行情网关测试
+services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
+```
+
+---
+
+## 二、不可妥协的工程红线（所有 Agent 必须遵守）
+
+1. **生产账本零污染**：正式切换前，Rust 服务端与运行时**只允许写入显式创建的隔离影子副本**（`is_shadow_copy()`、`sourceDomain = "rust-shadow"`），严禁直接写入生产 `finsoft.sqlite`。
+2. **以真实 Node 为对照基准**：每个新迁入的 Rust 业务模块/接口必须提供确定性测试，并与真实 Node 逻辑或黄金夹具逐字段核对，严禁删减既有回归测试以换取变绿。
+3. **上海时区硬锁定**：交易日历与盘中/收盘分界固定 `FixedOffset::east_opt(8 * 3600)`，严禁依赖宿主系统时区。
+4. **AI 出站安全底线**：盘后复盘默认走正向字段白名单脱敏（隐藏精确金额、股数、市值及历史未脱敏复盘）；错误日志与归档强制经凭据脱敏（`[REDACTED]`）；`baseUrl` 变更严禁复用旧 `apiKey`。
+5. **配置与单主账本锁**：写事务前重读校验 `config.json`（损坏则暂停写入）；Windows 目录锁与 Node 共用同名管道 `\\.\pipe\finsoft-<sha256>`，非 Windows 使用 `fs2` 互斥文件锁。
+
+---
+
+## 三、连续 5 交易日行情影子验收台账
+
+> 规则见 [phase5-market-shadow.md](phase5-market-shadow.md)：需连续 5 个交易日均完成**盘中 + 收盘**双窗口核对，且旧链路与 Rust 均具双源定稿证据。
+
+| 日期 | 盘中窗口 | 收盘窗口 | 状态 | 报告位置 |
+| --- | --- | --- | --- | --- |
+| 2026-12-15 | 待补采 | ✅ 通过 | 未满双窗（`0/5` 完整日） | `C:/Users/Administrator/AppData/Local/Temp/finsoft-market-shadow-close-20261215/2026-12-15-1797342124045-38872.json` |
+
+---
+
+## 四、模块迁移进度矩阵
+
+### 已完成模块（截至基线 `ff63304`）
+
+| 里程碑 | 范围与关键文件 | 验收状态 |
+| --- | --- | --- |
+| **M0 · Step 1 减法瘦身** | 删除休眠分钟线；单标回测收拢为 3 套（`atr_vol_trend` / `vp_mean_reversion` / `asymmetric_reentry`）+ 持仓迁移提示；移除 `agy` CLI 统一 `src/llm.js` + `src/reviewPayload.js` 脱敏；除权容灾加固 | ✅ 已完成 |
+| **M1 · Step 2 契约与黄金夹具** | 冻结 [docs/api-contract.md](api-contract.md)；`public/api.js` 传输抽象与移动端响应式样式；6 组 `fixtures/golden/*.json`（含逐日逐笔 trace） | ✅ 已完成（6/6 一致） |
+| **M2 · `crates/finsoft-core`** | 交易日历、交易所限价与费用、除权复原、指标、3 套策略、单标回测、18-ETF 轮动回测、三阶段吊灯风控、8 大短线数学模型、大盘与个股实时因子 | ✅ 已完成（全过黄金夹具） |
+| **M3 · `crates/finsoft-market`（主干）** | `reqwest` 原生采集腾讯/新浪/东财/搜狐实时报价、原价/前复权日 K、五大指数、沪深广度、主力资金流、历史修订争议核验、`finsoft-market-observe` | ✅ 主干完成（缺板块/公告/超长历史与验证恢复） |
+| **M4 · `crates/finsoft-storage`** | 兼容 `finsoft.sqlite` 的只读快照与事务写入：自选/建仓/持仓/减仓/清仓/除权基准确认、日线窗口与争议发布、信号归档、逐通道送达回执、评分卡、Cron 简报计划、影子副本 | ✅ 主干完成（缺部分设置/沙盒/自选 CRUD 辅助接口） |
+| **M5 · `crates/finsoft-engine`（核心引擎）** | `config.json` 兼容解析、大盘与个股实时扫盘、8 大短线模型、自动预填持仓、Cron 与交易时段调度器、18-ETF 轮动雷达、评分卡（缓存窗口）、5 通道推送（SMTP `lettre` / Bark / WxPusher / PushPlus / Server酱）与短简报编排 | ✅ 核心完成（与 Node 逐字段 parity 通过） |
+| **M6 · `apps/server`（影子鉴权骨架）** | `axum` 本机回环服务、跨平台目录锁（Windows 管道 / Linux `fs2`）、`prepare-shadow` 安全拷贝、一次性令牌与 Bearer 会话、CSP/Origin 校验；首批路由：`/api/session`、`/api/shadow/settings`、`/api/shadow/state`、`/api/watchlist/position`、`/api/cron/preview` + Node 回退对照测试 | ✅ 已完成（53/53 Rust 测试全绿） |
+
+### 剩余待办批次（按执行顺序）
+
+| 批次 | 目标与核心交付物 | 状态 |
+| --- | --- | --- |
+| **M7 · `finsoft-market` 能力补全** | ① 腾讯实时行业板块强弱榜（领涨/领跌）；② 个股公告采集（东财主源 + 巨潮 `cninfo` 回退，带证券身份与日期校验及缓存）；③ 长窗历史/评分卡超缓存补抓（支持 `>260` 根至 `660` 根）、长窗失败近窗降级与未决争议续采；④ 行情验证页状态持久化与验证完成后的恢复入口；全部补齐单元测试与 Node 对照测试 | 🔲 待开始 |
+| **M8 · `crates/finsoft-ai` 与每日盘后复盘** | ① 统一 OpenAI 兼容 AI 客户端（`resolveAiEndpointConfig`、`response_format` 400/422 自动降级、512 KiB 响应上限、`<think>` 剥离、凭据脱敏）；② 单标信号 AI 二次复核（严格量化结构化入参）；③ 每日盘后复盘引擎（`buildOutboundReviewPayload` 默认白名单脱敏、`newsContext` 扩展 Trait 与清洗、原子发布 `reviews/YYYY-MM-DD/` 归档、定时触发窗口 `15:30~15:45`、`/api/review/daily/test` 探测、与推送联动含 Bark 2800B 截断）；全部配 Node 对照测试 | 🔲 待开始 |
+| **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now|target|toggle`、`/api/watchlist/lookup|save|open-position|strategy|ack-migration|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review|email`、`/api/mail/summary|test`、`/api/push/test`、`/api/plans/save|delete|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | 🔲 待开始 |
+| **M10 · `apps/tauri-app` 全终端壳** | 搭建 Tauri v2 工程（复用 `public/`，支持桌面系统托盘、单实例唤醒、IPC 传输适配 `public/api.js`、移动端打包配置）并验证编译/单测 | 🔲 待开始 |
+| **M11 · 正式生产切换与回退验收（放最后）** | ① 补满连续 5 个交易日盘中+收盘影子验收；② 真实推送凭据送达核验；③ 开放生产账本模式开关 + 一致性备份（`finsoft.sqlite` + `config.json` + `reviews/`）+ 独立目录回退演练（Rust 写入后切回 Node 无损读取） | 🔲 待开始 |
+
+---
+
+## 五、分批执行流水记录（按时间倒序追加）
+
+### 2026-12-15 · 基线存档（Agent: Antigravity 接力 Codex）
+- **基线提交**：`ff63304` — `feat(phase5): checkpoint Step 1-2 simplification and Rust core/market/storage/engine/shadow-server migration`
+- **接手前 Codex 已完成内容**：
+  - 完成了 M0–M5 主干及 M6（`apps/server` 生产配置加载 `Config::load`、本机回环 HTTP 鉴权、跨平台目录锁、`/api/watchlist/position`、`/api/cron/preview` 及 Rust → Node 回退对照测试）。
+  - 2026-12-15 盘后影子采样通过（`0/5` 完整交易日，尚缺盘中窗口）。
+- **接手实测基线**：
+  - `cargo test --workspace --locked`：**53 passed, 0 failed, 2 ignored**
+  - `node scripts/export-golden-fixtures.js --check`：**6/6 一致**
+  - `node scripts/sync-gateway-market-rules.js --check`：**通过**
+- **下一步**：提交本日志后立即启动 **M7（`finsoft-market` 行业板块、公告、长窗历史补抓与验证恢复）**。
