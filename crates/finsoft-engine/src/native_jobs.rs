@@ -74,22 +74,27 @@ impl NativeMarketJobs {
         format!("shadow-{}-{}-{}", self.session, system_ms(), self.sequence)
     }
 
-    async fn observe(&self, ledger: &LedgerWriter, code: &str) -> Result<Observation, String> {
-        self.observe_limit(ledger, code, HISTORY_BARS).await
+    fn observe<'a>(
+        &'a self,
+        ledger: &LedgerWriter,
+        code: &str,
+    ) -> impl std::future::Future<Output = Result<Observation, String>> + Send + 'a {
+        self.observe_limit(ledger, code, HISTORY_BARS)
     }
 
-    async fn observe_limit(
-        &self,
+    fn observe_limit<'a>(
+        &'a self,
         ledger: &LedgerWriter,
         code: &str,
         limit: usize,
-    ) -> Result<Observation, String> {
-        let instrument = code
+    ) -> impl std::future::Future<Output = Result<Observation, String>> + Send + 'a {
+        let prepared = code
             .parse::<Instrument>()
-            .map_err(|_| format!("证券代码无效 {code}"))?;
-        collect_shadow_observation(ledger, &self.collector, instrument, limit)
-            .await
-            .map_err(|error| error.to_string())
+            .map_err(|_| format!("证券代码无效 {code}"))
+            .map(|instrument| collect_shadow_observation(ledger, &self.collector, instrument, limit));
+        async move {
+            prepared?.await.map_err(|error| error.to_string())
+        }
     }
 
     fn sync_verification_state(&self, ledger: &mut LedgerWriter, observed: &Observation) {

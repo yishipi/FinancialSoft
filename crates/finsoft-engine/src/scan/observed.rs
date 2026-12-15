@@ -13,13 +13,12 @@ use finsoft_storage::{
 };
 use serde_json::Value;
 
-/// 通过真实原生行情模块采集，沿用本账本已核验的定稿窗口处理下一次采集。
-pub async fn collect_shadow_observation(
+/// 同步读取本账本已发布的定稿窗口与历史争议检查点。
+pub fn load_shadow_checkpoint(
     ledger: &LedgerWriter,
-    collector: &Collector,
-    symbol: Instrument,
+    symbol: &Instrument,
     limit: usize,
-) -> Result<Observation, LedgerWriteError> {
+) -> Result<Option<HistoryCheckpoint>, LedgerWriteError> {
     let code = symbol.provider_code();
     let mut checkpoint = ledger
         .shadow_market_snapshot(&code)?
@@ -37,10 +36,24 @@ pub async fn collect_shadow_observation(
             }
         }
     }
-    collector
-        .observe_since(symbol, limit, checkpoint.as_ref())
-        .await
-        .map_err(LedgerWriteError::Invalid)
+    Ok(checkpoint)
+}
+
+/// 通过真实原生行情模块采集，沿用本账本已核验的定稿窗口处理下一次采集。
+pub fn collect_shadow_observation<'a>(
+    ledger: &LedgerWriter,
+    collector: &'a Collector,
+    symbol: Instrument,
+    limit: usize,
+) -> impl std::future::Future<Output = Result<Observation, LedgerWriteError>> + Send + 'a {
+    let checkpoint = load_shadow_checkpoint(ledger, &symbol, limit);
+    async move {
+        let checkpoint = checkpoint?;
+        collector
+            .observe_since(symbol, limit, checkpoint.as_ref())
+            .await
+            .map_err(LedgerWriteError::Invalid)
+    }
 }
 
 #[derive(serde::Deserialize)]

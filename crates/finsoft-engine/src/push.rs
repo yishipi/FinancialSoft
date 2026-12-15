@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// 直接读取 Node 配置中 push 段的字段，密钥不参与日志或诊断格式化。
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct PushSettings {
     pub bark: Bark,
@@ -22,7 +22,7 @@ pub struct PushSettings {
     pub serverchan: ServerChan,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bark {
     pub enabled: bool,
@@ -31,27 +31,27 @@ pub struct Bark {
     pub sound: String,
     pub level: String,
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WxPusher {
     pub enabled: bool,
     pub app_token: String,
     pub uids: String,
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct PushPlus {
     pub enabled: bool,
     pub token: String,
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ServerChan {
     pub enabled: bool,
     pub send_key: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct SmtpSettings {
     pub enabled: bool,

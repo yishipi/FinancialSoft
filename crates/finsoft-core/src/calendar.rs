@@ -9,7 +9,7 @@ pub fn shanghai_time(unix_millis: i64) -> Option<DateTime<FixedOffset>> {
 }
 
 /// 日历合并交易所公告及调用方配置的休市日期。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TradingCalendar {
     holidays: HashSet<NaiveDate>,
 }

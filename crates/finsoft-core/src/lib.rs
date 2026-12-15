@@ -11,7 +11,7 @@ mod indicators;
 pub mod live_factors;
 pub mod market_factors;
 mod metrics;
-mod replay;
+pub mod replay;
 pub mod risk;
 pub mod rotation;
 pub mod short_term;

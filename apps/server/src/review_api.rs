@@ -1,0 +1,425 @@
+//! 每日 AI 盘后复盘读取、AI 探测、异步/同步生成归档与补推接口。
+
+use crate::session::token;
+use chrono::{DateTime, SecondsFormat};
+use finsoft_ai::{
+    AiClient, DisabledNewsProvider, NewsContextProvider, is_daily_review_ai_configured,
+    list_review_dates, publish_review_atomic, read_review_record, resolve_ai_endpoint_config,
+    sanitize_error_message, write_attempt_atomic,
+};
+use finsoft_core::calendar::shanghai_time;
+use finsoft_engine::config::Config;
+use finsoft_storage::LedgerReader;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(crate) fn review_status_summary(reviews_dir: &Path, cfg: &Config, date_hint: &str) -> Value {
+    let dates = list_review_dates(reviews_dir);
+    let target_date = if !date_hint.is_empty() {
+        date_hint.to_owned()
+    } else {
+        dates.first().cloned().unwrap_or_default()
+    };
+    let latest = if target_date.is_empty() {
+        None
+    } else {
+        read_review_record(reviews_dir, &target_date, false)
+            .ok()
+            .flatten()
+    };
+    let dr = cfg.daily_review_settings();
+    json!({
+        "running": false,
+        "runningDate": Value::Null,
+        "enabled": dr.enabled,
+        "scheduleTime": dr.schedule_time,
+        "aiConfigured": is_daily_review_ai_configured(cfg.llm_settings(), dr),
+        "dates": dates,
+        "latest": latest
+    })
+}
+
+pub(crate) fn get_daily_review(reviews_dir: &Path, cfg: &Config, requested_date: &str) -> Value {
+    let dates = list_review_dates(reviews_dir);
+    let target = if !requested_date.is_empty() {
+        requested_date.to_owned()
+    } else {
+        dates.first().cloned().unwrap_or_default()
+    };
+    let review = if target.is_empty() {
+        None
+    } else {
+        read_review_record(reviews_dir, &target, true)
+            .ok()
+            .flatten()
+    };
+    let dr = cfg.daily_review_settings();
+    json!({
+        "running": false,
+        "runningDate": Value::Null,
+        "aiConfigured": is_daily_review_ai_configured(cfg.llm_settings(), dr),
+        "dates": dates,
+        "review": review
+    })
+}
+
+pub(crate) async fn test_review_ai(
+    cfg: &Config,
+    input: &Value,
+) -> Result<Value, (u16, &'static str, String)> {
+    let draft_llm = input.get("llm");
+    let model_override = input
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(&cfg.daily_review_settings().model);
+    let endpoint = resolve_ai_endpoint_config(draft_llm, cfg.llm_settings(), Some(model_override))
+        .map_err(|msg| (400, "invalid_input", msg))?;
+    let client = AiClient::new().map_err(|e| (e.status, e.code, e.message))?;
+    client
+        .probe(&endpoint)
+        .await
+        .map_err(|e| (e.status, e.code, e.message))
+}
+
+/// 从隔离账本导出快照 -> 正向白名单脱敏调用 AI -> 原子落盘 `reviews/YYYY-MM-DD/` -> 可选自动推送。
+pub(crate) async fn run_daily_review(
+    ledger_path: &Path,
+    reviews_dir: &Path,
+    cfg: &Config,
+    body: &Value,
+    now_ms: i64,
+) -> Result<Value, (u16, &'static str, String)> {
+    let dr = cfg.daily_review_settings();
+    let endpoint =
+        resolve_ai_endpoint_config(None, cfg.llm_settings(), Some(&dr.model)).map_err(|msg| {
+            (400, "invalid_input", msg)
+        })?;
+    if !endpoint.is_usable() {
+        return Err((
+            409,
+            "ai_not_configured",
+            "尚未配置 AI API，请先在系统设置填写接口地址、模型与 API Key".into(),
+        ));
+    }
+    let today = shanghai_time(now_ms)
+        .map(|dt| dt.date_naive().to_string())
+        .unwrap_or_else(|| "1970-01-01".into());
+    let review_date = body
+        .get("date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&today)
+        .to_owned();
+    let force = body.get("force").and_then(Value::as_bool) == Some(true);
+    if !force
+        && let Ok(Some(existing)) = read_review_record(reviews_dir, &review_date, false)
+        && existing
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("status"))
+            .and_then(Value::as_str)
+            == Some("done")
+    {
+        return Ok(json!({
+            "started": false,
+            "alreadyExists": true,
+            "reviewDate": review_date,
+            "reportVersion": existing.report_version
+        }));
+    }
+
+    let snapshot = build_snapshot_from_ledger(ledger_path, &review_date, now_ms)
+        .await
+        .map_err(|msg| (500, "internal", msg))?;
+    let previous_md = if dr.include_exact_amounts {
+        list_review_dates(reviews_dir)
+            .into_iter()
+            .find(|d| d.as_str() < review_date.as_str())
+            .and_then(|prev| read_review_record(reviews_dir, &prev, true).ok().flatten())
+            .map(|rec| rec.markdown)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let run_id = new_uuid_v4();
+    let client = AiClient::new().map_err(|e| (e.status, e.code, e.message))?;
+    let generated = match client
+        .generate_daily_review(
+            &endpoint,
+            &snapshot,
+            dr.include_exact_amounts,
+            &previous_md,
+            dr.timeout_seconds,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let safe_err = sanitize_error_message(&err.message, &endpoint.api_key);
+            let _ = write_attempt_atomic(
+                reviews_dir,
+                &review_date,
+                &json!({
+                    "version": run_id,
+                    "status": "failed",
+                    "error": safe_err,
+                    "finishedAt": iso_time(now_ms)
+                }),
+            );
+            return Err((err.status, err.code, safe_err));
+        }
+    };
+
+    let meta = json!({
+        "reviewDate": review_date,
+        "status": "done",
+        "title": generated.title,
+        "brief": generated.brief,
+        "model": endpoint.effective_model,
+        "amountsRedacted": !dr.include_exact_amounts,
+        "generatedAt": iso_time(now_ms),
+        "pushed": false,
+        "pushChannels": []
+    });
+    let review_path = publish_review_atomic(
+        reviews_dir,
+        &review_date,
+        &run_id,
+        &snapshot,
+        &meta,
+        &generated.markdown,
+    )
+    .map_err(|err| (500, "internal", format!("复盘归档写入失败：{err}")))?;
+
+    let should_push = body
+        .get("push")
+        .and_then(Value::as_bool)
+        .unwrap_or(dr.auto_push);
+    let mut push_outcome = Value::Null;
+    if should_push
+        && let Ok(transport) =
+            finsoft_engine::push::NotificationTransport::new(cfg.push_settings().clone(), cfg.smtp_settings().clone())
+    {
+        let out = transport
+            .send_daily_review(
+                &review_date,
+                &generated.title,
+                &generated.brief,
+                review_path.to_str(),
+                &[],
+            )
+            .await;
+        push_outcome = serde_json::to_value(&out).unwrap_or_default();
+    }
+
+    Ok(json!({
+        "started": true,
+        "running": false,
+        "reviewDate": review_date,
+        "reportVersion": run_id,
+        "title": generated.title,
+        "brief": generated.brief,
+        "push": push_outcome
+    }))
+}
+
+pub(crate) async fn push_saved_review(
+    reviews_dir: &Path,
+    cfg: &Config,
+    requested_date: &str,
+) -> Result<Value, (u16, &'static str, String)> {
+    let dates = list_review_dates(reviews_dir);
+    let review_date = if !requested_date.is_empty() {
+        requested_date.to_owned()
+    } else {
+        dates.first().cloned().ok_or((
+            404,
+            "not_found",
+            "暂无可推送的本地复盘记录".into(),
+        ))?
+    };
+    let rec = read_review_record(reviews_dir, &review_date, false)
+        .map_err(|e| (503, "review_archive_unavailable", e.to_string()))?
+        .ok_or((404, "not_found", format!("{review_date} 尚无复盘记录")))?;
+    let meta = rec.meta.as_ref().ok_or((
+        404,
+        "not_found",
+        format!("{review_date} 尚无已完成的复盘简报可推送"),
+    ))?;
+    let title = meta["title"].as_str().unwrap_or("");
+    let brief = meta["brief"].as_str().filter(|s| !s.is_empty()).ok_or((
+        404,
+        "not_found",
+        format!("{review_date} 尚无已完成的复盘简报可推送"),
+    ))?;
+    let delivered: Vec<String> = meta["pushChannels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let transport = finsoft_engine::push::NotificationTransport::new(
+        cfg.push_settings().clone(),
+        cfg.smtp_settings().clone(),
+    )
+    .map_err(|msg| (502, "notify_failed", msg))?;
+    let out = transport
+        .send_daily_review(
+            &review_date,
+            title,
+            brief,
+            rec.review_path.to_str(),
+            &delivered,
+        )
+        .await;
+    if !out.sent && !out.already_delivered {
+        return Err((
+            502,
+            "notify_failed",
+            format!("复盘简报推送失败：{}", out.error),
+        ));
+    }
+    Ok(json!({
+        "ok": true,
+        "reviewDate": review_date,
+        "channels": out.channels,
+        "alreadyDelivered": out.already_delivered,
+        "failed": out.failed,
+        "error": out.error
+    }))
+}
+
+async fn build_snapshot_from_ledger(
+    ledger_path: &Path,
+    review_date: &str,
+    now_ms: i64,
+) -> Result<Value, String> {
+    let path = ledger_path.to_owned();
+    let state = tokio::task::spawn_blocking(move || LedgerReader::open(path)?.console_state())
+        .await
+        .map_err(|_| "无法读取复盘账本".to_string())?
+        .map_err(|e| format!("无法读取复盘账本：{e}"))?;
+    let news_provider = DisabledNewsProvider;
+    let date = review_date
+        .parse()
+        .unwrap_or_else(|_| chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let news = news_provider
+        .fetch_news_context(date)
+        .await
+        .unwrap_or_else(|_| finsoft_ai::NewsContext {
+            status: "unavailable".into(),
+            provider: news_provider.id().into(),
+            items: Vec::new(),
+        });
+
+    let market_payload: Option<Value> = state
+        .market_snapshot
+        .as_ref()
+        .and_then(|row| row["payload"].as_str())
+        .and_then(|s| serde_json::from_str(s).ok());
+    let market_finalized = market_payload
+        .as_ref()
+        .and_then(|p| p["marketDate"].as_str())
+        == Some(review_date);
+    let market = json!({
+        "finalized": market_finalized,
+        "score": market_payload.as_ref().map(|p| p["signal"]["score"].clone()).unwrap_or(Value::Null),
+        "actionLabel": market_payload.as_ref().map(|p| p["signal"]["actionLabel"].clone()).unwrap_or(Value::Null),
+        "hmmState": market_payload.as_ref().map(|p| p["signal"]["shortTerm"]["regime"]["state"].clone()).unwrap_or(Value::Null),
+        "totalAmountYi": market_payload.as_ref().and_then(|p| p["totalAmount"].as_f64()).map(|a| (a / 1e7).round() / 10.0),
+        "breadth": market_payload.as_ref().and_then(|p| p.get("breadth").cloned()).unwrap_or(Value::Null),
+        "indices": market_payload.as_ref().and_then(|p| p.get("indices").cloned()).unwrap_or_else(|| json!([])),
+        "topSectors": market_payload.as_ref().and_then(|p| p.get("topSectors").cloned()).unwrap_or_else(|| json!([])),
+        "bottomSectors": market_payload.as_ref().and_then(|p| p.get("bottomSectors").cloned()).unwrap_or_else(|| json!([]))
+    });
+    let mut holdings = Vec::new();
+    let mut non_holdings = Vec::new();
+    for item in &state.watchlist {
+        let base = json!({
+            "code": item["code"],
+            "name": item["name"],
+            "kind": item["kind"],
+            "enabled": item["enabled"].as_i64().unwrap_or(0) != 0,
+            "strategy": item["preferredStrategy"],
+            "positionStatus": item["positionStatus"],
+            "costPrice": item["costPrice"],
+            "shares": item["holdingShares"],
+            "stopStage": item["stopStage"],
+            "stopEffectivePrice": item["stopEffectivePrice"]
+        });
+        if item["positionStatus"].as_str() == Some("holding") {
+            holdings.push(base);
+        } else {
+            non_holdings.push(base);
+        }
+    }
+    let radar_items = state
+        .radar
+        .as_ref()
+        .and_then(|r| r["payload"].as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("all").cloned())
+        .unwrap_or_else(|| json!([]));
+    Ok(json!({
+        "schemaVersion": 5,
+        "reviewDate": review_date,
+        "generatedAt": iso_time(now_ms),
+        "hasUnverifiedClose": !market_finalized,
+        "market": market,
+        "etfRadar": radar_items,
+        "radarCoverage": { "poolSize": 18, "valuedCount": 0, "rankedCount": 0 },
+        "portfolio": {
+            "holdingCount": holdings.len(),
+            "valuedCount": 0,
+            "totalPnlPct": Value::Null,
+            "hasMissingCost": false,
+            "holdings": holdings,
+            "watchlistNonHolding": non_holdings
+        },
+        "todaySignalsVerified": false,
+        "todaySignals": [],
+        "newsContext": news
+    }))
+}
+
+fn iso_time(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+fn new_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let fallback = token().unwrap_or_default();
+        for (dst, src) in bytes.iter_mut().zip(fallback.as_bytes()) {
+            *dst = *src;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}

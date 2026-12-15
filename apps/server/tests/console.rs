@@ -353,3 +353,506 @@ async fn status(response: Response) -> Value {
     let payload: Value = response.json().await.unwrap();
     json!({"status":status,"code":payload["code"]})
 }
+
+#[tokio::test]
+async fn full_console_serves_public_assets_crud_settings_ai_review_and_auth_throttle() {
+    use finsoft_server::ServerOptions;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node");
+    let _ = node("seed", &source);
+    let shadow = temp.path().join("shadow");
+    let copied = prepare_shadow(&source, &shadow).unwrap();
+
+    // 1. 禁止无认证绑定 0.0.0.0
+    assert!(
+        ShadowConsole::start_with_options(
+            &copied,
+            0,
+            ServerOptions {
+                bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                remote_token: None,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+
+    let app = ShadowConsole::start(&copied, 0).await.unwrap();
+    let origin = app.origin().to_owned();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+
+    // 2. 静态前端托管 + CSP 响应头
+    let index_resp = client.get(format!("{origin}/")).send().await.unwrap();
+    assert_eq!(index_resp.status(), 200);
+    assert!(
+        index_resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("text/html")
+    );
+    assert!(index_resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    assert!(index_resp.text().await.unwrap().contains("A股脉搏"));
+
+    let api_js = client.get(format!("{origin}/api.js")).send().await.unwrap();
+    assert_eq!(api_js.status(), 200);
+    assert!(api_js.text().await.unwrap().contains("createLocalHttpTransport"));
+
+    // 3. 登录失败指数退避限速（连续 3 次错令牌后触发 429）
+    let good_tok = launch_token(&app);
+    for _ in 0..3 {
+        let bad = post(&client, &origin, "/api/session", None, r#"{"token":"wrong"}"#).await;
+        assert_eq!(bad.status(), 401);
+    }
+    let throttled = post(&client, &origin, "/api/session", None, &json!({"token": good_tok}).to_string()).await;
+    assert_eq!(throttled.status(), 429);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let ok_login = post(&client, &origin, "/api/session", None, &json!({"token": good_tok}).to_string()).await;
+    assert_eq!(ok_login.status(), 200);
+    let session = ok_login.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. 完整 /api/state、?health=1 以及 Tauri IPC 直调桥
+    let full_state: Value = client
+        .get(format!("{origin}/api/state"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_state["marketGateway"]["mode"], "native");
+    assert!(full_state["watchlist"].is_array());
+    assert!(full_state["strategies"]["global"].is_array());
+    assert!(full_state["styleBenchmarks"]["codes"].is_array());
+    assert!(full_state["scorecard"]["evaluatedTotal"].is_number());
+
+    let ipc_health = app
+        .invoke_api("GET", "/api/state?health=1", json!({}))
+        .await
+        .unwrap();
+    assert!(ipc_health["scanner"].is_object());
+    assert!(ipc_health["watchlist"].is_array());
+
+    // 5. 自选增改删 + 计划增删 + 调度启停
+    let toggled: Value = post(&client, &origin, "/api/scan/toggle", Some(&session), r#"{"enabled":true}"#)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled["enabled"], true);
+    let _ = post(&client, &origin, "/api/scan/toggle", Some(&session), r#"{"enabled":false}"#).await;
+
+    let added: Value = post(
+        &client,
+        &origin,
+        "/api/watchlist/save",
+        Some(&session),
+        r#"{"code":"SH600519","name":"贵州茅台","preferredStrategy":"vp_mean_reversion","note":"测试"}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let watch_id = added["id"].as_str().unwrap().to_owned();
+    let rev0 = added["decisionRevision"].as_i64().unwrap();
+    let strat_updated: Value = post(
+        &client,
+        &origin,
+        "/api/watchlist/strategy",
+        Some(&session),
+        &json!({"id": watch_id, "decisionRevision": rev0, "strategy": "asymmetric_reentry"}).to_string(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(strat_updated["preferredStrategy"], "asymmetric_reentry");
+    let rev1 = strat_updated["decisionRevision"].as_i64().unwrap();
+    let deleted = post(
+        &client,
+        &origin,
+        "/api/watchlist/delete",
+        Some(&session),
+        &json!({"id": watch_id, "decisionRevision": rev1}).to_string(),
+    )
+    .await;
+    assert_eq!(deleted.status(), 200);
+
+    let saved_plan: Value = post(
+        &client,
+        &origin,
+        "/api/plans/save",
+        Some(&session),
+        r#"{"label":"收盘简报","cronExpression":"15 15 * * 1-5","enabled":true}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let plan_id = saved_plan["id"].as_str().unwrap().to_owned();
+    let del_plan = post(
+        &client,
+        &origin,
+        "/api/plans/delete",
+        Some(&session),
+        &json!({"id": plan_id}).to_string(),
+    )
+    .await;
+    assert_eq!(del_plan.status(), 200);
+
+    // 6. 设置保存校验：严格递增阈值 + 端点绑定密钥 + 盘后 AI 复盘全流程（含回环 Mock OpenAI 与 Bark）
+    let bad_thresh = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        r#"{"buyThreshold":60,"strongBuyThreshold":60}"#,
+    )
+    .await;
+    assert_eq!(bad_thresh.status(), 400);
+
+    // 启动回环 Mock AI + Mock Bark 服务
+    let ai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = ai_listener.local_addr().unwrap();
+    let ai_server = tokio::spawn(async move {
+        for call in 0..2 {
+            let (mut stream, _) = ai_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if call == 0 {
+                r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#.to_owned()
+            } else {
+                // 默认脱敏不得泄露精确股数 300 或市值字段
+                assert!(!req.contains("\"shares\":300"), "脱敏模式不得外发精确股数");
+                let long_brief = "今日复盘要点测试内容。".repeat(160);
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "title": "Rust盘后复盘测试",
+                                "brief": long_brief,
+                                "markdown": "# Rust 盘后复盘\n\n客观总结。"
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let bark_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bark_addr = bark_listener.local_addr().unwrap();
+    let bark_server = tokio::spawn(async move {
+        let (mut stream, _) = bark_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 16384];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let json_part = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(json_part).unwrap();
+        let sent_body = parsed["body"].as_str().unwrap();
+        assert!(sent_body.len() <= 2800, "Bark 载荷必须截断在 2800B 内");
+        let reply = r#"{"code":200,"message":"success"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let saved_settings = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "smtp": {"enabled": false},
+            "push": {
+                "bark": {
+                    "enabled": true,
+                    "serverUrl": format!("http://{bark_addr}"),
+                    "deviceKey": "test-bark-key"
+                }
+            },
+            "llm": {
+                "enabled": true,
+                "baseUrl": format!("http://{ai_addr}/v1"),
+                "apiKey": "sk-mock-secret-987654321",
+                "model": "mock-model"
+            },
+            "dailyReview": {
+                "enabled": true,
+                "scheduleTime": "15:30",
+                "includeExactAmounts": false,
+                "autoPush": false
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(saved_settings.status(), 200);
+    let view: Value = saved_settings.json().await.unwrap();
+    assert_eq!(view["llm"]["apiKey"], "********");
+    assert_eq!(view["dailyReview"]["aiConfigured"], true);
+
+    // 换 baseUrl 携带掩码拒绝复用旧 Key
+    let hijack = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        r#"{"llm":{"baseUrl":"https://evil.example.com/v1","apiKey":"********"}}"#,
+    )
+    .await;
+    assert_eq!(hijack.status(), 400);
+
+    // 探测 AI + 执行复盘 + 读取归档 + 推送到 Bark
+    let probed: Value = post(&client, &origin, "/api/review/daily/test", Some(&session), "{}")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probed["ok"], true);
+
+    let ran: Value = post(
+        &client,
+        &origin,
+        "/api/review/daily/run",
+        Some(&session),
+        r#"{"date":"2026-12-16","force":true,"push":false}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(ran["started"], true);
+    assert_eq!(ran["title"], "Rust盘后复盘测试");
+
+    let fetched: Value = client
+        .get(format!("{origin}/api/review/daily?date=2026-12-16"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fetched["review"]["markdown"].as_str().unwrap().contains("Rust 盘后复盘"));
+
+    let pushed: Value = post(
+        &client,
+        &origin,
+        "/api/review/daily/push",
+        Some(&session),
+        r#"{"date":"2026-12-16"}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(pushed["ok"], true);
+    assert_eq!(pushed["channels"], json!(["bark"]));
+
+    ai_server.await.unwrap();
+    bark_server.await.unwrap();
+    app.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn backtest_run_issues_hmac_binding_token_and_rejects_tampering() {
+    use chrono::NaiveDate;
+    use finsoft_core::calendar::TradingCalendar;
+    use rusqlite::{Connection, params};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node");
+    let _ = node("seed", &source);
+    let shadow = temp.path().join("shadow");
+    let copied = prepare_shadow(&source, &shadow).unwrap();
+
+    // 生成覆盖至最新定稿交易日的 200 根双源定稿日 K，直接写入影子历史表以避免外网依赖
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let calendar = TradingCalendar::default();
+    let required = calendar.latest_completed_date(now_ms).unwrap();
+    let mut dates = Vec::new();
+    let mut cursor = required;
+    while dates.len() < 200 {
+        if calendar.is_open_day(cursor) {
+            dates.push(cursor);
+        }
+        cursor = cursor.pred_opt().unwrap_or(NaiveDate::MIN);
+    }
+    dates.reverse();
+
+    let make_bars = |base: f64| -> Vec<Value> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let wave = ((i as f64) * 0.17).sin() * 0.6 + (i as f64) * 0.04;
+                let close = ((base + wave) * 100.0).round() / 100.0;
+                let open = ((close - 0.15) * 100.0).round() / 100.0;
+                json!({
+                    "date": d.to_string(),
+                    "open": open.max(1.0),
+                    "high": ((close + 0.35) * 100.0).round() / 100.0,
+                    "low": (open - 0.25).max(0.5),
+                    "close": close.max(1.0),
+                    "volume": 120_000.0 + (i as f64) * 500.0
+                })
+            })
+            .collect()
+    };
+
+    let conn = Connection::open(copied.join("finsoft.sqlite")).unwrap();
+    for (sym, base) in [("sh600519", 1400.0), ("sh000001", 3200.0), ("sh000300", 3900.0)] {
+        let bars = make_bars(base);
+        let snap = json!({
+            "priceRevision": 1,
+            "raw": bars,
+            "adjusted": bars,
+            "finalizedVendors": ["tencent", "sina"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT OR REPLACE INTO market_daily_history (symbol, sourceDomain, valid, snapshot) VALUES (?, 'rust-shadow', 1, ?)",
+            params![sym, snap],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let app = ShadowConsole::start(&copied, 0).await.unwrap();
+    let origin = app.origin().to_owned();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let session = post(
+        &client,
+        &origin,
+        "/api/session",
+        None,
+        &json!({"token": launch_token(&app)}).to_string(),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. 历史版本查询接口（单标与批量）
+    let ver: Value = client
+        .get(format!("{origin}/api/backtest/version?code=SH600519&benchmarkCode=auto"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ver["historyVersion"].as_str().is_some());
+    assert!(ver["styleHistoryVersion"].as_str().is_some());
+    let ver_multi: Value = client
+        .get(format!("{origin}/api/backtest/version?code=SH600519&code=SH000300"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ver_multi["versions"]["SH600519"], ver["historyVersion"]);
+    assert!(ver_multi["versions"]["SH000300"].as_str().is_some());
+
+    // 2. 日线回测返回三套策略、图表 K 线与有效 HMAC 绑定凭据
+    let bt: Value = post(
+        &client,
+        &origin,
+        "/api/backtest/run",
+        Some(&session),
+        r#"{"code":"SH600519","days":120,"includeChart":true}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(bt["symbol"]["market"], "SH");
+    assert_eq!(bt["canBind"], true);
+    assert!(bt["chart"]["candles"].as_array().unwrap().len() >= 120);
+    let results = bt["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let vp = results
+        .iter()
+        .find(|r| r["strategyId"] == "vp_mean_reversion")
+        .unwrap();
+    let tok = vp["bindingToken"].as_str().unwrap().to_owned();
+    let run_id = bt["bindingRunId"].as_str().unwrap().to_owned();
+    let hist_ver = bt["historyVersion"].as_str().unwrap().to_owned();
+
+    // 3. 篡改绑定凭据必须被 409 拒绝
+    let bad = post(
+        &client,
+        &origin,
+        "/api/watchlist/strategy",
+        Some(&session),
+        &json!({
+            "code": "SH600519",
+            "kind": "stock",
+            "name": "贵州茅台",
+            "strategy": "vp_mean_reversion",
+            "historyVersion": hist_ver,
+            "bindingRunId": run_id,
+            "bindingToken": format!("{tok}tampered")
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(bad.status(), 409);
+
+    // 4. 真实凭据自动新建并绑定该策略
+    let bound: Value = post(
+        &client,
+        &origin,
+        "/api/watchlist/strategy",
+        Some(&session),
+        &json!({
+            "code": "SH600519",
+            "kind": "stock",
+            "name": "贵州茅台",
+            "strategy": "vp_mean_reversion",
+            "historyVersion": hist_ver,
+            "bindingRunId": run_id,
+            "bindingToken": tok
+        })
+        .to_string(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(bound["code"], "600519");
+    assert_eq!(bound["preferredStrategy"], "vp_mean_reversion");
+
+    app.close().await.unwrap();
+}

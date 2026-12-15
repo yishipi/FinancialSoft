@@ -448,7 +448,8 @@ pub struct RotationTrace {
     pub executions: Vec<RotationExecution>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RotationCoverage {
     pub usable_etf_count: usize,
     pub pool_size: usize,
@@ -459,6 +460,8 @@ pub struct RotationCoverage {
     pub market_gate_unavailable_days: usize,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RotationResult {
     pub trace: RotationTrace,
     pub coverage: RotationCoverage,

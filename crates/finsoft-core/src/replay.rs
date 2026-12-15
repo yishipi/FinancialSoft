@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct ReplayEvidence {
+pub struct ReplayEvidence {
     pub market_daily_bars: Vec<DailyBar>,
     pub style_market_daily_bars: Option<Vec<DailyBar>>,
     pub holidays: Vec<NaiveDate>,

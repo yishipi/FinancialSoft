@@ -133,7 +133,7 @@ pub(crate) fn signal_quote_current(
             }))
 }
 
-pub(crate) fn stored_quote_current(
+pub fn stored_quote_current(
     quote: &Value,
     price: Option<f64>,
     now: i64,
@@ -371,7 +371,7 @@ fn chandelier_start(
 }
 
 /// 复用当前科创主风格、备选映射。显式配置优先，自动模式按板块和 ETF 标的匹配。
-pub(crate) fn style_benchmark(symbol: &Instrument, configured: &str) -> &'static str {
+pub fn style_benchmark(symbol: &Instrument, configured: &str) -> &'static str {
     match configured.to_ascii_lowercase().trim() {
         "sh000300" => return "sh000300",
         "sz399006" => return "sz399006",

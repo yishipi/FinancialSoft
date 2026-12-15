@@ -1,10 +1,12 @@
 //! SQLite 账本迁移。读写复用 Node 表结构，分开提供只读核对与事务写入入口。
 
+mod console;
 mod holding;
 mod market_window;
 mod position_evidence;
 mod write;
 
+pub use console::{ConsoleStateData, WatchUpdate};
 pub use holding::{BasisConfirmation, PositionField, PositionUpdate, SaleReason};
 pub use market_window::{SHADOW_HISTORY_DOMAIN, ShadowHistoryBase, ShadowMarketWindow};
 mod market_publish;

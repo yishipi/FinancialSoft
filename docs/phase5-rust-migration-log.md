@@ -79,13 +79,27 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 | --- | --- | --- |
 | **M7 · `finsoft-market` 能力补全** | ① 腾讯实时行业板块强弱榜（领涨/领跌）并接入大盘评分与快照；② 个股公告采集（东财主源 + 巨潮 `cninfo` 1h 名录缓存回退，带证券身份与日期校验）并接入 30 分钟缓存扫盘；③ `observe_with_fallback` 长窗失败按 fresh 双源近窗降级与评分卡超缓存（最高 660 根）补抓；④ `marketVerificationUrl` 白名单校验与账本持久化/恢复清理 | ✅ 已完成（59/59 全绿） |
 | **M8 · `crates/finsoft-ai` 与每日盘后复盘** | ① 统一 OpenAI 兼容 AI 客户端（`resolve_ai_endpoint_config`、`response_format` 400/422 自动降级、512 KiB 响应上限、`<think>` 剥离、凭据脱敏）；② 单标信号 AI 二次复核（严格量化结构化入参）；③ 每日盘后复盘（`build_outbound_review_payload` 正向白名单脱敏、`NewsContextProvider` Trait 与清洗、原子发布 `reviews/YYYY-MM-DD/` 归档、定时触发窗口 `15:30~15:45`、Bark 2800B UTF-8 截断）；④ 接入 `finsoft-engine` 配置解析与复盘推送 | ✅ 已完成（67/67 全绿） |
-| **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now\|target\|toggle`、`/api/watchlist/lookup\|save\|open-position\|strategy\|ack-migration\|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review\|email`、`/api/mail/summary\|test`、`/api/push/test`、`/api/plans/save\|delete\|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | 🔄 进行中 |
-| **M10 · `apps/tauri-app` 全终端壳** | 搭建 Tauri v2 工程（复用 `public/`，支持桌面系统托盘、单实例唤醒、IPC 传输适配 `public/api.js`、移动端打包配置）并验证编译/单测 | 🔲 待开始 |
+| **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now\|target\|toggle`、`/api/watchlist/lookup\|save\|open-position\|strategy\|ack-migration\|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review\|email`、`/api/mail/summary\|test`、`/api/push/test`、`/api/plans/save\|delete\|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | ✅ 已完成（69/69 全绿） |
+| **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建 Tauri v2 工程（复用 `public/`，支持桌面系统托盘、单实例唤醒、IPC 命令直连 `ShadowConsole::invoke_api`）并扩展 `public/api.js` 传输适配器（`TauriIpcTransport` / `RemoteHttpTransport`）；② 补齐生产切换与回退演练工具（一致性打包备份 `finsoft.sqlite` + `config.json` + `reviews/`、显式生产模式保护、Rust↔Node 双向演练） | 🔄 进行中 |
 | **M11 · 正式生产切换与回退验收（放最后）** | ① 补满连续 5 个交易日盘中+收盘影子验收；② 真实推送凭据送达核验；③ 开放生产账本模式开关 + 一致性备份（`finsoft.sqlite` + `config.json` + `reviews/`）+ 独立目录回退演练（Rust 写入后切回 Node 无损读取） | 🔲 待开始 |
 
 ---
 
 ## 五、分批执行流水记录（按时间倒序追加）
+
+### 2026-12-15 · M9 完成（Agent: Antigravity）
+- **变更文件**：
+  - `crates/finsoft-core/src/lib.rs`、`calendar.rs`、`daily.rs`、`replay.rs`、`rotation.rs`：公开回测回放类型与 `TradingCalendar: Clone`、`RotationResult: Serialize`；
+  - `crates/finsoft-market/src/symbol.rs`：公开 `Instrument::exchange_symbol()`；
+  - `crates/finsoft-engine/src/lib.rs`、`prefill.rs`、`push.rs`、`native_jobs.rs`、`scan/observed.rs`：公开风格基准与报价时效函数、拆分异步观察的同步检查点读取以保证 `Send` 调度安全；
+  - `crates/finsoft-storage/src/console.rs`（新增）、`lib.rs`：补齐控制台读视图（`console_state`、`signal_by_id`、`history_snapshot_raw`）及自选/计划/信号复核/邮件日志事务写入；
+  - `apps/server/src/assets.rs`、`settings_api.rs`、`backtest_api.rs`、`review_api.rs`、`state_view.rs`（新增）及 `session.rs`、`lib.rs`、`main.rs`、`tests/console.rs`：
+    - 完整托管 `public/` 16 个静态资源路由与严格 CSP 响应头；
+    - 覆盖 `docs/api-contract.md` 全部 HTTP 路由 + `ShadowConsole::invoke_api` 内部直调桥（供 M10 Tauri IPC 复用）；
+    - 新增 `AuthThrottle`（登录失败 3 次后触发指数退避 429）、禁止无远程令牌绑定 `0.0.0.0`、后台 `ScanRuntime` 定时循环（`FINSOFT_AUTO_SCHEDULE`）；
+    - HMAC-SHA256 `bindingToken` 签发/核验与自动新建策略绑定，配置原子落盘与端点绑定防密钥劫持；
+- **验证结果**：`cargo test --workspace --locked` **69 passed, 0 failed, 2 ignored**（含静态托管/CSP、非回环拒绝、429 退避限速、全量 CRUD/设置保存/防劫持、Mock OpenAI+Bark 每日复盘端到端、以及日线回测与 HMAC `bindingToken` 防篡改测试）。
+- **下一步**：推进 **M10（`apps/tauri-app` 全终端壳、`public/api.js` 传输适配，以及切换备份与双向回退演练工具）**。
 
 ### 2026-12-15 · M8 完成（Agent: Antigravity）
 - **新增 Crate**：`crates/finsoft-ai`（`config.rs`、`payload.rs`、`client.rs`、`archive.rs`、`lib.rs`）——复用既有锁定依赖，零新增外部包。

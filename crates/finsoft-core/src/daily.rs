@@ -305,7 +305,7 @@ pub struct DailyInput {
     pub bars: Vec<DailyBar>,
     pub raw_bars: Option<Vec<DailyBar>>,
     #[serde(default)]
-    history_evidence: ReplayEvidence,
+    pub history_evidence: ReplayEvidence,
     pub initial_capital: f64,
     #[serde(flatten)]
     pub costs: TradingCosts,
@@ -322,13 +322,13 @@ pub struct Period {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
-    selected_bars: usize,
-    available_bars: usize,
-    usable_signal_days: usize,
-    usable_signal_bars: usize,
-    in_sample_signal_bars: usize,
-    can_compare: bool,
-    can_rank: bool,
+    pub selected_bars: usize,
+    pub available_bars: usize,
+    pub usable_signal_days: usize,
+    pub usable_signal_bars: usize,
+    pub in_sample_signal_bars: usize,
+    pub can_compare: bool,
+    pub can_rank: bool,
 }
 
 #[derive(Serialize)]

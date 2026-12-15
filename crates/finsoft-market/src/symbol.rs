@@ -130,7 +130,7 @@ impl Instrument {
             && self.trade_supported()
             && !self.restricted(name)
     }
-    pub(crate) fn exchange_symbol(&self) -> Symbol {
+    pub fn exchange_symbol(&self) -> Symbol {
         Symbol {
             market: self.market.name().into(),
             code: self.code.clone(),
