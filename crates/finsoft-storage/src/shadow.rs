@@ -3,6 +3,7 @@ use rusqlite::{OpenFlags, OptionalExtension};
 use std::path::Path;
 
 const MARKER: &str = "rustShadowLedger";
+const NATIVE_PRODUCTION_MARKER: &str = "rustNativeLedger";
 const VERIFICATION_URL_KEY: &str = "marketVerificationUrl";
 
 impl LedgerReader {
@@ -34,11 +35,87 @@ impl LedgerWriter {
         Ok(())
     }
 
-    /// 清除影子账本标记，供将 Rust 演练目录还原为普通 Node 兼容账本时使用。
+    /// 清除影子/原生切库标记及 Rust 专属行情缓存域行，供回退给旧版 Node 干净挂载。
+    /// 严格保留自选、持仓、历史信号、送达回执、计划与其它配置项。
     pub fn clear_shadow_marker(&mut self) -> Result<(), LedgerWriteError> {
-        self.connection
-            .execute("DELETE FROM settings WHERE key=?", [MARKER])?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN (?,?)",
+            [MARKER, NATIVE_PRODUCTION_MARKER],
+        )?;
+        tx.execute(
+            "DELETE FROM market_daily_history WHERE sourceDomain=?",
+            [crate::SHADOW_HISTORY_DOMAIN],
+        )?;
+        tx.execute(
+            "DELETE FROM market_daily_references WHERE sourceDomain=?",
+            [crate::SHADOW_HISTORY_DOMAIN],
+        )?;
+        tx.execute(
+            "DELETE FROM market_daily_price_conflicts WHERE sourceDomain=?",
+            [crate::SHADOW_HISTORY_DOMAIN],
+        )?;
+        tx.execute(
+            "DELETE FROM market_rotation_history WHERE sourceDomain=?",
+            [crate::SHADOW_HISTORY_DOMAIN],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// 正式生产切换时的一次性幂等迁移：清理旧 Node 写入的非 Rust 行情缓存表，
+    /// 保留 100% 自选、持仓、历史信号、送达回执、Cron 计划与其余设置，并写入原生账本标记。
+    pub fn migrate_legacy_market_cache(&mut self) -> Result<usize, LedgerWriteError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let already: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [NATIVE_PRODUCTION_MARKER],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let legacy_rows: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM market_daily_history WHERE sourceDomain != ?",
+            [crate::SHADOW_HISTORY_DOMAIN],
+            |row| row.get(0),
+        )?;
+        if already.as_deref() == Some("1") && legacy_rows == 0 {
+            tx.commit()?;
+            return Ok(0);
+        }
+        tx.execute_batch(
+            "DELETE FROM market_daily_history WHERE sourceDomain != 'rust-shadow';
+             DELETE FROM market_daily_references WHERE sourceDomain != 'rust-shadow';
+             DELETE FROM market_daily_price_conflicts WHERE sourceDomain != 'rust-shadow';
+             DELETE FROM market_rotation_history WHERE sourceDomain != 'rust-shadow';
+             DELETE FROM market_snapshots;
+             DELETE FROM radar_snapshots;
+             DELETE FROM latest_target_snapshots;
+             DELETE FROM market_scan_pauses;",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES (?,'1')",
+            [NATIVE_PRODUCTION_MARKER],
+        )?;
+        tx.commit()?;
+        Ok(legacy_rows.max(0) as usize)
+    }
+
+    /// 是否已完成正式切换并由 Rust 原生引擎接管（非影子副本）。
+    pub fn is_native_production(&self) -> Result<bool, LedgerWriteError> {
+        let marker: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [NATIVE_PRODUCTION_MARKER],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(marker.as_deref() == Some("1"))
     }
 
     /// 用 SQLite 的一致性备份创建独立账本。原文件只读，生成文件由调用方指定且必须是新文件。

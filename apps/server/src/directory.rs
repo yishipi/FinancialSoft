@@ -102,21 +102,22 @@ pub fn prepare_shadow(
     Ok(target)
 }
 
-pub(crate) fn open_shadow(root: &Path) -> Result<LedgerWriter, LedgerWriteError> {
-    open_ledger(root, false)
-}
-
 pub(crate) fn open_ledger(
     root: &Path,
     allow_production: bool,
 ) -> Result<LedgerWriter, LedgerWriteError> {
     let path = root.join(LEDGER);
     require_plain_file(&path).map_err(|_| LedgerWriteError::Invalid("缺少账本文件"))?;
-    let writer = LedgerWriter::open_existing(path)?;
-    if !allow_production && !writer.is_shadow_copy()? {
+    let mut writer = LedgerWriter::open_existing(path)?;
+    let is_shadow = writer.is_shadow_copy()?;
+    if !allow_production && !is_shadow {
         return Err(LedgerWriteError::Invalid(
             "原生控制台默认只允许写入已创建的隔离账本（正式账本需在完成 5 日影子验收后显式开启）",
         ));
+    }
+    if allow_production && !is_shadow {
+        // 正式切换幂等清理旧 Node 非 Rust 行情缓存域（保留全部持仓、自选、信号与计划），写入原生账本标记。
+        let _ = writer.migrate_legacy_market_cache()?;
     }
     Ok(writer)
 }

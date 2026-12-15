@@ -5,11 +5,11 @@ use chrono::{DateTime, SecondsFormat};
 use finsoft_ai::{
     AiClient, DisabledNewsProvider, NewsContextProvider, is_daily_review_ai_configured,
     list_review_dates, publish_review_atomic, read_review_record, resolve_ai_endpoint_config,
-    sanitize_error_message, write_attempt_atomic,
+    sanitize_error_message, should_trigger_scheduled_review, write_attempt_atomic,
 };
 use finsoft_core::calendar::shanghai_time;
 use finsoft_engine::config::Config;
-use finsoft_storage::LedgerReader;
+use finsoft_storage::{LedgerReader, SHADOW_HISTORY_DOMAIN};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -143,6 +143,16 @@ pub(crate) async fn run_daily_review(
         String::new()
     };
 
+    let trigger = body
+        .get("trigger")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "manual" | "scheduled"))
+        .unwrap_or("manual");
+    let scheduled_at = if trigger == "scheduled" {
+        Value::String(iso_time(now_ms))
+    } else {
+        Value::Null
+    };
     let run_id = new_uuid_v4();
     let client = AiClient::new().map_err(|e| (e.status, e.code, e.message))?;
     let generated = match client
@@ -164,6 +174,8 @@ pub(crate) async fn run_daily_review(
                 &json!({
                     "version": run_id,
                     "status": "failed",
+                    "trigger": trigger,
+                    "scheduledAt": scheduled_at,
                     "error": safe_err,
                     "finishedAt": iso_time(now_ms)
                 }),
@@ -175,6 +187,8 @@ pub(crate) async fn run_daily_review(
     let meta = json!({
         "reviewDate": review_date,
         "status": "done",
+        "trigger": trigger,
+        "scheduledAt": scheduled_at,
         "title": generated.title,
         "brief": generated.brief,
         "model": endpoint.effective_model,
@@ -223,6 +237,33 @@ pub(crate) async fn run_daily_review(
         "brief": generated.brief,
         "push": push_outcome
     }))
+}
+
+/// 检查当前北京时间是否命中交易日定时复盘窗口（默认 15:30~15:45）且当日尚未完成/尝试；命中时执行并按配置自动推送。
+pub(crate) async fn maybe_run_scheduled_daily_review(
+    ledger_path: &Path,
+    reviews_dir: &Path,
+    cfg: &Config,
+    now_ms: i64,
+) -> Option<Result<Value, (u16, &'static str, String)>> {
+    let dr = cfg.daily_review_settings();
+    let ai_configured = is_daily_review_ai_configured(cfg.llm_settings(), dr);
+    let calendar = cfg.scan_settings(SHADOW_HISTORY_DOMAIN).inputs.calendar;
+    let today = shanghai_time(now_ms)?.date_naive().to_string();
+    let existing = read_review_record(reviews_dir, &today, false).ok().flatten();
+    let existing_meta = existing.as_ref().and_then(|r| r.meta.as_ref());
+    let last_attempt = existing.as_ref().and_then(|r| r.last_attempt.as_ref());
+    if !should_trigger_scheduled_review(now_ms, dr, ai_configured, calendar, existing_meta, last_attempt)
+    {
+        return None;
+    }
+    let payload = json!({
+        "date": today,
+        "force": false,
+        "push": dr.auto_push,
+        "trigger": "scheduled"
+    });
+    Some(run_daily_review(ledger_path, reviews_dir, cfg, &payload, now_ms).await)
 }
 
 pub(crate) async fn push_saved_review(

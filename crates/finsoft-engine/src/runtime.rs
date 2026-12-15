@@ -73,12 +73,40 @@ impl<'a, Jobs: RuntimeJobs, Transport: SummaryTransport> ScanRuntime<'a, Jobs, T
         channels: &'a [&'a str],
         alerts: ExitAlertPolicy,
     ) -> Result<Self, LedgerWriteError> {
+        Self::with_scheduler(
+            ledger,
+            settings,
+            jobs,
+            transport,
+            channels,
+            alerts,
+            ScanScheduler::default(),
+            false,
+        )
+    }
+
+    /// 构造带持久化 `ScanScheduler` 状态的运行时。
+    /// - `allow_production = false`：严格限定仅处理隔离影子副本（`is_shadow_copy()`）；
+    /// - `allow_production = true`：同时允许已通过切换迁移的原生生产账本（`is_native_production()`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_scheduler(
+        ledger: &'a mut LedgerWriter,
+        settings: &'a ScanSettings<'a>,
+        jobs: &'a mut Jobs,
+        transport: &'a mut Transport,
+        channels: &'a [&'a str],
+        alerts: ExitAlertPolicy,
+        scheduler: ScanScheduler,
+        allow_production: bool,
+    ) -> Result<Self, LedgerWriteError> {
+        let ledger_allowed = ledger.is_shadow_copy()?
+            || (allow_production && ledger.is_native_production()?);
         if settings.inputs.source_domain != SHADOW_HISTORY_DOMAIN
             || settings.inputs.decision_key.is_empty()
-            || !ledger.is_shadow_copy()?
+            || !ledger_allowed
         {
             return Err(LedgerWriteError::Invalid(
-                "定时调度需要独立影子账本与有效设置",
+                "定时调度需要已授权的独立影子账本或完成迁移的生产账本与有效设置",
             ));
         }
         Ok(Self {
@@ -88,8 +116,13 @@ impl<'a, Jobs: RuntimeJobs, Transport: SummaryTransport> ScanRuntime<'a, Jobs, T
             transport,
             channels,
             alerts,
-            scheduler: ScanScheduler::default(),
+            scheduler,
         })
+    }
+
+    /// 归还持久化调度器状态，便于外层事件循环在多轮之间保留下次扫盘时间与失败退避计数。
+    pub fn into_scheduler(self) -> ScanScheduler {
+        self.scheduler
     }
 
     /// 同一轮先领取一个到期计划，盘后也执行。只有无到期任务时才进入普通扫描。

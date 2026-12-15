@@ -1,7 +1,9 @@
 //! 组装 `/api/state`（全量与 `?health=1`）及评分卡汇总，字段契约对齐 `docs/api-contract.md`。
 
 use crate::review_api::review_status_summary;
-use finsoft_core::calendar::shanghai_time;
+use chrono::{Datelike, Timelike, Weekday};
+use finsoft_ai::SECRET_MASK;
+use finsoft_core::calendar::{TradingCalendar, shanghai_time};
 use finsoft_engine::{config::Config, prefill::stored_quote_current};
 use finsoft_storage::{ConsoleStateData, LedgerRow};
 use serde_json::{Map, Value, json};
@@ -52,16 +54,26 @@ pub(crate) fn build_console_state(
         }
     }
 
+    let last_scan_at = data
+        .market_snapshot
+        .as_ref()
+        .and_then(|row| row.get("capturedAt").cloned())
+        .unwrap_or(Value::Null);
     let scanner = json!({
         "enabled": scheduling_enabled,
         "scanning": scanning,
+        "session": market_session(now_ms, calendar),
+        "lastScanAt": last_scan_at,
+        "errorCount": 0,
+        "lastError": "",
         "marketDataError": market_data_error,
         "marketDecisionError": "",
         "targetDataErrors": target_data_errors,
         "verificationRequired": verification_required,
         "verificationUrl": data.market_verification_url
     });
-    let view = serde_json::to_value(cfg.public_view()).unwrap_or_default();
+    let mut view = serde_json::to_value(cfg.public_view()).unwrap_or_default();
+    attach_ui_settings(&mut view, cfg);
     let market_gateway = json!({
         "mode": "native",
         "configuredMode": view["configuredMarketMode"],
@@ -157,6 +169,126 @@ pub(crate) fn build_console_state(
                 "sh000852": "中证1000"
             }
         }
+    })
+}
+
+fn mask_secret(raw: &str) -> &'static str {
+    if raw.trim().is_empty() { "" } else { SECRET_MASK }
+}
+
+fn attach_ui_settings(view: &mut Value, cfg: &Config) {
+    let Some(obj) = view.as_object_mut() else {
+        return;
+    };
+    obj.entry("alertCooldownMinutes").or_insert_with(|| json!(30));
+    obj.entry("alertMinLevel").or_insert_with(|| json!("actionable"));
+    obj.entry("alertOnMarketSignal").or_insert_with(|| json!(true));
+    obj.entry("alertOnWatchlistSignal").or_insert_with(|| json!(true));
+    obj.entry("autoSleepSandbox").or_insert_with(|| json!(true));
+    obj.entry("hideAutomation").or_insert_with(|| json!(true));
+
+    let smtp = cfg.smtp_settings();
+    obj.insert(
+        "smtp".into(),
+        json!({
+            "enabled": smtp.enabled,
+            "host": smtp.host,
+            "port": smtp.port.unwrap_or(465),
+            "secure": smtp.secure,
+            "user": smtp.user,
+            "pass": mask_secret(&smtp.pass),
+            "from": smtp.from,
+            "to": smtp.to
+        }),
+    );
+    let push = cfg.push_settings();
+    obj.insert(
+        "push".into(),
+        json!({
+            "bark": {
+                "enabled": push.bark.enabled,
+                "deviceKey": mask_secret(&push.bark.device_key),
+                "serverUrl": if push.bark.server_url.is_empty() { "https://api.day.app" } else { &push.bark.server_url },
+                "sound": if push.bark.sound.is_empty() { "bell" } else { &push.bark.sound },
+                "level": if push.bark.level.is_empty() { "timeSensitive" } else { &push.bark.level }
+            },
+            "wxpusher": {
+                "enabled": push.wxpusher.enabled,
+                "appToken": mask_secret(&push.wxpusher.app_token),
+                "uids": push.wxpusher.uids
+            },
+            "pushplus": {
+                "enabled": push.pushplus.enabled,
+                "token": mask_secret(&push.pushplus.token)
+            },
+            "serverchan": {
+                "enabled": push.serverchan.enabled,
+                "sendKey": mask_secret(&push.serverchan.send_key)
+            }
+        }),
+    );
+}
+
+fn market_session(now_ms: i64, calendar: &TradingCalendar) -> Value {
+    let Some(dt) = shanghai_time(now_ms) else {
+        return json!({
+            "phase": "closed",
+            "label": "已收盘",
+            "isTrading": false,
+            "isPreOpen": false,
+            "shouldKeepWarm": false,
+            "time": { "dateStr": "", "weekday": 0, "hour": 0, "minute": 0, "second": 0, "minutesOfDay": 0, "label": "" }
+        });
+    };
+    let date = dt.date_naive();
+    let date_str = date.to_string();
+    let weekday = match dt.weekday() {
+        Weekday::Sun => 0,
+        Weekday::Mon => 1,
+        Weekday::Tue => 2,
+        Weekday::Wed => 3,
+        Weekday::Thu => 4,
+        Weekday::Fri => 5,
+        Weekday::Sat => 6,
+    };
+    let hour = dt.hour();
+    let minute = dt.minute();
+    let second = dt.second();
+    let m = hour * 60 + minute;
+    let time_obj = json!({
+        "dateStr": date_str,
+        "weekday": weekday,
+        "hour": hour,
+        "minute": minute,
+        "second": second,
+        "minutesOfDay": m,
+        "label": format!("{date_str} {hour:02}:{minute:02}:{second:02}")
+    });
+    if matches!(weekday, 0 | 6) {
+        return json!({"phase": "weekend", "label": "周末休市", "isTrading": false, "isPreOpen": false, "shouldKeepWarm": false, "time": time_obj});
+    }
+    if !calendar.is_open_day(date) {
+        return json!({"phase": "holiday", "label": "节假日休市", "isTrading": false, "isPreOpen": false, "shouldKeepWarm": false, "time": time_obj});
+    }
+    if (555..570).contains(&m) {
+        return json!({"phase": "pre_open", "label": "集合竞价", "isTrading": true, "isPreOpen": true, "shouldKeepWarm": true, "time": time_obj});
+    }
+    if (570..=690).contains(&m) {
+        return json!({"phase": "morning", "label": "早盘交易中", "isTrading": true, "isPreOpen": false, "shouldKeepWarm": true, "time": time_obj});
+    }
+    if (691..780).contains(&m) {
+        return json!({"phase": "midday_break", "label": "午间休市", "isTrading": false, "isPreOpen": false, "shouldKeepWarm": m >= 775, "time": time_obj});
+    }
+    if (780..=900).contains(&m) {
+        return json!({"phase": "afternoon", "label": "午盘交易中", "isTrading": true, "isPreOpen": false, "shouldKeepWarm": true, "time": time_obj});
+    }
+    json!({
+        "phase": "closed",
+        "label": if m < 555 { "盘前未开市" } else { "已收盘" },
+        "isTrading": false,
+        "isPreOpen": false,
+        "shouldKeepWarm": (550..555).contains(&m),
+        "time": time_obj
     })
 }
 

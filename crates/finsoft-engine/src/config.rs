@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{fmt, path::Path};
 
 /// 兼容现有 config.json，保留交易配置与推送凭据的读取边界。
+#[derive(Clone)]
 pub struct Config {
     view: ConfigView,
     costs: TradingCosts,
@@ -29,7 +30,7 @@ pub struct Config {
 }
 
 /// 本机接口只返回明确列出的运行参数，不传回原始配置对象。
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigView {
     market_mode: &'static str,

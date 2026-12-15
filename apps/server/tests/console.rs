@@ -976,3 +976,308 @@ async fn cutover_backup_and_rollback_guard_preserve_post_cutover_edits_for_node(
         serde_json::from_slice(&std::fs::read(preserved.join("config.json")).unwrap()).unwrap();
     assert_eq!(cfg_json["buyThreshold"], 72);
 }
+
+#[tokio::test]
+async fn production_ledger_migrates_legacy_cache_persists_scheduler_and_triggers_scheduled_review() {
+    use chrono::NaiveDate;
+    use finsoft_core::exchange::DailyBar;
+    use finsoft_engine::{
+        config::Config,
+        push::NotificationTransport,
+        runtime::{Dispatch, RadarResult, RuntimeJobs, ScanPurpose, ScanRuntime},
+        scan::ScanSettings,
+        scheduler::{ScanScheduler, SchedulerState},
+        summary::SummaryWork,
+    };
+    use finsoft_server::{ServerOptions, create_cutover_backup};
+    use finsoft_storage::{LedgerWriter, ShadowMarketWindow};
+    use rusqlite::{Connection, params};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct CountingJobs {
+        scans: usize,
+    }
+    impl RuntimeJobs for CountingJobs {
+        async fn scan(
+            &mut self,
+            _ledger: &mut LedgerWriter,
+            _settings: &ScanSettings<'_>,
+            _purpose: ScanPurpose,
+        ) -> Result<SummaryWork, String> {
+            self.scans += 1;
+            Ok(SummaryWork::default())
+        }
+        async fn radar(
+            &mut self,
+            _ledger: &mut LedgerWriter,
+            _settings: &ScanSettings<'_>,
+        ) -> Result<RadarResult, String> {
+            Ok(RadarResult {
+                ranked: Vec::new(),
+                pool_size: 18,
+            })
+        }
+        async fn scorecard(
+            &mut self,
+            _ledger: &mut LedgerWriter,
+            _settings: &ScanSettings<'_>,
+        ) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node-legacy");
+    let _ = node("seed", &source);
+
+    // 1. 在原生产库注入一条旧版 Node gateway 域的日线缓存行，模拟真实切库前状态
+    {
+        let conn = Connection::open(source.join("finsoft.sqlite")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO market_daily_history (symbol, sourceDomain, valid, snapshot) VALUES ('sh000001', 'gateway', 1, '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 复制到隔离演练目录，验证默认影子模式拒收，显式生产模式自动迁移旧缓存并开放调度
+    let prod = temp.path().join("prod-drill");
+    let _ = create_cutover_backup(&source, &prod).unwrap();
+
+    // 迁移前：ScanRuntime::new（影子模式）必须拒收正式账本
+    {
+        let cfg = Config::load(&prod.join("config.json"), None, None).unwrap();
+        let settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
+        let mut ledger = LedgerWriter::open_existing(prod.join("finsoft.sqlite")).unwrap();
+        let mut jobs = CountingJobs { scans: 0 };
+        let mut transport = NotificationTransport::new(
+            cfg.push_settings().clone(),
+            cfg.smtp_settings().clone(),
+        )
+        .unwrap();
+        assert!(
+            ScanRuntime::new(
+                &mut ledger,
+                &settings,
+                &mut jobs,
+                &mut transport,
+                &[],
+                cfg.exit_alerts(),
+            )
+            .is_err()
+        );
+    }
+
+    // 显式生产模式启动：自动清理旧 gateway 缓存域，写入 rustNativeLedger，并保留全部自选/持仓
+    let app = ShadowConsole::start_with_options(
+        &prod,
+        0,
+        ServerOptions {
+            allow_production_ledger: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let st = app.invoke_api("GET", "/api/state", json!({})).await.unwrap();
+    assert!(!st["watchlist"].as_array().unwrap().is_empty());
+
+    // 启动回环 mock OpenAI + mock Bark，验证定时盘后复盘（北京时间 15:30~15:45）精确触发与防重入
+    let ai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = ai_listener.local_addr().unwrap();
+    let ai_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = ai_listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf).await;
+            let body = json!({
+                "choices": [{
+                    "message": {
+                        "content": json!({
+                            "title": "定时复盘自动触发测试",
+                            "brief": "大盘震荡，持仓守位。",
+                            "markdown": "# 定时复盘自动触发测试\n\n北京时间 15:35 自动归档成功。"
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let bark_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bark_addr = bark_listener.local_addr().unwrap();
+    let bark_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = bark_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"code":200,"message":"success"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let _ = app
+        .invoke_api(
+            "POST",
+            "/api/settings/save",
+            json!({
+                "llm": {
+                    "enabled": true,
+                    "baseUrl": format!("http://{ai_addr}/v1"),
+                    "apiKey": "sk-sched-test-1234",
+                    "model": "mock-sched"
+                },
+                "dailyReview": {
+                    "enabled": true,
+                    "scheduleTime": "15:30",
+                    "autoPush": true
+                },
+                "push": {
+                    "bark": {
+                        "enabled": true,
+                        "serverUrl": format!("http://{bark_addr}"),
+                        "deviceKey": "dev-sched"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 2026-12-16 为周三交易日：15:20 不触发；15:35 自动触发并推送；15:36 不重复触发
+    let ts_1520 = chrono::DateTime::parse_from_rfc3339("2026-12-16T15:20:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let ts_1535 = chrono::DateTime::parse_from_rfc3339("2026-12-16T15:35:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let ts_1536 = chrono::DateTime::parse_from_rfc3339("2026-12-16T15:36:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+
+    assert!(app.tick_scheduled_review_at(ts_1520).await.is_none());
+    let triggered = app
+        .tick_scheduled_review_at(ts_1535)
+        .await
+        .expect("15:35 should trigger scheduled review")
+        .unwrap();
+    assert_eq!(triggered["title"], "定时复盘自动触发测试");
+    assert!(app.tick_scheduled_review_at(ts_1536).await.is_none());
+    ai_task.await.unwrap();
+    bark_task.await.unwrap();
+    app.close().await.unwrap();
+
+    // 2. 停服后直接核验：生产库已清理旧 gateway 缓存行、支持 Rust 写入日线、且 ScanScheduler 跨轮保留下次时间
+    {
+        let cfg = Config::load(&prod.join("config.json"), None, None).unwrap();
+        let settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
+        let mut ledger = LedgerWriter::open_existing(prod.join("finsoft.sqlite")).unwrap();
+        assert!(ledger.is_native_production().unwrap());
+        assert!(!ledger.is_shadow_copy().unwrap());
+
+        // 发布新的 Rust 原生日线窗口不会与旧 gateway 缓存冲突
+        let d = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let bars: Vec<DailyBar> = serde_json::from_value(json!([{
+            "date": "2026-12-16",
+            "open": 3200.0,
+            "high": 3220.0,
+            "low": 3190.0,
+            "close": 3210.0,
+            "volume": 100_000.0
+        }]))
+        .unwrap();
+        let ok = ledger
+            .publish_shadow_aux_history(&ShadowMarketWindow {
+                symbol: "sh000001",
+                target: "1.000001",
+                revision: 0,
+                raw: &bars,
+                adjusted: &bars,
+                vendors: vec!["tencent".into(), "sina".into()],
+                base: None,
+                revision_dates: Vec::new(),
+                calendar_dates: &[d],
+                resolved_raw: Vec::new(),
+                resolved_adjusted: Vec::new(),
+            })
+            .unwrap();
+        assert!(ok);
+
+        // ScanRuntime::with_scheduler(allow_production = true) 执行一轮并归还持久化 ScanScheduler
+        let mut jobs = CountingJobs { scans: 0 };
+        let mut transport = NotificationTransport::new(
+            cfg.push_settings().clone(),
+            cfg.smtp_settings().clone(),
+        )
+        .unwrap();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-16T10:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let sched_state = SchedulerState {
+            cadence: cfg.scan_cadence(),
+            ledger_writer_active: true,
+            busy: false,
+            switching_mode: false,
+            cron_due: false,
+        };
+        let mut runtime = ScanRuntime::with_scheduler(
+            &mut ledger,
+            &settings,
+            &mut jobs,
+            &mut transport,
+            &[],
+            cfg.exit_alerts(),
+            ScanScheduler::default(),
+            true,
+        )
+        .unwrap();
+        let first = runtime.tick(sched_state, || t0, || 0.5).await.unwrap();
+        assert!(matches!(first, Dispatch::Scan { .. }));
+        let persisted = runtime.into_scheduler();
+        assert_eq!(jobs.scans, 1);
+        assert!(persisted.next_scan_at().is_some_and(|next| next > t0));
+
+        // 5 秒后再次 tick（使用归还的持久化 scheduler）：未到 scanIntervalSeconds(17s) 必须为 Idle
+        let mut runtime2 = ScanRuntime::with_scheduler(
+            &mut ledger,
+            &settings,
+            &mut jobs,
+            &mut transport,
+            &[],
+            cfg.exit_alerts(),
+            persisted,
+            true,
+        )
+        .unwrap();
+        let second = runtime2
+            .tick(sched_state, || t0 + 5_000, || 0.5)
+            .await
+            .unwrap();
+        drop(runtime2);
+        assert_eq!(second, Dispatch::Idle);
+        assert_eq!(jobs.scans, 1);
+
+        // 确认旧 gateway 行已彻底清除
+        drop(ledger);
+        let conn = Connection::open(prod.join("finsoft.sqlite")).unwrap();
+        let legacy_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM market_daily_history WHERE sourceDomain = 'gateway'",
+                params![],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_left, 0);
+    }
+}

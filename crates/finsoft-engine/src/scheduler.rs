@@ -39,7 +39,7 @@ pub struct SchedulerState {
 }
 
 /// 用一个独占调度器状态推进下一次扫盘，同一轮事件不会重入。
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct ScanScheduler {
     next: Option<i64>,
     consecutive_failures: u32,

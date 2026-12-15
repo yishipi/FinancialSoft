@@ -108,7 +108,7 @@ pub fn run() {
             let console = tauri::async_runtime::block_on(
                 finsoft_server::ShadowConsole::start_with_options(&data_dir, 0, opts),
             )
-            .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+            .map_err(|err| err as Box<dyn std::error::Error>)?;
             let holder = Arc::new(Mutex::new(Some(console)));
             app.manage(DesktopState {
                 console: holder.clone(),
@@ -122,9 +122,13 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&open_item, &scan_item, &toggle_item, &quit_item])?;
 
             let holder_for_menu = holder.clone();
-            TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("A股脉搏 — 实时监控与量化决策")
+                .tooltip("A股脉搏 — 实时监控与量化决策");
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "open" => show_main_window(app),
                     "scan" => {

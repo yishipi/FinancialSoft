@@ -80,8 +80,8 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 | **M7 · `finsoft-market` 能力补全** | ① 腾讯实时行业板块强弱榜（领涨/领跌）并接入大盘评分与快照；② 个股公告采集（东财主源 + 巨潮 `cninfo` 1h 名录缓存回退，带证券身份与日期校验）并接入 30 分钟缓存扫盘；③ `observe_with_fallback` 长窗失败按 fresh 双源近窗降级与评分卡超缓存（最高 660 根）补抓；④ `marketVerificationUrl` 白名单校验与账本持久化/恢复清理 | ✅ 已完成（59/59 全绿） |
 | **M8 · `crates/finsoft-ai` 与每日盘后复盘** | ① 统一 OpenAI 兼容 AI 客户端（`resolve_ai_endpoint_config`、`response_format` 400/422 自动降级、512 KiB 响应上限、`<think>` 剥离、凭据脱敏）；② 单标信号 AI 二次复核（严格量化结构化入参）；③ 每日盘后复盘（`build_outbound_review_payload` 正向白名单脱敏、`NewsContextProvider` Trait 与清洗、原子发布 `reviews/YYYY-MM-DD/` 归档、定时触发窗口 `15:30~15:45`、Bark 2800B UTF-8 截断）；④ 接入 `finsoft-engine` 配置解析与复盘推送 | ✅ 已完成（67/67 全绿） |
 | **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now\|target\|toggle`、`/api/watchlist/lookup\|save\|open-position\|strategy\|ack-migration\|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review\|email`、`/api/mail/summary\|test`、`/api/push/test`、`/api/plans/save\|delete\|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | ✅ 已完成（69/69 全绿） |
-| **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建 Tauri v2 工程（复用 `public/`，桌面系统托盘、单实例互斥、IPC 命令 `finsoft_request` 直连 `ShadowConsole::invoke_api`，移动端强制远程瘦客户端防脑裂）并扩展 `public/api.js`（`TauriIpcTransport` / `RemoteHttpTransport`）及单测；② 补齐生产切换一致性备份（`VACUUM INTO` + `config.json` + `reviews/` + `cutover-manifest.json`）、目录校验、显式生产账本门禁与防静默覆盖双向回退演练（Rust→Node 全量自动化实测） | ✅ 已完成（70/70 Rust + 417/417 Node + 90/90 Python 全绿） |
-| **M11 · Windows 正式生产切换（待交易日实盘门禁）** | **代码与演练工具已就绪**；仅剩依赖实盘交易日与生产凭据的人工门禁：① 补满连续 5 个交易日盘中+收盘影子验收（当前 `0/5` 完整日）；② 真实 SMTP/Bark/微信凭据送达核验；③ 停旧 Node 后执行 `backup-cutover` → `serve-production ... --i-completed-5-day-shadow-soak`（或 Tauri 打包）正式切换 | ⏳ 待交易日影子满 5 天后由用户放行 |
+| **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建并实机编译链接 Tauri v2 工程（含 PNG/ICO 应用图标、`Cargo.lock`、`cargo build --locked` 通过，复用 `public/`，桌面系统托盘、单实例互斥、IPC 命令 `finsoft_request` 直连 `ShadowConsole::invoke_api`，移动端强制远程瘦客户端防脑裂）并扩展 `public/api.js`（`TauriIpcTransport` / `RemoteHttpTransport`）及单测；② 补齐生产切换一致性备份（`VACUUM INTO` + `config.json` + `reviews/` + `cutover-manifest.json`）、旧 Node 缓存域幂等迁移、持久化 `ScanScheduler` + `15:30~15:45` 自动盘后复盘、防静默覆盖双向回退演练，并通过实网 Rust 行情测试与真实 Chrome 全 7 视图 E2E | ✅ 已完成（71+2 Rust + Tauri build + Chrome E2E + 417 Node + 90 Python 全绿） |
+| **M11 · Windows 正式生产切换（纯交易日/人工门禁）** | **工程代码、Tauri 编译、实网采集与真实 Chrome E2E 已全部就绪**；当前仅剩依赖交易日历与用户实盘操作的 3 项人工门禁：① 补满连续 5 个交易日盘中+收盘影子验收（当前 `0/5` 完整日）；② 真实 SMTP/Bark/微信/AI 生产凭据实网送达核验；③ 停旧 Node 后执行 `backup-cutover` → `serve-production ... --i-completed-5-day-shadow-soak`（或 Tauri 安装包）正式切换 | ⏳ 仅剩交易日影子满 5 天 + 实网凭据人工放行 |
 
 ---
 
@@ -110,6 +110,30 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 ---
 
 ## 六、分批执行流水记录（按时间倒序追加）
+
+### 2026-12-15 · 工程收口 4 项全面修复与实机验收（Agent: Antigravity）
+- **修复内容**：
+  1. **生产模式调度与旧缓存域过渡**：
+     - `crates/finsoft-storage/src/shadow.rs`：新增 `LedgerWriter::migrate_legacy_market_cache()`（正式切库时幂等清理旧 Node `gateway`/`sandbox` 行情缓存表，保留 100% 自选、持仓、信号、回执、计划与设置，写入 `rustNativeLedger = '1'`）与 `is_native_production()`；回退清理 `clear_shadow_marker()` 同步清除 `rustNativeLedger` 及 Rust 专属缓存域行；
+     - `crates/finsoft-engine/src/runtime.rs`：保留 `ScanRuntime::new()` 严格影子门禁不变，新增 `ScanRuntime::with_scheduler(..., allow_production)` 与 `into_scheduler()`，支持显式生产账本调度；
+     - `apps/server/src/directory.rs`：`open_ledger(..., allow_production = true)` 自动执行幂等旧缓存迁移。
+  2. **后台调度持久化节拍与盘后自动 AI 复盘**：
+     - `crates/finsoft-engine/src/scheduler.rs`：`ScanScheduler` 派生 `Clone`；
+     - `apps/server/src/lib.rs`、`review_api.rs`：`spawn_scheduler` 跨轮保留 `ScanScheduler`（真实遵守 `scanIntervalSeconds` + 随机抖动 + 失败退避），并在后台循环挂接 `maybe_run_scheduled_daily_review`（交易日北京时间 `15:30~15:45` 自动触发、写入 `trigger="scheduled"` 防止重入、原子防并发且不阻塞行情扫盘）。
+  3. **`apps/tauri-app` 实机编译链接通过**：
+     - 生成 PNG/ICO 应用图标（`apps/tauri-app/src-tauri/icons/`），补齐 `tauri.conf.json` 图标清单与托盘默认图标，修复 `lib.rs` 错误类型转换，锁定 `apps/tauri-app/src-tauri/Cargo.lock`，在 `.gitignore` 忽略 `apps/tauri-app/src-tauri/target/`；
+     - 实测 `cargo check --locked` 与 `cargo build --locked` 全量编译链接通过（产出 Windows `finsoft-tauri-app.exe`，0 errors / 0 warnings）。
+  4. **实网行情 + 真实 Chrome 浏览器 E2E 冒烟**：
+     - 真实 Chromium 跑测直接暴露并修复了 `apps/server/src/state_view.rs` 中缺失的 `scanner.session`（`phase`/`label`/`time.label`）及脱敏后的 `settings.smtp` / `settings.push` 对象；
+     - 新增可重复执行的真实浏览器 E2E 脚本 `apps/server/tests/rust-chrome-e2e.mjs`：启动真实 `finsoft-server.exe`，用 headless Chromium 打开一次性 `#session=` 链接，遍历全部 7 个控制台视图、实网点击 `#btn-lookup` 识别 `SH600519`→`贵州茅台` 并保存入 SQLite、提交设置页保存，全程 **0 JS 报错 / 0 控制台报错 / 0 HTTP ≥400**。
+- **全套实测结果**：
+  - `cargo test --workspace --locked`：**71 passed, 0 failed, 2 ignored**
+  - `cargo test --workspace --locked -- --ignored`：**2 passed, 0 failed**（实网腾讯/新浪双源定稿与隔离账本全流程 `issues=[]`）
+  - `cargo check --locked` & `cargo build --locked --manifest-path apps/tauri-app/src-tauri/Cargo.toml`：**通过（0 errors / 0 warnings）**
+  - `node apps/server/tests/rust-chrome-e2e.mjs`：**通过（`RUST_CHROME_E2E_OK`）**
+  - `node scripts/export-golden-fixtures.js --check`：**6/6 一致**；`sync-gateway-market-rules.js --check`：**通过**
+  - `pytest services/market-gateway`：**90 passed, 0 failed**
+  - `npm test`：**417 passed, 0 failed, 8 skipped**
 
 ### 2026-12-15 · M10 完成 & 跨语言全量回归通过（Agent: Antigravity）
 - **提交记录**：`6e102b5` — `feat(phase5-m10): add Tauri v2 shell, api.js IPC/remote transports, and cutover/rollback drill tooling`

@@ -27,7 +27,7 @@ pub use cutover::{
     RollbackReport, create_cutover_backup, prepare_rollback, verify_data_directory,
 };
 pub use directory::prepare_shadow;
-use directory::{CONFIG, DirectoryLease, LEDGER, open_ledger, open_shadow};
+use directory::{CONFIG, DirectoryLease, LEDGER, open_ledger};
 use finsoft_ai::AiClient;
 use finsoft_core::exchange::Kind;
 use finsoft_engine::{
@@ -37,13 +37,16 @@ use finsoft_engine::{
     position::{PositionError, update_position},
     push::NotificationTransport,
     runtime::{RuntimeJobs, ScanPurpose, ScanRuntime},
-    scheduler::SchedulerState,
+    scheduler::{ScanScheduler, SchedulerState},
 };
 use finsoft_market::{Collector, HttpSources, Instrument};
 use finsoft_storage::{
     LedgerReader, LedgerWriteError, LedgerWriter, SHADOW_HISTORY_DOMAIN, WatchInsert, WatchUpdate,
 };
-use review_api::{get_daily_review, push_saved_review, run_daily_review, test_review_ai};
+use review_api::{
+    get_daily_review, maybe_run_scheduled_daily_review, push_saved_review, run_daily_review,
+    test_review_ai,
+};
 use serde_json::{Value, json};
 use session::{ConsoleSessions, ExchangeResult, random_token_bytes, token};
 use settings_api::{SettingsError, save_settings_file, test_push_channel};
@@ -108,6 +111,7 @@ struct AppState {
     origin: String,
     host: String,
     allow_any_host: bool,
+    allow_production_ledger: bool,
     root: PathBuf,
     public_dir: Option<PathBuf>,
     env_mode: Option<String>,
@@ -115,7 +119,9 @@ struct AppState {
     binding_key: [u8; 32],
     ledger: Arc<Mutex<LedgerWriter>>,
     scheduling: Arc<AtomicBool>,
+    scheduler_reset: Arc<AtomicBool>,
     scanning: Arc<AtomicBool>,
+    review_running: Arc<AtomicBool>,
     _lease: DirectoryLease,
 }
 
@@ -154,11 +160,14 @@ impl ShadowConsole {
         let host = listener.local_addr()?.to_string();
         let allow_any_host = !options.bind_ip.is_loopback();
         let scheduling = Arc::new(AtomicBool::new(options.auto_schedule));
+        let scheduler_reset = Arc::new(AtomicBool::new(false));
         let scanning = Arc::new(AtomicBool::new(false));
+        let review_running = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AppState {
             origin: format!("http://{host}"),
             host,
             allow_any_host,
+            allow_production_ledger: options.allow_production_ledger,
             root,
             public_dir: assets::resolve_public_dir(options.public_dir),
             env_mode,
@@ -166,7 +175,9 @@ impl ShadowConsole {
             binding_key: random_token_bytes()?,
             ledger,
             scheduling,
+            scheduler_reset,
             scanning,
+            review_running,
             _lease: lease,
         });
         let (stop, shutdown) = oneshot::channel();
@@ -219,6 +230,21 @@ impl ShadowConsole {
         res.map_err(|err| (err.status.as_u16(), err.code, err.message))
     }
 
+    /// 供集成测试与运维按指定时间戳触发一次定时盘后复盘判定（默认北京时间 15:30~15:45）。
+    pub async fn tick_scheduled_review_at(
+        &self,
+        now_ms: i64,
+    ) -> Option<Result<Value, (u16, &'static str, String)>> {
+        let cfg = config(&self.state).ok()?;
+        maybe_run_scheduled_daily_review(
+            &self.state.root.join(LEDGER),
+            &self.state.root.join("reviews"),
+            &cfg,
+            now_ms,
+        )
+        .await
+    }
+
     pub async fn close(mut self) -> Result<(), StartupError> {
         let _ = self.scheduler_stop.send(true);
         let _ = self.stop.send(());
@@ -231,12 +257,14 @@ impl ShadowConsole {
 }
 
 /// 单次扫盘入口：供云沙盒（如 InstaBox）脉冲式唤醒即跑即退使用。
+/// 默认仅允许影子副本，生产目录须显式设置 `FINSOFT_ALLOW_PRODUCTION_LEDGER=1`。
 pub async fn run_scan_once(root: &Path) -> Result<Value, StartupError> {
     let root = root.canonicalize()?;
     let _lease = DirectoryLease::acquire(&root)?;
     let env_mode = std::env::var("FINSOFT_MARKET_MODE").ok();
+    let allow_prod = std::env::var("FINSOFT_ALLOW_PRODUCTION_LEDGER").ok().as_deref() == Some("1");
     let cfg = Config::load(&root.join(CONFIG), None, env_mode.as_deref())?;
-    let mut ledger = open_shadow(&root)?;
+    let mut ledger = open_ledger(&root, allow_prod)?;
     let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
     let collector = Collector::new(
         HttpSources::new(Duration::from_secs(6))?,
@@ -253,11 +281,18 @@ pub async fn run_scan_once(root: &Path) -> Result<Value, StartupError> {
     }))
 }
 
+fn random_jitter() -> f64 {
+    random_token_bytes()
+        .map(|b| f64::from(u16::from_le_bytes([b[0], b[1]])) / f64::from(u16::MAX))
+        .unwrap_or(0.5)
+}
+
 fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let session_id = format!("srv-{}", millis());
+        let mut scheduler = ScanScheduler::default();
         loop {
             tokio::select! {
                 _ = stop.changed() => {
@@ -266,19 +301,38 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                     }
                 }
                 _ = ticker.tick() => {
+                    let cfg = match config(&state) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+
+                    // 1. 盘后自动 AI 复盘（默认 15:30~15:45）：独立原子互斥，不阻塞实时行情扫描。
+                    if !state.review_running.swap(true, Ordering::AcqRel) {
+                        let review_flag = state.review_running.clone();
+                        let ledger_path = state.root.join(LEDGER);
+                        let reviews_dir = state.root.join("reviews");
+                        let review_cfg = cfg.clone();
+                        tokio::spawn(async move {
+                            let _ = maybe_run_scheduled_daily_review(
+                                &ledger_path,
+                                &reviews_dir,
+                                &review_cfg,
+                                millis(),
+                            )
+                            .await;
+                            review_flag.store(false, Ordering::Release);
+                        });
+                    }
+
                     if !state.scheduling.load(Ordering::Relaxed) {
                         continue;
+                    }
+                    if state.scheduler_reset.swap(false, Ordering::AcqRel) {
+                        scheduler.reset();
                     }
                     if state.scanning.swap(true, Ordering::AcqRel) {
                         continue;
                     }
-                    let cfg = match config(&state) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            state.scanning.store(false, Ordering::Release);
-                            continue;
-                        }
-                    };
                     let cadence = cfg.scan_cadence();
                     let exit_alerts = cfg.exit_alerts();
                     let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
@@ -308,13 +362,16 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                         let collector = Collector::new(http, calendar);
                         let mut jobs = NativeMarketJobs::new(collector, session_id.clone());
                         let mut ledger = state.ledger.lock().await;
-                        if let Ok(mut runtime) = ScanRuntime::new(
+                        let saved = scheduler.clone();
+                        if let Ok(mut runtime) = ScanRuntime::with_scheduler(
                             &mut ledger,
                             &scan_settings,
                             &mut jobs,
                             &mut transport,
                             &enabled_channels,
                             exit_alerts,
+                            saved,
+                            state.allow_production_ledger,
                         ) {
                             let sched_state = SchedulerState {
                                 cadence,
@@ -323,7 +380,8 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                                 switching_mode: false,
                                 cron_due: false,
                             };
-                            let _ = runtime.tick(sched_state, millis, || 0.5).await;
+                            let _ = runtime.tick(sched_state, millis, random_jitter).await;
+                            scheduler = runtime.into_scheduler();
                         }
                     }
                     state.scanning.store(false, Ordering::Release);
@@ -845,7 +903,10 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
         }
         "/api/scan/toggle" => {
             let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            state.scheduling.store(enabled, Ordering::Release);
+            let prev = state.scheduling.swap(enabled, Ordering::AcqRel);
+            if enabled && !prev {
+                state.scheduler_reset.store(true, Ordering::Release);
+            }
             Ok(json!({
                 "enabled": enabled,
                 "scanning": state.scanning.load(Ordering::Relaxed)
