@@ -85,6 +85,106 @@ impl NotificationTransport {
         }
         channels
     }
+
+    /// 推送单条通用通知（用于通道连通性测试或信号补推）。
+    pub async fn send_raw(&self, channel: &str, title: &str, body: &str) -> Result<(), String> {
+        let body = if channel == "bark" {
+            finsoft_ai::truncate_bark_body(body, 2800)
+        } else {
+            body.to_owned()
+        };
+        let notification = Notification {
+            title: title.to_owned(),
+            body,
+            covered: Vec::new(),
+        };
+        if channel == "smtp" {
+            send_smtp(&self.smtp, &notification).await
+        } else {
+            self.http.send_content(channel, &notification).await
+        }
+    }
+
+    /// 推送每日盘后复盘简报：Bark 实施 ≤2800 UTF-8 字节安全截断，已送达通道自动跳过。
+    pub async fn send_daily_review(
+        &self,
+        review_date: &str,
+        title: &str,
+        brief: &str,
+        review_path: Option<&str>,
+        delivered_channels: &[String],
+    ) -> DailyReviewPushOutcome {
+        let enabled = self.enabled_channels();
+        if enabled.is_empty() {
+            return DailyReviewPushOutcome {
+                sent: false,
+                already_delivered: false,
+                channels: Vec::new(),
+                failed: Vec::new(),
+                error: "未启用任何推送通道".into(),
+            };
+        }
+        let pending: Vec<&'static str> = enabled
+            .into_iter()
+            .filter(|ch| !delivered_channels.iter().any(|done| done == ch))
+            .collect();
+        if pending.is_empty() {
+            return DailyReviewPushOutcome {
+                sent: false,
+                already_delivered: true,
+                channels: Vec::new(),
+                failed: Vec::new(),
+                error: String::new(),
+            };
+        }
+        let subject = if title.trim().is_empty() {
+            format!("【A股脉搏】{review_date} AI 盘后复盘")
+        } else {
+            format!("【A股脉搏】{review_date} {}", title.trim())
+        };
+        let mut full_body = brief.trim().to_owned();
+        if let Some(path) = review_path
+            && !path.is_empty()
+            && path.len() <= 240
+        {
+            full_body.push_str("\n\n本地归档：");
+            full_body.push_str(path);
+        }
+        let mut delivered = Vec::new();
+        let mut failed = Vec::new();
+        let mut errors = Vec::new();
+        for ch in pending {
+            let body = if ch == "bark" {
+                finsoft_ai::truncate_bark_body(brief.trim(), 2800)
+            } else {
+                full_body.clone()
+            };
+            match self.send_raw(ch, &subject, &body).await {
+                Ok(()) => delivered.push(ch.to_owned()),
+                Err(err) => {
+                    failed.push(ch.to_owned());
+                    errors.push(format!("{ch}: {err}"));
+                }
+            }
+        }
+        DailyReviewPushOutcome {
+            sent: !delivered.is_empty(),
+            already_delivered: false,
+            channels: delivered,
+            failed,
+            error: errors.join("；"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyReviewPushOutcome {
+    pub sent: bool,
+    pub already_delivered: bool,
+    pub channels: Vec<String>,
+    pub failed: Vec<String>,
+    pub error: String,
 }
 
 impl SummaryTransport for NotificationTransport {

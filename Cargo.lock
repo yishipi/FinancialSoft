@@ -318,6 +318,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "finsoft-ai"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "finsoft-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "finsoft-core"
 version = "0.1.0"
 dependencies = [
@@ -331,6 +344,7 @@ name = "finsoft-engine"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "finsoft-ai",
  "finsoft-core",
  "finsoft-market",
  "finsoft-storage",

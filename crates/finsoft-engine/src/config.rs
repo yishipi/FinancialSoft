@@ -6,6 +6,9 @@ use crate::{
     scoring::Thresholds,
     summary::ExitAlertPolicy,
 };
+use finsoft_ai::{
+    DailyReviewSettings, LlmSettings, SECRET_MASK, is_daily_review_ai_configured,
+};
 use finsoft_core::{calendar::TradingCalendar, costs::TradingCosts};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,6 +23,8 @@ pub struct Config {
     decision_key: String,
     smtp: SmtpSettings,
     push: PushSettings,
+    llm: LlmSettings,
+    daily_review: DailyReviewSettings,
     exit_alerts: ExitAlertPolicy,
 }
 
@@ -40,6 +45,8 @@ pub struct ConfigView {
     scan_outside_trading_hours: bool,
     trading_costs: Value,
     enabled_channels: Vec<&'static str>,
+    llm: Value,
+    daily_review: Value,
 }
 
 #[derive(Debug)]
@@ -153,6 +160,27 @@ impl Config {
             strong_only: raw["alertMinLevel"] == "strong",
             cooldown_minutes: optional_count(&raw["alertCooldownMinutes"], 30).max(1),
         };
+        let llm = read_llm(&raw["llm"])?;
+        let daily_review = read_daily_review(&raw["dailyReview"])?;
+        let ai_configured = is_daily_review_ai_configured(&llm, &daily_review);
+        let llm_view = json!({
+            "enabled": llm.enabled,
+            "triggerOnAlert": llm.trigger_on_alert,
+            "baseUrl": llm.base_url,
+            "apiKey": if llm.api_key.is_empty() { "" } else { SECRET_MASK },
+            "hasKey": !llm.api_key.is_empty(),
+            "model": llm.model,
+            "timeoutSeconds": llm.timeout_seconds,
+        });
+        let daily_review_view = json!({
+            "enabled": daily_review.enabled,
+            "scheduleTime": daily_review.schedule_time,
+            "model": daily_review.model,
+            "timeoutSeconds": daily_review.timeout_seconds,
+            "includeExactAmounts": daily_review.include_exact_amounts,
+            "autoPush": daily_review.auto_push,
+            "aiConfigured": ai_configured,
+        });
         let view = ConfigView {
             market_mode: effective,
             configured_market_mode: configured,
@@ -167,6 +195,8 @@ impl Config {
             scan_outside_trading_hours: bool_setting(raw, "scanOutsideTradingHours", false)?,
             trading_costs: json!({"commissionRate":costs.commission_rate,"minCommission":costs.min_commission,"slippageRate":costs.slippage_rate}),
             enabled_channels,
+            llm: llm_view,
+            daily_review: daily_review_view,
         };
         Ok(Self {
             view,
@@ -176,6 +206,8 @@ impl Config {
             decision_key,
             smtp,
             push,
+            llm,
+            daily_review,
             exit_alerts,
         })
     }
@@ -208,6 +240,22 @@ impl Config {
 
     pub fn exit_alerts(&self) -> ExitAlertPolicy {
         self.exit_alerts
+    }
+
+    pub fn llm_settings(&self) -> &LlmSettings {
+        &self.llm
+    }
+
+    pub fn daily_review_settings(&self) -> &DailyReviewSettings {
+        &self.daily_review
+    }
+
+    pub fn smtp_settings(&self) -> &SmtpSettings {
+        &self.smtp
+    }
+
+    pub fn push_settings(&self) -> &PushSettings {
+        &self.push
     }
 
     pub fn into_notification_transport(self) -> Result<NotificationTransport, String> {
@@ -293,4 +341,59 @@ fn read_smtp(raw: &Value) -> Result<SmtpSettings, InvalidConfig> {
         defaults.as_object_mut().unwrap().extend(config.clone());
     }
     serde_json::from_value(defaults).map_err(|_| InvalidConfig)
+}
+
+fn read_llm(raw: &Value) -> Result<LlmSettings, InvalidConfig> {
+    let mut out = LlmSettings::default();
+    let Some(obj) = raw.as_object() else {
+        return Ok(out);
+    };
+    if let Some(v) = obj.get("enabled") {
+        out.enabled = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    if let Some(v) = obj.get("triggerOnAlert") {
+        out.trigger_on_alert = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    if let Some(v) = obj.get("baseUrl").and_then(Value::as_str) {
+        out.base_url = v.trim().trim_end_matches('/').to_owned();
+    }
+    if let Some(v) = obj.get("apiKey").and_then(Value::as_str) {
+        out.api_key = v.trim().to_owned();
+    }
+    if let Some(v) = obj.get("model").and_then(Value::as_str) {
+        out.model = v.trim().to_owned();
+    }
+    if let Some(v) = obj.get("timeoutSeconds") {
+        out.timeout_seconds = optional_count(v, out.timeout_seconds).clamp(5, 180);
+    }
+    Ok(out)
+}
+
+fn read_daily_review(raw: &Value) -> Result<DailyReviewSettings, InvalidConfig> {
+    let mut out = DailyReviewSettings::default();
+    let Some(obj) = raw.as_object() else {
+        return Ok(out);
+    };
+    // 静默忽略旧配置残留 cliPath / cliPathError / effort / allowWebSearch
+    if let Some(v) = obj.get("enabled") {
+        out.enabled = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    if let Some(v) = obj.get("scheduleTime").and_then(Value::as_str)
+        && !v.trim().is_empty()
+    {
+        out.schedule_time = v.trim().to_owned();
+    }
+    if let Some(v) = obj.get("model").and_then(Value::as_str) {
+        out.model = v.trim().to_owned();
+    }
+    if let Some(v) = obj.get("timeoutSeconds") {
+        out.timeout_seconds = optional_count(v, out.timeout_seconds).clamp(30, 300);
+    }
+    if let Some(v) = obj.get("includeExactAmounts") {
+        out.include_exact_amounts = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    if let Some(v) = obj.get("autoPush") {
+        out.auto_push = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    Ok(out)
 }
