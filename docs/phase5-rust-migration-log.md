@@ -80,14 +80,58 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 | **M7 · `finsoft-market` 能力补全** | ① 腾讯实时行业板块强弱榜（领涨/领跌）并接入大盘评分与快照；② 个股公告采集（东财主源 + 巨潮 `cninfo` 1h 名录缓存回退，带证券身份与日期校验）并接入 30 分钟缓存扫盘；③ `observe_with_fallback` 长窗失败按 fresh 双源近窗降级与评分卡超缓存（最高 660 根）补抓；④ `marketVerificationUrl` 白名单校验与账本持久化/恢复清理 | ✅ 已完成（59/59 全绿） |
 | **M8 · `crates/finsoft-ai` 与每日盘后复盘** | ① 统一 OpenAI 兼容 AI 客户端（`resolve_ai_endpoint_config`、`response_format` 400/422 自动降级、512 KiB 响应上限、`<think>` 剥离、凭据脱敏）；② 单标信号 AI 二次复核（严格量化结构化入参）；③ 每日盘后复盘（`build_outbound_review_payload` 正向白名单脱敏、`NewsContextProvider` Trait 与清洗、原子发布 `reviews/YYYY-MM-DD/` 归档、定时触发窗口 `15:30~15:45`、Bark 2800B UTF-8 截断）；④ 接入 `finsoft-engine` 配置解析与复盘推送 | ✅ 已完成（67/67 全绿） |
 | **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now\|target\|toggle`、`/api/watchlist/lookup\|save\|open-position\|strategy\|ack-migration\|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review\|email`、`/api/mail/summary\|test`、`/api/push/test`、`/api/plans/save\|delete\|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | ✅ 已完成（69/69 全绿） |
-| **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建 Tauri v2 工程（复用 `public/`，支持桌面系统托盘、单实例唤醒、IPC 命令直连 `ShadowConsole::invoke_api`）并扩展 `public/api.js` 传输适配器（`TauriIpcTransport` / `RemoteHttpTransport`）；② 补齐生产切换与回退演练工具（一致性打包备份 `finsoft.sqlite` + `config.json` + `reviews/`、显式生产模式保护、Rust↔Node 双向演练） | 🔄 进行中 |
-| **M11 · 正式生产切换与回退验收（放最后）** | ① 补满连续 5 个交易日盘中+收盘影子验收；② 真实推送凭据送达核验；③ 开放生产账本模式开关 + 一致性备份（`finsoft.sqlite` + `config.json` + `reviews/`）+ 独立目录回退演练（Rust 写入后切回 Node 无损读取） | 🔲 待开始 |
+| **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建 Tauri v2 工程（复用 `public/`，桌面系统托盘、单实例互斥、IPC 命令 `finsoft_request` 直连 `ShadowConsole::invoke_api`，移动端强制远程瘦客户端防脑裂）并扩展 `public/api.js`（`TauriIpcTransport` / `RemoteHttpTransport`）及单测；② 补齐生产切换一致性备份（`VACUUM INTO` + `config.json` + `reviews/` + `cutover-manifest.json`）、目录校验、显式生产账本门禁与防静默覆盖双向回退演练（Rust→Node 全量自动化实测） | ✅ 已完成（70/70 Rust + 417/417 Node + 90/90 Python 全绿） |
+| **M11 · Windows 正式生产切换（待交易日实盘门禁）** | **代码与演练工具已就绪**；仅剩依赖实盘交易日与生产凭据的人工门禁：① 补满连续 5 个交易日盘中+收盘影子验收（当前 `0/5` 完整日）；② 真实 SMTP/Bark/微信凭据送达核验；③ 停旧 Node 后执行 `backup-cutover` → `serve-production ... --i-completed-5-day-shadow-soak`（或 Tauri 打包）正式切换 | ⏳ 待交易日影子满 5 天后由用户放行 |
 
 ---
 
-## 五、分批执行流水记录（按时间倒序追加）
+## 五、正式切换与回退操作手册（M11 放行后按序执行）
+
+```powershell
+$base = 'C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust'
+$env:RUSTUP_HOME = "$base\rustup"; $env:CARGO_HOME = "$base\cargo"; $env:PATH = "$base\cargo\bin;$env:PATH"
+
+# 1. 停止旧版 Node 服务与定时器后，对生产目录做一致性打包备份（SQLite VACUUM INTO + config.json + reviews/ + SHA-256 清单）
+cargo run -p finsoft-server -- backup-cutover .\data .\backups\pre-rust-cutover
+
+# 2. 独立核验备份目录与原目录完整性
+cargo run -p finsoft-server -- verify-dir .\backups\pre-rust-cutover
+
+# 3. 确认已满 5/5 交易日盘中+收盘影子验收且真实推送送达后，显式解锁生产账本启动（或打包 apps/tauri-app）
+cargo run -p finsoft-server -- serve-production .\data 3210 --i-completed-5-day-shadow-soak
+
+# 4. 如需回退到旧版 Node：严禁直接覆盖！先经 rollback-prepare 比对并保留 Rust 期间新增持仓/设置/复盘：
+#    - 默认保留模式（推荐，保留切换后新增持仓、配置与复盘，且自动移除影子标记）：
+cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\data .\data-rollback
+#    - 严格模式（若切换后存在任何新增/修改，直接报错拒绝覆盖）：
+cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\data .\data-rollback --strict
+```
+
+---
+
+## 六、分批执行流水记录（按时间倒序追加）
+
+### 2026-12-15 · M10 完成 & 跨语言全量回归通过（Agent: Antigravity）
+- **提交记录**：`6e102b5` — `feat(phase5-m10): add Tauri v2 shell, api.js IPC/remote transports, and cutover/rollback drill tooling`
+- **变更文件**：
+  - `public/api.js`、`test/ui-matrix.test.js`：实现 `createTauriIpcTransport`（自动探测 `__TAURI_INTERNALS__.invoke`，支持 `AbortSignal` 与结构化错误码解析）与 `createRemoteHttpTransport`（URL 归一化、按源持久化会话、401 清理）；
+  - `apps/tauri-app/`（`src-tauri/Cargo.toml`、`tauri.conf.json`、`capabilities/default.json`、`build.rs`、`src/lib.rs`、`src/main.rs`、`README.md`）与根 `Cargo.toml`（`exclude` 隔离以保持主工作区离线可测）：零构建复用 `public/`，桌面端含单实例锁、系统托盘与关闭最小化，移动端严格遵循单主账本瘦客户端模式；
+  - `crates/finsoft-storage/src/shadow.rs`：新增 `LedgerReader::quick_check`、`LedgerWriter::backup_consistent`（`VACUUM INTO`）、`LedgerWriter::clear_shadow_marker`；
+  - `apps/server/src/cutover.rs`（新增）、`directory.rs`、`lib.rs`、`main.rs`、`tests/console.rs`：实现 `create_cutover_backup`、`verify_data_directory`、`prepare_rollback`（`StrictRestoreRejectIfDirty` 防静默覆盖 / `PreservePostCutover` 无损保留新增持仓、配置与复盘）、`ServerOptions.allow_production_ledger`（默认 `false` 保护生产账本）及 `serve-production --i-completed-5-day-shadow-soak` CLI。
+- **跨语言全量回归结果**：
+  - `cargo test --workspace --locked`：**70 passed, 0 failed, 2 ignored**（含全栈切换备份、严格模式拒覆盖与保留模式切回真实 Node 重启核验）
+  - `node scripts/export-golden-fixtures.js --check`：**6/6 一致**
+  - `node scripts/sync-gateway-market-rules.js --check`：**通过**
+  - `pytest services/market-gateway`：**90 passed, 0 failed**
+  - `npm test`：**417 passed, 0 failed, 8 skipped**（8 项为按需开启的 Chrome 浏览器测试，共 425 项）
+- **剩余交接项（M11 人工/交易日门禁）**：
+  1. 连续 5 个交易日盘中 + 收盘并行影子验收（目前 `0/5` 完整日，仅完成 2026-12-15 收盘窗）；
+  2. 真实推送凭据（SMTP/Bark/微信通道）实网送达核验；
+  3. 首次打包 `apps/tauri-app` 时联网安装 Tauri CLI v2 并运行 `cargo tauri build`；
+  4. 满足上述 1–2 项后，按上文《正式切换与回退操作手册》切换 Windows 正式账本。
 
 ### 2026-12-15 · M9 完成（Agent: Antigravity）
+- **提交记录**：`f3d4ea3` — `feat(phase5-m9): complete Rust HTTP API contract, static public hosting, scheduler, and security baseline`
 - **变更文件**：
   - `crates/finsoft-core/src/lib.rs`、`calendar.rs`、`daily.rs`、`replay.rs`、`rotation.rs`：公开回测回放类型与 `TradingCalendar: Clone`、`RotationResult: Serialize`；
   - `crates/finsoft-market/src/symbol.rs`：公开 `Instrument::exchange_symbol()`；
