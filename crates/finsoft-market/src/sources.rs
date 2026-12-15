@@ -41,6 +41,7 @@ pub enum Vendor {
     Sina,
     Eastmoney,
     Sohu,
+    Cninfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,8 +63,24 @@ impl Vendor {
                     && instrument.market() != Market::BJ
                     && instrument.kind() == Kind::Stock
             }
+            Self::Cninfo => false,
         }
     }
+}
+
+/// 报价、日 K 和验证入口共用同一组腾讯行情主机白名单。
+pub fn is_tencent_verification_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && matches!(
+            parsed.host_str(),
+            Some("qt.gtimg.cn" | "ifzq.gtimg.cn" | "web.ifzq.gtimg.cn" | "proxy.finance.qq.com")
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -139,6 +156,7 @@ pub struct HttpSources {
     http: Client,
     eastmoney: Semaphore,
     throttled: Mutex<BTreeMap<Vendor, Instant>>,
+    pub(crate) cninfo_catalog: Mutex<Option<(Instant, BTreeMap<String, String>)>>,
 }
 
 impl HttpSources {
@@ -151,6 +169,7 @@ impl HttpSources {
             http,
             eastmoney: Semaphore::new(3),
             throttled: Mutex::new(BTreeMap::new()),
+            cninfo_catalog: Mutex::new(None),
         })
     }
 
@@ -249,6 +268,24 @@ impl HttpSources {
 
     pub(crate) fn request(&self, url: &str, referer: &'static str) -> RequestBuilder {
         self.http.get(url).header(header::REFERER, referer)
+    }
+
+    pub(crate) fn post_form(
+        &self,
+        url: &str,
+        referer: &'static str,
+        fields: &[(&str, String)],
+    ) -> RequestBuilder {
+        let body = fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.http
+            .post(url)
+            .header(header::REFERER, referer)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
     }
 
     async fn tencent_daily(
@@ -456,9 +493,26 @@ impl Sources for HttpSources {
                     .map_err(|_| error(Failure::InvalidData))?;
                 sohu_window(payload, instrument, &request, calendar).map_err(error)
             }
+            Vendor::Cninfo => Err(error(Failure::Missing)),
         }
     }
 }
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 pub(crate) fn json_for(body: &[u8], vendor: Vendor) -> Result<Value, SourceError> {
     serde_json::from_slice(body).map_err(|_| SourceError::new(vendor, Failure::InvalidData))

@@ -16,7 +16,9 @@ use finsoft_core::{
     exchange::{DailyBar, Kind},
     short_term::radar_strength,
 };
-use finsoft_market::{Collector, Instrument, Observation};
+use finsoft_market::{
+    Announcement, Collector, Instrument, Observation, Pause, is_tencent_verification_url,
+};
 use finsoft_storage::{LedgerRow, LedgerWriter, WatchVersion};
 use serde_json::json;
 use std::{
@@ -25,6 +27,7 @@ use std::{
 };
 
 const HISTORY_BARS: usize = 260;
+const ANNOUNCEMENT_CACHE_MS: i64 = 1_800_000;
 
 /// Node 固定轮动池顺序同时作为同分时的排行顺序。
 const RADAR_POOL: [(&str, &str); 18] = [
@@ -53,6 +56,7 @@ pub struct NativeMarketJobs {
     collector: Collector,
     session: String,
     sequence: u64,
+    announcements: HashMap<String, (i64, Vec<Announcement>)>,
 }
 
 impl NativeMarketJobs {
@@ -61,6 +65,7 @@ impl NativeMarketJobs {
             collector,
             session,
             sequence: 0,
+            announcements: HashMap::new(),
         }
     }
 
@@ -70,12 +75,63 @@ impl NativeMarketJobs {
     }
 
     async fn observe(&self, ledger: &LedgerWriter, code: &str) -> Result<Observation, String> {
+        self.observe_limit(ledger, code, HISTORY_BARS).await
+    }
+
+    async fn observe_limit(
+        &self,
+        ledger: &LedgerWriter,
+        code: &str,
+        limit: usize,
+    ) -> Result<Observation, String> {
         let instrument = code
             .parse::<Instrument>()
             .map_err(|_| format!("证券代码无效 {code}"))?;
-        collect_shadow_observation(ledger, &self.collector, instrument, HISTORY_BARS)
+        collect_shadow_observation(ledger, &self.collector, instrument, limit)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    fn sync_verification_state(&self, ledger: &mut LedgerWriter, observed: &Observation) {
+        if observed.pause == Some(Pause::VerificationRequired) {
+            if let Some(url) = observed.verification_url
+                && is_tencent_verification_url(url)
+            {
+                let _ = ledger.save_market_verification_url(url);
+            }
+        } else if observed.history.is_some()
+            && observed
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.vendor == finsoft_market::Vendor::Tencent)
+        {
+            let _ = ledger.clear_market_verification_url();
+        }
+    }
+
+    async fn fetch_announcements(
+        collector: &Collector,
+        cache: &mut HashMap<String, (i64, Vec<Announcement>)>,
+        symbol: &Instrument,
+    ) -> Vec<String> {
+        if symbol.kind() != Kind::Stock {
+            return Vec::new();
+        }
+        let code = symbol.provider_code();
+        let now = system_ms();
+        if let Some((fetched_at, items)) = cache.get(&code)
+            && now.saturating_sub(*fetched_at) < ANNOUNCEMENT_CACHE_MS
+        {
+            return items.iter().map(|a| a.title.clone()).collect();
+        }
+        match collector.announcements(symbol, 6).await {
+            Ok(items) => {
+                let titles = items.iter().map(|a| a.title.clone()).collect();
+                cache.insert(code, (now, items));
+                titles
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     async fn prepare_style(
@@ -129,6 +185,7 @@ impl NativeMarketJobs {
             .shadow_scan_targets()
             .map_err(|error| error.to_string())?;
         let sh = self.observe(ledger, "sh000001").await?;
+        self.sync_verification_state(ledger, &sh);
         let overview = self.collector.market_overview(&sh).await;
         let id = self.next_id();
         let phase = session_phase(overview.captured_at, settings.inputs.calendar);
@@ -172,6 +229,7 @@ impl NativeMarketJobs {
                     continue;
                 }
             };
+            self.sync_verification_state(ledger, &observed);
             let id = self.next_id();
             let watch = watch_version(&row).ok_or("自选账本缺少决策版本")?;
             let secid = observed.instrument.secid();
@@ -192,12 +250,14 @@ impl NativeMarketJobs {
                 None
             };
             let strategy = strategy_bars(&observed, code, &secid, settings, preference);
-            let flow = self
-                .collector
-                .fund_flow(&observed.instrument)
-                .await
-                .ok()
-                .flatten();
+            let collector = &self.collector;
+            let ann_cache = &mut self.announcements;
+            let (flow, ann_titles) = tokio::join!(
+                collector.fund_flow(&observed.instrument),
+                Self::fetch_announcements(collector, ann_cache, &observed.instrument),
+            );
+            let flow = flow.ok().flatten();
+            let ann_refs: Vec<&str> = ann_titles.iter().map(String::as_str).collect();
             let outcome = record_observed_target(
                 ledger,
                 ObservedTarget {
@@ -209,7 +269,7 @@ impl NativeMarketJobs {
                     observation: &observed,
                     analysis: PreparedTarget {
                         daily_bars: &[],
-                        announcements: &[],
+                        announcements: &ann_refs,
                         strategy_bars: &strategy,
                         benchmark_bars: &market_bars,
                         style_bars: style.map(|style| style.3.as_slice()),
@@ -342,6 +402,26 @@ impl RuntimeJobs for NativeMarketJobs {
         ledger: &mut LedgerWriter,
         settings: &ScanSettings<'_>,
     ) -> Result<Vec<String>, String> {
+        let now = system_ms();
+        let missing =
+            crate::scorecard::pending_scorecard_fetches(ledger, settings.inputs.calendar, now)
+                .map_err(|error| error.to_string())?;
+        for (instrument, limit) in missing {
+            let code = instrument.provider_code();
+            let secid = instrument.secid();
+            if let Ok(fallback) = self
+                .collector
+                .observe_with_fallback(instrument, limit, HISTORY_BARS, None)
+                .await
+            {
+                self.sync_verification_state(ledger, &fallback.observation);
+                if let Some((window, _)) =
+                    verified_window(&fallback.observation, &code, &secid, settings, system_ms())
+                {
+                    let _ = ledger.publish_shadow_aux_history(&window);
+                }
+            }
+        }
         crate::scorecard::evaluate_cached_scorecard(ledger, settings.inputs.calendar, system_ms())
             .map_err(|error| error.to_string())
     }

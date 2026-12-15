@@ -815,6 +815,8 @@ fn publish(
         benchmark_ready: true,
         eastmoney_error: None,
         breadth,
+        top_sectors: Vec::new(),
+        bottom_sectors: Vec::new(),
     };
     publish_market_scan(
         writer,
@@ -873,4 +875,139 @@ fn seed_exit(db: &Path, fixture: &Value, writer: &mut LedgerWriter, now: i64) {
             false,
         )
         .unwrap();
+}
+
+#[test]
+fn market_sectors_verification_url_and_scorecard_backfill_work_in_shadow_ledger() {
+    use finsoft_engine::scorecard::pending_scorecard_fetches;
+    use finsoft_market::SectorRank;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("node.sqlite");
+    let shadow = tmp.path().join("shadow.sqlite");
+    let fixture = oracle(&source);
+    let mut writer = LedgerWriter::create_shadow_copy(&source, &shadow).unwrap();
+    let calendar = TradingCalendar::default();
+    let cfg = settings(&fixture, &calendar);
+    let now = fixture["now"].as_i64().unwrap();
+
+    // 1. 验证 URL 持久化与恢复清理
+    assert_eq!(writer.market_verification_url().unwrap(), None);
+    writer
+        .save_market_verification_url("https://qt.gtimg.cn/q=sh000001")
+        .unwrap();
+    assert_eq!(
+        writer.market_verification_url().unwrap().as_deref(),
+        Some("https://qt.gtimg.cn/q=sh000001")
+    );
+    writer.clear_market_verification_url().unwrap();
+    assert_eq!(writer.market_verification_url().unwrap(), None);
+
+    // 2. 行业板块强弱榜进入大盘评分与快照载荷
+    let sh_obs = observation(&fixture);
+    let overview = MarketOverview {
+        captured_at: now,
+        indices: vec![sh_obs.quote.clone().unwrap(), quote(&fixture["sz"])]
+            .into_iter()
+            .map(|quote| IndexObservation {
+                quote,
+                quote_status: QuoteStatus::Current,
+                aligned: true,
+            })
+            .collect(),
+        total_amount: Some(1.3e12),
+        benchmark_ready: true,
+        eastmoney_error: None,
+        breadth: Breadth::default(),
+        top_sectors: vec![
+            SectorRank {
+                code: "pt01".into(),
+                name: "半导体".into(),
+                pct_change: Some(4.2),
+                main_net_inflow: 5e9,
+                up_count: 50,
+                down_count: 5,
+                leader_name: "中芯国际".into(),
+            },
+            SectorRank {
+                code: "pt02".into(),
+                name: "软件".into(),
+                pct_change: Some(3.6),
+                main_net_inflow: 3e9,
+                up_count: 40,
+                down_count: 8,
+                leader_name: "金山办公".into(),
+            },
+            SectorRank {
+                code: "pt03".into(),
+                name: "通信".into(),
+                pct_change: Some(2.9),
+                main_net_inflow: 2e9,
+                up_count: 35,
+                down_count: 10,
+                leader_name: "中际旭创".into(),
+            },
+        ],
+        bottom_sectors: vec![SectorRank {
+            code: "pt09".into(),
+            name: "煤炭".into(),
+            pct_change: Some(-0.4),
+            main_net_inflow: -2e8,
+            up_count: 8,
+            down_count: 20,
+            leader_name: "中国神华".into(),
+        }],
+    };
+    let outcome = publish_market_scan(
+        &mut writer,
+        MarketScan {
+            id: "mkt-sector-test",
+            session: "test",
+            phase: "after_close",
+            decision_key: cfg.inputs.decision_key,
+            observation: &sh_obs,
+            overview: &overview,
+            trigger: ScanTrigger::Manual,
+        },
+        &cfg,
+        || now,
+    )
+    .unwrap();
+    assert_eq!(outcome, MarketScanOutcome::Published);
+    let snap = LedgerReader::open(&shadow).unwrap().snapshot().unwrap();
+    let market_sig = snap
+        .latest_signals
+        .iter()
+        .find(|row| row["targetKey"] == "MARKET")
+        .unwrap();
+    let dims: Value = serde_json::from_str(market_sig["dimensions"].as_str().unwrap()).unwrap();
+    let sector_score = dims
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"] == "sector")
+        .unwrap()["score"]
+        .as_u64()
+        .unwrap();
+    assert!(sector_score > 50, "强势板块应拉升行业维度分：{sector_score}");
+
+    // 3. 评分卡识别缓存缺失及历史起点不足标的，返回所需窗口长度
+    let db = rusqlite::Connection::open(&shadow).unwrap();
+    db.execute(
+        "INSERT INTO signals (id,targetKey,targetName,targetKind,capturedAt,price,pctChange,score,action,actionLabel,confidence,dimensions,reasons,risks,levels)
+         VALUES ('old-scorecard-sig','1.600519','贵州茅台','stock','2024-06-03T07:00:00.000Z',1500.0,1.2,76,'buy','建议买入',78,'[]','[]','[]','{\"quoteDate\":\"2024-06-03\"}')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let fetches = pending_scorecard_fetches(&mut writer, &calendar, now).unwrap();
+    let moutai = fetches
+        .iter()
+        .find(|(inst, _)| inst.provider_code() == "sh600519")
+        .expect("应识别出缺失缓存的贵州茅台");
+    assert!(
+        moutai.1 > 260 && moutai.1 <= 660,
+        "2024-06-03 信号应触发超 260 根长窗补抓，实际={}",
+        moutai.1
+    );
 }

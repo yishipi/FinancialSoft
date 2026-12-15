@@ -142,6 +142,15 @@ impl Observation {
     }
 }
 
+/// 长窗采集中允许近窗降级保活时的封装结果，保持 `Observation` 影子契约不变。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackObservation {
+    pub observation: Observation,
+    pub archive_limited: bool,
+    pub archive_requested_count: usize,
+}
+
 pub struct Collector {
     pub(crate) sources: HttpSources,
     pub(crate) calendar: TradingCalendar,
@@ -178,6 +187,65 @@ impl Collector {
         )
         .await
     }
+
+    /// 长窗双源未达成时按 fresh 近窗重新独立核验（绝不复用旧票或长窗残留票）。
+    pub async fn observe_with_fallback(
+        &self,
+        symbol: Instrument,
+        limit: usize,
+        fallback_limit: usize,
+        prior: Option<&HistoryCheckpoint>,
+    ) -> Result<FallbackObservation, &'static str> {
+        observe_with_fallback_using(
+            &self.sources,
+            &self.calendar,
+            symbol,
+            limit,
+            fallback_limit,
+            system_millis,
+            prior,
+        )
+        .await
+    }
+}
+
+async fn observe_with_fallback_using(
+    sources: &impl Sources,
+    calendar: &TradingCalendar,
+    symbol: Instrument,
+    limit: usize,
+    fallback_limit: usize,
+    now: impl Fn() -> i64 + Copy,
+    prior: Option<&HistoryCheckpoint>,
+) -> Result<FallbackObservation, &'static str> {
+    let primary = observe_with(sources, calendar, symbol.clone(), limit, now, prior).await?;
+    let can_fallback = primary.history.is_none()
+        && fallback_limit >= 2
+        && fallback_limit < limit
+        && !matches!(
+            primary.pause,
+            Some(Pause::VerificationRequired | Pause::FinalizationChanged)
+        );
+    if !can_fallback {
+        return Ok(FallbackObservation {
+            observation: primary,
+            archive_limited: false,
+            archive_requested_count: limit,
+        });
+    }
+    let recent = observe_with(sources, calendar, symbol, fallback_limit, now, None).await?;
+    if recent.history.is_some() {
+        return Ok(FallbackObservation {
+            observation: recent,
+            archive_limited: true,
+            archive_requested_count: limit,
+        });
+    }
+    Ok(FallbackObservation {
+        observation: primary,
+        archive_limited: false,
+        archive_requested_count: limit,
+    })
 }
 
 pub(crate) fn system_millis() -> i64 {
@@ -1356,5 +1424,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checked.pause, Some(Pause::HistoryUnconfirmed));
+    }
+
+    #[tokio::test]
+    async fn long_window_failure_falls_back_to_fresh_dual_source_recent_window() {
+        let short_rows = vec![daily("2026-12-14", 10.0), daily("2026-12-15", 10.2)];
+        let mut replay = Replay::default();
+        with_history(&mut replay, short_rows.clone(), Vendor::Tencent);
+        replay.bars.insert((Vendor::Sina, false), short_rows);
+        replay.quotes.insert(
+            Vendor::Tencent,
+            Ok(quote(Vendor::Tencent, "15:00:00", 10.2, 10.0)),
+        );
+        let now = || at("2026-12-15", "15:10:00");
+        let calendar = TradingCalendar::default();
+        // 请求 4 根不足，自动按近窗 2 根双源独立核验并标记 archive_limited
+        let res = observe_with_fallback_using(&replay, &calendar, stock(), 4, 2, now, None)
+            .await
+            .unwrap();
+        assert!(res.archive_limited);
+        assert_eq!(res.archive_requested_count, 4);
+        assert_eq!(res.observation.pause, None);
+        assert_eq!(res.observation.history.as_ref().unwrap().raw.len(), 2);
+
+        // 近窗仅有单源时拒绝降级发布
+        replay.bars.remove(&(Vendor::Sina, false));
+        let rejected = observe_with_fallback_using(&replay, &calendar, stock(), 4, 2, now, None)
+            .await
+            .unwrap();
+        assert!(!rejected.archive_limited);
+        assert!(rejected.observation.history.is_none());
     }
 }

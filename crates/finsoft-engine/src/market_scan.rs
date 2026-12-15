@@ -296,14 +296,24 @@ fn build_signal(
         .zip(amount("0.399001"))
         .map(|(sh, sz)| sh + sz)
         .filter(|x| x.is_finite());
+    let sectors_top: Vec<(f64, f64)> = overview
+        .top_sectors
+        .iter()
+        .map(|s| (s.pct_change.unwrap_or(0.0), s.main_net_inflow))
+        .collect();
+    let sectors_bottom: Vec<f64> = overview
+        .bottom_sectors
+        .iter()
+        .map(|s| s.pct_change.unwrap_or(0.0))
+        .collect();
     let scored = score_market(MarketFactors {
         bars,
         index_changes: &changes,
         sh_change,
         breadth_up_ratio: up_ratio,
         total_amount: total,
-        sectors_top: &[],
-        sectors_bottom: &[],
+        sectors_top: &sectors_top,
+        sectors_bottom: &sectors_bottom,
         captured_at: overview.captured_at,
         date,
     });
@@ -350,6 +360,7 @@ fn build_signal(
     Some((
         signal,
         json!({"marketDate":date,"quoteUnverified":false,"indices":indices,"totalAmount":total,"sectorQuoteVerified":false,
+        "topSectors":overview.top_sectors,"bottomSectors":overview.bottom_sectors,
         "breadth":{"coverage":{"sh":breadth_sh.is_some(),"sz":breadth_sz.is_some()},"upCount":up,"downCount":down,
             "flatCount":flat,"totalCount":up.zip(down).zip(flat).and_then(|((up,down),flat)| up.checked_add(down)?.checked_add(flat)),"upRatio":up_ratio}}),
     ))

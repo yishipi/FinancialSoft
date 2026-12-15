@@ -1,3 +1,4 @@
+use crate::extras::SectorRank;
 use crate::collector::{Collector, Observation, align, system_millis};
 use crate::quote::{
     Quote, QuoteStatus, current_time, local_time, minute, name, nonnegative, number, positive,
@@ -84,6 +85,8 @@ pub struct MarketOverview {
     pub total_amount: Option<f64>,
     pub benchmark_ready: bool,
     pub eastmoney_error: Option<SourceError>,
+    pub top_sectors: Vec<SectorRank>,
+    pub bottom_sectors: Vec<SectorRank>,
 }
 
 #[derive(Debug)]
@@ -147,7 +150,12 @@ impl Collector {
                 quotes.push((instrument, quote));
             }
         };
-        let (eastmoney, ()) = tokio::join!(eastmoney, index_quotes);
+        let (eastmoney, (), top_sectors, bottom_sectors) = tokio::join!(
+            eastmoney,
+            index_quotes,
+            self.sectors("down", 8),
+            self.sectors("up", 8)
+        );
         let (rows, received_at, eastmoney_error) = match eastmoney {
             Ok((rows, received_at)) => (rows, received_at, None),
             Err(error) => (Vec::new(), system_millis(), Some(error)),
@@ -166,7 +174,7 @@ impl Collector {
                 *quote = Some(sina);
             }
         }
-        build_overview(
+        let mut overview = build_overview(
             shanghai,
             &rows,
             quotes,
@@ -174,7 +182,10 @@ impl Collector {
             &self.calendar,
             eastmoney_error,
             received_at,
-        )
+        );
+        overview.top_sectors = top_sectors.unwrap_or_default();
+        overview.bottom_sectors = bottom_sectors.unwrap_or_default();
+        overview
     }
 }
 
@@ -270,6 +281,8 @@ fn build_overview(
         total_amount,
         benchmark_ready: benchmark.is_some(),
         eastmoney_error: error,
+        top_sectors: Vec::new(),
+        bottom_sectors: Vec::new(),
     }
 }
 

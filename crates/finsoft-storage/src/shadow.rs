@@ -3,6 +3,7 @@ use rusqlite::{OpenFlags, OptionalExtension};
 use std::path::Path;
 
 const MARKER: &str = "rustShadowLedger";
+const VERIFICATION_URL_KEY: &str = "marketVerificationUrl";
 
 impl LedgerWriter {
     /// 用 SQLite 的一致性备份创建独立账本。原文件只读，生成文件由调用方指定且必须是新文件。
@@ -42,5 +43,34 @@ impl LedgerWriter {
             })
             .optional()?;
         Ok(marker.as_deref() == Some("1"))
+    }
+
+    /// 读取待处理的腾讯行情验证入口（与 Node `settings.marketVerificationUrl` 共用键名）。
+    pub fn market_verification_url(&self) -> Result<Option<String>, LedgerWriteError> {
+        let url: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key=?",
+                [VERIFICATION_URL_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(url.filter(|v| !v.is_empty()))
+    }
+
+    pub fn save_market_verification_url(&mut self, url: &str) -> Result<(), LedgerWriteError> {
+        self.connection.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",
+            [VERIFICATION_URL_KEY, url],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_market_verification_url(&mut self) -> Result<(), LedgerWriteError> {
+        self.connection.execute(
+            "DELETE FROM settings WHERE key=?",
+            [VERIFICATION_URL_KEY],
+        )?;
+        Ok(())
     }
 }

@@ -14,6 +14,102 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HORIZONS: [(usize, &str); 3] = [(1, "evalRet1d"), (3, "evalRet3d"), (5, "evalRet5d")];
+const SCORECARD_BASE_BARS: usize = 260;
+const SCORECARD_MAX_BARS: usize = 660;
+
+/// 识别待评信号中缺少当前双源日 K 或信号基准日早于本地缓存起点的标的及所需窗口长度。
+pub fn pending_scorecard_fetches(
+    ledger: &mut LedgerWriter,
+    calendar: &TradingCalendar,
+    now: i64,
+) -> Result<Vec<(Instrument, usize)>, LedgerWriteError> {
+    let local = shanghai_time(now).ok_or(LedgerWriteError::Invalid("复盘时钟无效"))?;
+    let after = local.hour() * 60 + local.minute() >= 905;
+    let due = local
+        .date_naive()
+        .checked_sub_days(chrono::Days::new(if after { 1 } else { 2 }))
+        .ok_or(LedgerWriteError::Invalid("复盘日期无效"))?;
+    let through = calendar
+        .latest_completed_date(now)
+        .ok_or(LedgerWriteError::Invalid("定稿日期无效"))?;
+    ledger.inspect_scorecard_pending(&due.to_string(), |evidence, pending| {
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut earliest_by_code: BTreeMap<String, (Instrument, NaiveDate)> = BTreeMap::new();
+        let mut benchmark_earliest: Option<NaiveDate> = None;
+        for row in &pending {
+            let Some(base) = approx_signal_date(row) else {
+                continue;
+            };
+            benchmark_earliest = Some(benchmark_earliest.map_or(base, |prev| prev.min(base)));
+            let target = row["targetKey"].as_str().unwrap_or_default();
+            let parsed = if target == "MARKET" {
+                "sh000001".parse::<Instrument>()
+            } else {
+                target.parse::<Instrument>()
+            };
+            let Ok(instrument) = parsed else {
+                continue;
+            };
+            let code = instrument.provider_code();
+            earliest_by_code
+                .entry(code)
+                .and_modify(|(_, prev)| *prev = (*prev).min(base))
+                .or_insert((instrument, base));
+        }
+        let mut needed = Vec::new();
+        if let Some(earliest) = benchmark_earliest {
+            let sh: Instrument = "sh000001".parse().expect("valid sh benchmark");
+            if let Some(limit) = missing_window_limit(evidence, "sh000001", earliest, through, calendar)? {
+                needed.push((sh, limit));
+            }
+        }
+        for (code, (instrument, earliest)) in earliest_by_code {
+            if code == "sh000001" {
+                continue;
+            }
+            if let Some(limit) = missing_window_limit(evidence, &code, earliest, through, calendar)? {
+                needed.push((instrument, limit));
+            }
+        }
+        Ok(needed)
+    })
+}
+
+fn missing_window_limit(
+    evidence: &PositionEvidence<'_, '_>,
+    code: &str,
+    earliest: NaiveDate,
+    through: NaiveDate,
+    calendar: &TradingCalendar,
+) -> Result<Option<usize>, LedgerWriteError> {
+    if let Some(window) = load_window(evidence, code, through)?
+        && window.raw.first().is_some_and(|first| first.date <= earliest)
+    {
+        return Ok(None);
+    }
+    let span = calendar.expected_dates(earliest, through).len() + 10;
+    Ok(Some(span.clamp(SCORECARD_BASE_BARS, SCORECARD_MAX_BARS)))
+}
+
+fn approx_signal_date(row: &LedgerRow) -> Option<NaiveDate> {
+    if let Some(levels) = parse_json(&row["levels"])
+        && let Some(date) = levels["quoteDate"].as_str().and_then(|s| s.parse().ok())
+    {
+        return Some(date);
+    }
+    let recorded = DateTime::parse_from_rfc3339(row["capturedAt"].as_str()?).ok()?;
+    let market_time = shanghai_time(recorded.timestamp_millis())?;
+    let day = market_time.date_naive();
+    if !matches!(market_time.weekday(), Weekday::Sat | Weekday::Sun)
+        && market_time.hour() * 60 + market_time.minute() < 570
+    {
+        day.checked_sub_days(chrono::Days::new(1))
+    } else {
+        Some(day)
+    }
+}
 
 /// 只使用已发布且覆盖到最新收盘日的双源历史评估原价收益，缺柱或跨口径保留待核验标志。
 pub fn evaluate_cached_scorecard(
