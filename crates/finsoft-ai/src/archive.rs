@@ -202,6 +202,20 @@ pub fn write_attempt_atomic(reviews_dir: &Path, review_date: &str, attempt: &Val
     write_json_atomic(&day_dir.join("attempt.json"), attempt)
 }
 
+/// 原子更新已归档复盘版本的 `meta.json`（如推送回执状态），避免并发/中断留下半截 JSON。
+pub fn update_review_meta_atomic(
+    reviews_dir: &Path,
+    review_date: &str,
+    run_id: &str,
+    meta: &Value,
+) -> io::Result<()> {
+    if !is_uuid_like(run_id) || review_date.len() != 10 || review_date.parse::<NaiveDate>().is_err() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "复盘归档标识无效"));
+    }
+    let run_dir = reviews_dir.join(review_date).join("runs").join(run_id);
+    write_json_atomic(&run_dir.join("meta.json"), meta)
+}
+
 /// Bark APNs 载荷安全字节截断（默认 ≤ 2800 UTF-8 字节，不破坏中文字符边界）。
 pub fn truncate_bark_body(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {

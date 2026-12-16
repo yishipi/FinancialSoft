@@ -1281,3 +1281,218 @@ async fn production_ledger_migrates_legacy_cache_persists_scheduler_and_triggers
         assert_eq!(legacy_left, 0);
     }
 }
+
+#[tokio::test]
+async fn ocr_fixes_enforce_session_exchange_persist_review_push_and_summary_contracts() {
+    use finsoft_server::ServerOptions;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node");
+    let _ = node("seed", &source);
+    let shadow = temp.path().join("shadow");
+    let copied = prepare_shadow(&source, &shadow).unwrap();
+
+    // 启动本机 Bark mock 服务统计真实推送次数
+    let bark_hits = Arc::new(AtomicUsize::new(0));
+    let bark_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let bark_addr = bark_listener.local_addr().unwrap();
+    let bark_hits_srv = bark_hits.clone();
+    let bark_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = bark_listener.accept().await else {
+                break;
+            };
+            let hits = bark_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"code":200,"message":"success"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let remote_secret = "remote-high-entropy-token-24chars-min";
+    let app = ShadowConsole::start_with_options(
+        &copied,
+        0,
+        ServerOptions {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            remote_token: Some(remote_secret.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let origin = app.origin().to_owned();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 1. 原始 remote_token 不得直接作为 Bearer 绕过 /api/session 限流
+    let raw_bearer = client
+        .get(format!("{origin}/api/state"))
+        .bearer_auth(remote_secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_bearer.status(), 401);
+
+    // 经 /api/session 换取会话令牌后才可访问
+    let session_resp = post(
+        &client,
+        &origin,
+        "/api/session",
+        None,
+        &json!({"token": remote_secret}).to_string(),
+    )
+    .await;
+    assert_eq!(session_resp.status(), 200);
+    let session = session_resp.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. /api/state 返回 dailyReview.today（YYYY-MM-DD）
+    let st: Value = client
+        .get(format!("{origin}/api/state"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let today = st["dailyReview"]["today"].as_str().unwrap_or_default();
+    assert_eq!(today.len(), 10);
+    assert_eq!(st["dailyReview"]["running"], false);
+
+    // 3. 保存配置：仅启用指向本机 mock 的 Bark 通道，确认返回完整 UI 字段
+    let saved_settings = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "smtp": { "enabled": false },
+            "push": {
+                "bark": {
+                    "enabled": true,
+                    "deviceKey": "fixture-bark-secret",
+                    "serverUrl": format!("http://{bark_addr}")
+                }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(saved_settings.status(), 200);
+    let saved_json: Value = saved_settings.json().await.unwrap();
+    assert!(saved_json["hideAutomation"].is_boolean());
+    assert_eq!(saved_json["push"]["bark"]["enabled"], true);
+
+    // 4. 补推已归档复盘：更新 meta.json，二次推送跳过重复通道（Bark 仅收到 1 次请求）
+    let meta_path = copied
+        .join("reviews")
+        .join("2026-11-27")
+        .join("runs")
+        .join("12345678-1234-1234-1234-123456789012")
+        .join("meta.json");
+    let mut seed_meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    seed_meta["brief"] = json!("盘后总结简报正文，用于检验持久化推送回执。");
+    std::fs::write(&meta_path, serde_json::to_string_pretty(&seed_meta).unwrap()).unwrap();
+
+    let push1 = post(
+        &client,
+        &origin,
+        "/api/review/daily/push",
+        Some(&session),
+        r#"{"date":"2026-11-27"}"#,
+    )
+    .await;
+    assert_eq!(push1.status(), 200);
+    let push1_json: Value = push1.json().await.unwrap();
+    assert_eq!(push1_json["alreadyDelivered"], false);
+    assert_eq!(push1_json["channels"], json!(["bark"]));
+    assert_eq!(bark_hits.load(Ordering::SeqCst), 1);
+
+    let meta_on_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta_on_disk["pushed"], true);
+    assert_eq!(meta_on_disk["pushChannels"], json!(["bark"]));
+
+    let push2 = post(
+        &client,
+        &origin,
+        "/api/review/daily/push",
+        Some(&session),
+        r#"{"date":"2026-11-27"}"#,
+    )
+    .await;
+    assert_eq!(push2.status(), 200);
+    let push2_json: Value = push2.json().await.unwrap();
+    assert_eq!(push2_json["alreadyDelivered"], true);
+    assert_eq!(bark_hits.load(Ordering::SeqCst), 1);
+
+    // 5. /api/mail/summary 无核验大盘时拒发（502 summary_market_unavailable），关闭全部通道后报 notify_failed
+    let summary_unverified =
+        post(&client, &origin, "/api/mail/summary", Some(&session), "{}").await;
+    assert_eq!(summary_unverified.status(), 502);
+    let summary_err: Value = summary_unverified.json().await.unwrap();
+    assert_eq!(summary_err["code"], "summary_market_unavailable");
+
+    let disable_all = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        r#"{"smtp":{"enabled":false},"push":{"bark":{"enabled":false}}}"#,
+    )
+    .await;
+    assert_eq!(disable_all.status(), 200);
+    let summary_no_channel =
+        post(&client, &origin, "/api/mail/summary", Some(&session), "{}").await;
+    assert_eq!(summary_no_channel.status(), 502);
+    assert_eq!(
+        summary_no_channel.json::<Value>().await.unwrap()["code"],
+        "notify_failed"
+    );
+
+    // 6. /api/plans/run 参数与存在性校验（实网扫盘+推送另由 #[ignore] 及 market_round 覆盖）
+    let empty_plan_id = post(&client, &origin, "/api/plans/run", Some(&session), r#"{"id":""}"#).await;
+    assert_eq!(empty_plan_id.status(), 400);
+
+    let missing_plan = post(
+        &client,
+        &origin,
+        "/api/plans/run",
+        Some(&session),
+        r#"{"id":"non-existent-plan"}"#,
+    )
+    .await;
+    assert_eq!(missing_plan.status(), 404);
+    assert_eq!(missing_plan.json::<Value>().await.unwrap()["code"], "not_found");
+
+    bark_task.abort();
+    app.close().await.unwrap();
+}

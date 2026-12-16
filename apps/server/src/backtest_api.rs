@@ -12,9 +12,9 @@ use finsoft_core::{
     rotation::{Etf, EtfHistory, RotationInput, Segment, run as run_rotation},
     strategy::Strategy,
 };
-use finsoft_engine::{config::Config, prefill::style_benchmark};
+use finsoft_engine::{config::Config, prefill::style_benchmark, scan::load_shadow_checkpoint};
 use finsoft_market::{Collector, Instrument};
-use finsoft_storage::{LedgerWriter, SHADOW_HISTORY_DOMAIN, ShadowMarketWindow};
+use finsoft_storage::{LedgerWriter, SHADOW_HISTORY_DOMAIN, ShadowHistoryBase, ShadowMarketWindow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -166,8 +166,11 @@ pub(crate) async fn ensure_history(
     }
     let clamped = limit.clamp(2, 660);
     let fallback = clamped.min(260);
+    let prior = load_shadow_checkpoint(ledger, instrument, clamped)
+        .ok()
+        .flatten();
     let fetched = collector
-        .observe_with_fallback(instrument.clone(), clamped, fallback, None)
+        .observe_with_fallback(instrument.clone(), clamped, fallback, prior.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     let Some(hist) = fetched.observation.history.as_ref() else {
@@ -190,6 +193,40 @@ pub(crate) async fn ensure_history(
         .map(|(a, b)| calendar.expected_dates(a.date, b.date))
         .unwrap_or_default();
     let target = instrument.secid();
+    let base = fetched
+        .observation
+        .history_base
+        .as_ref()
+        .filter(|b| b.instrument == code)
+        .and_then(|b| {
+            i64::try_from(b.price_revision).ok().map(|revision| ShadowHistoryBase {
+                revision,
+                first: b.first_date,
+                last: b.finalized_through,
+            })
+        });
+    let revision_dates: Vec<NaiveDate> = hist
+        .revision
+        .raw_dates
+        .iter()
+        .chain(&hist.revision.adjusted_dates)
+        .chain(&hist.revision.removed_closed_dates)
+        .copied()
+        .collect();
+    let resolved_raw: Vec<NaiveDate> = fetched
+        .observation
+        .verified_disputes
+        .raw_dates
+        .iter()
+        .copied()
+        .collect();
+    let resolved_adjusted: Vec<NaiveDate> = fetched
+        .observation
+        .verified_disputes
+        .adjusted_dates
+        .iter()
+        .copied()
+        .collect();
     let window = ShadowMarketWindow {
         symbol: &code,
         target: &target,
@@ -197,11 +234,11 @@ pub(crate) async fn ensure_history(
         raw: &hist.raw,
         adjusted: &hist.adjusted,
         vendors: vendors.clone(),
-        base: None,
-        revision_dates: Vec::new(),
+        base,
+        revision_dates,
         calendar_dates: &calendar_dates,
-        resolved_raw: Vec::new(),
-        resolved_adjusted: Vec::new(),
+        resolved_raw,
+        resolved_adjusted,
     };
     let _ = ledger.publish_shadow_aux_history(&window);
     Ok((

@@ -9,12 +9,15 @@ use finsoft_storage::{ConsoleStateData, LedgerRow};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, path::Path};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_console_state(
     data: ConsoleStateData,
     cfg: &Config,
     reviews_dir: &Path,
     scheduling_enabled: bool,
     scanning: bool,
+    review_running: bool,
+    review_running_date: Option<&str>,
     health_only: bool,
     review_date: &str,
     now_ms: i64,
@@ -138,7 +141,14 @@ pub(crate) fn build_console_state(
         "emailLogs": data.email_logs,
         "settings": view,
         "enabledChannels": view["enabledChannels"],
-        "dailyReview": review_status_summary(reviews_dir, cfg, review_date),
+        "dailyReview": review_status_summary(
+            reviews_dir,
+            cfg,
+            review_date,
+            review_running,
+            review_running_date,
+            now_ms,
+        ),
         "strategies": {
             "global": ["balanced", "short_term", "asymmetric_reentry", "swing"],
             "target": ["auto", "balanced", "short_term", "swing", "atr_vol_trend", "vp_mean_reversion", "asymmetric_reentry"],
@@ -176,7 +186,7 @@ fn mask_secret(raw: &str) -> &'static str {
     if raw.trim().is_empty() { "" } else { SECRET_MASK }
 }
 
-fn attach_ui_settings(view: &mut Value, cfg: &Config) {
+pub(crate) fn attach_ui_settings(view: &mut Value, cfg: &Config) {
     let Some(obj) = view.as_object_mut() else {
         return;
     };

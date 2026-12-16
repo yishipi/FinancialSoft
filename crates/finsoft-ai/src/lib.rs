@@ -7,7 +7,8 @@ pub mod payload;
 
 pub use archive::{
     ReviewRecord, list_review_dates, publish_review_atomic, read_review_record,
-    should_trigger_scheduled_review, truncate_bark_body, write_attempt_atomic,
+    should_trigger_scheduled_review, truncate_bark_body, update_review_meta_atomic,
+    write_attempt_atomic,
 };
 pub use client::{
     AiClient, AiError, DailyReviewOutput, SignalReview, extract_json_object,

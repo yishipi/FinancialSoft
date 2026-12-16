@@ -209,7 +209,7 @@ impl<'a, Jobs: RuntimeJobs, Transport: SummaryTransport> ScanRuntime<'a, Jobs, T
     }
 }
 
-async fn run_summary_jobs(
+pub async fn run_summary_jobs(
     jobs: &mut impl RuntimeJobs,
     ledger: &mut LedgerWriter,
     settings: &ScanSettings<'_>,

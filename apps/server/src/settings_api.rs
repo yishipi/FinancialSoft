@@ -271,7 +271,9 @@ pub(crate) fn save_settings_file(
         .map_err(|err| SettingsError::invalid(err.to_string()))?;
     write_json_atomic(config_path, &current_json)
         .map_err(|_| SettingsError::failed("写入 config.json 失败"))?;
-    Ok(serde_json::to_value(validated.public_view()).unwrap_or_default())
+    let mut view = serde_json::to_value(validated.public_view()).unwrap_or_default();
+    crate::state_view::attach_ui_settings(&mut view, &validated);
+    Ok(view)
 }
 
 pub(crate) async fn test_push_channel(

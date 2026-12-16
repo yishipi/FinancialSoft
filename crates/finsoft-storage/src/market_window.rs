@@ -80,6 +80,30 @@ impl LedgerWriter {
         tx.commit()?;
         Ok(())
     }
+
+    /// 读取最近一次已核验轮动雷达排行，供即时汇总简报与状态展示复用。
+    pub fn latest_radar_ranked(&self) -> Result<Vec<serde_json::Value>, LedgerWriteError> {
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM radar_snapshots ORDER BY capturedAt DESC, rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = payload else {
+            return Ok(Vec::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(Vec::new());
+        };
+        Ok(parsed
+            .get("all")
+            .or_else(|| parsed.get("ranked"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
     /// 读取本账本之前发布的原生窗口，用于下一次采集的同源版本校验。
     pub fn shadow_market_snapshot(&self, symbol: &str) -> Result<Option<String>, LedgerWriteError> {
         Ok(self

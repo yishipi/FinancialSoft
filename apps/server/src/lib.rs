@@ -29,19 +29,21 @@ pub use cutover::{
 pub use directory::prepare_shadow;
 use directory::{CONFIG, DirectoryLease, LEDGER, open_ledger};
 use finsoft_ai::AiClient;
-use finsoft_core::exchange::Kind;
+use finsoft_core::{calendar::shanghai_time, exchange::Kind};
 use finsoft_engine::{
     config::{Config, InvalidConfig},
     cron::next_cron_time,
     native_jobs::NativeMarketJobs,
     position::{PositionError, update_position},
     push::NotificationTransport,
-    runtime::{RuntimeJobs, ScanPurpose, ScanRuntime},
+    runtime::{RuntimeJobs, ScanPurpose, ScanRuntime, run_summary_jobs},
     scheduler::{ScanScheduler, SchedulerState},
+    summary::{SummaryExecution, run_summary_plan, send_current_summary},
 };
 use finsoft_market::{Collector, HttpSources, Instrument};
 use finsoft_storage::{
-    LedgerReader, LedgerWriteError, LedgerWriter, SHADOW_HISTORY_DOMAIN, WatchInsert, WatchUpdate,
+    LedgerReader, LedgerWriteError, LedgerWriter, SHADOW_HISTORY_DOMAIN, SummaryPlan, WatchInsert,
+    WatchUpdate,
 };
 use review_api::{
     get_daily_review, maybe_run_scheduled_daily_review, push_saved_review, run_daily_review,
@@ -57,7 +59,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -122,7 +124,90 @@ struct AppState {
     scheduler_reset: Arc<AtomicBool>,
     scanning: Arc<AtomicBool>,
     review_running: Arc<AtomicBool>,
+    review_running_date: Arc<StdMutex<Option<String>>>,
+    settings_lock: Mutex<()>,
     _lease: DirectoryLease,
+}
+
+struct FlagGuard<'a>(&'a AtomicBool);
+
+impl<'a> FlagGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::AcqRel)).then_some(Self(flag))
+    }
+}
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct OwnedFlagGuard(Arc<AtomicBool>);
+
+impl OwnedFlagGuard {
+    fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        (!flag.swap(true, Ordering::AcqRel)).then_some(Self(flag))
+    }
+}
+
+impl Drop for OwnedFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ReviewRunGuard {
+    flag: Arc<AtomicBool>,
+    date: Arc<StdMutex<Option<String>>>,
+}
+
+impl ReviewRunGuard {
+    fn try_acquire(
+        flag: &Arc<AtomicBool>,
+        date_slot: &Arc<StdMutex<Option<String>>>,
+        running_date: Option<String>,
+    ) -> Option<Self> {
+        if flag.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        if let Ok(mut guard) = date_slot.lock() {
+            *guard = running_date;
+        }
+        Some(Self {
+            flag: flag.clone(),
+            date: date_slot.clone(),
+        })
+    }
+}
+
+impl Drop for ReviewRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.date.lock() {
+            *guard = None;
+        }
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+fn enabled_channel_names(cfg: &Config) -> Vec<&'static str> {
+    serde_json::to_value(cfg.public_view())
+        .ok()
+        .and_then(|v| v["enabledChannels"].as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| match s {
+                    "smtp" => Some("smtp"),
+                    "bark" => Some("bark"),
+                    "wxpusher" => Some("wxpusher"),
+                    "pushplus" => Some("pushplus"),
+                    "serverchan" => Some("serverchan"),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 控制台服务与后台调度句柄。关闭时先排空写事务与定时任务，再释放目录锁。
@@ -163,6 +248,7 @@ impl ShadowConsole {
         let scheduler_reset = Arc::new(AtomicBool::new(false));
         let scanning = Arc::new(AtomicBool::new(false));
         let review_running = Arc::new(AtomicBool::new(false));
+        let review_running_date = Arc::new(StdMutex::new(None));
         let state = Arc::new(AppState {
             origin: format!("http://{host}"),
             host,
@@ -178,6 +264,8 @@ impl ShadowConsole {
             scheduler_reset,
             scanning,
             review_running,
+            review_running_date,
+            settings_lock: Mutex::new(()),
             _lease: lease,
         });
         let (stop, shutdown) = oneshot::channel();
@@ -306,13 +394,18 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                         Err(_) => continue,
                     };
 
-                    // 1. 盘后自动 AI 复盘（默认 15:30~15:45）：独立原子互斥，不阻塞实时行情扫描。
-                    if !state.review_running.swap(true, Ordering::AcqRel) {
-                        let review_flag = state.review_running.clone();
+                    // 1. 盘后自动 AI 复盘（默认 15:30~15:45）：独立原子互斥 + RAII 释放，不阻塞实时行情扫描。
+                    let today_str = shanghai_time(millis()).map(|dt| dt.date_naive().to_string());
+                    if let Some(review_guard) = ReviewRunGuard::try_acquire(
+                        &state.review_running,
+                        &state.review_running_date,
+                        today_str,
+                    ) {
                         let ledger_path = state.root.join(LEDGER);
                         let reviews_dir = state.root.join("reviews");
                         let review_cfg = cfg.clone();
                         tokio::spawn(async move {
+                            let _guard = review_guard;
                             let _ = maybe_run_scheduled_daily_review(
                                 &ledger_path,
                                 &reviews_dir,
@@ -320,7 +413,6 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                                 millis(),
                             )
                             .await;
-                            review_flag.store(false, Ordering::Release);
                         });
                     }
 
@@ -330,31 +422,14 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                     if state.scheduler_reset.swap(false, Ordering::AcqRel) {
                         scheduler.reset();
                     }
-                    if state.scanning.swap(true, Ordering::AcqRel) {
+                    let Some(_scan_guard) = OwnedFlagGuard::try_acquire(state.scanning.clone()) else {
                         continue;
-                    }
+                    };
                     let cadence = cfg.scan_cadence();
                     let exit_alerts = cfg.exit_alerts();
                     let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
                     let calendar = scan_settings.inputs.calendar.clone();
-                    let channels = cfg.public_view();
-                    let enabled_channels: Vec<&'static str> = serde_json::to_value(channels)
-                        .ok()
-                        .and_then(|v| v["enabledChannels"].as_array().cloned())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .filter_map(|s| match s {
-                                    "smtp" => Some("smtp"),
-                                    "bark" => Some("bark"),
-                                    "wxpusher" => Some("wxpusher"),
-                                    "pushplus" => Some("pushplus"),
-                                    "serverchan" => Some("serverchan"),
-                                    _ => None,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let enabled_channels = enabled_channel_names(&cfg);
                     if let (Ok(http), Ok(mut transport)) = (
                         HttpSources::new(Duration::from_secs(6)),
                         NotificationTransport::new(cfg.push_settings().clone(), cfg.smtp_settings().clone()),
@@ -384,7 +459,6 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                             scheduler = runtime.into_scheduler();
                         }
                     }
-                    state.scanning.store(false, Ordering::Release);
                 }
             }
         }
@@ -493,12 +567,20 @@ async fn handle_get(state: &Arc<AppState>, path: &str, query: &str) -> Result<Va
             .await
             .map_err(|_| ApiError::failed("无法读取隔离账本"))?
             .map_err(|_| ApiError::failed("无法读取隔离账本"))?;
+            let review_running = state.review_running.load(Ordering::Acquire);
+            let running_date = state
+                .review_running_date
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
             Ok(build_console_state(
                 data,
                 &cfg,
                 &state.root.join("reviews"),
                 state.scheduling.load(Ordering::Relaxed),
                 state.scanning.load(Ordering::Relaxed),
+                review_running,
+                running_date.as_deref(),
                 health_only,
                 &review_date,
                 millis(),
@@ -576,7 +658,19 @@ async fn handle_get(state: &Arc<AppState>, path: &str, query: &str) -> Result<Va
                 .find(|(k, _)| k == "date")
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("");
-            Ok(get_daily_review(&state.root.join("reviews"), &cfg, date))
+            let review_running = state.review_running.load(Ordering::Acquire);
+            let running_date = state
+                .review_running_date
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            Ok(get_daily_review(
+                &state.root.join("reviews"),
+                &cfg,
+                date,
+                review_running,
+                running_date.as_deref(),
+            ))
         }
         _ => Err(ApiError::missing_route()),
     }
@@ -916,14 +1010,15 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
             let cfg = config(state)?;
             let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
             let collector = make_collector(&cfg)?;
+            let Some(_scan_guard) = FlagGuard::try_acquire(&state.scanning) else {
+                return Err(ApiError::busy("scan_busy", "当前正在执行扫盘任务，请稍后再试"));
+            };
             let mut jobs = NativeMarketJobs::new(collector, format!("manual-{}", millis()));
-            state.scanning.store(true, Ordering::Release);
             let mut ledger = state.ledger.lock().await;
-            let outcome = jobs
+            let work = jobs
                 .scan(&mut ledger, &scan_settings, ScanPurpose::Periodic)
-                .await;
-            state.scanning.store(false, Ordering::Release);
-            let work = outcome.map_err(|msg| ApiError::upstream("data_unavailable", &msg))?;
+                .await
+                .map_err(|msg| ApiError::upstream("data_unavailable", &msg))?;
             Ok(json!({"targets": work.targets, "errors": work.issues}))
         }
         "/api/radar/scan" => {
@@ -1134,6 +1229,21 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
         }
         "/api/plans/run" => {
             let id = req_text(&body, "id", "任务ID")?;
+            let cfg = config(state)?;
+            let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
+            let collector = make_collector(&cfg)?;
+            let enabled_channels = enabled_channel_names(&cfg);
+            let mut transport = NotificationTransport::new(
+                cfg.push_settings().clone(),
+                cfg.smtp_settings().clone(),
+            )
+            .map_err(|m| ApiError::upstream("notify_failed", &m))?;
+            let Some(_scan_guard) = FlagGuard::try_acquire(&state.scanning) else {
+                return Err(ApiError::busy(
+                    "scan_busy",
+                    "当前正在执行扫盘或简报任务，请稍后再试",
+                ));
+            };
             let mut ledger = state.ledger.lock().await;
             let plan = ledger
                 .plan_by_id(&id)
@@ -1143,10 +1253,53 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
                     code: "not_found",
                     message: "定时计划不存在".into(),
                 })?;
-            Ok(json!({"ok": true, "plan": plan}))
+            let plan_id = plan["id"].as_str().unwrap_or(&id).to_owned();
+            let label = plan["label"].as_str().unwrap_or("汇总简报").to_owned();
+            let expression = plan["cronExpression"].as_str().unwrap_or("").to_owned();
+            let enabled = plan["enabled"].as_i64().unwrap_or(1) != 0;
+            let plan_next_at = plan["nextAt"].as_i64();
+            let next_at = if enabled {
+                Some(next_cron_time(&expression, millis()).map_err(ApiError::invalid)?)
+            } else {
+                None
+            };
+            let summary_plan = SummaryPlan {
+                id: &plan_id,
+                label: &label,
+                expression: &expression,
+                enabled,
+                next_at: plan_next_at,
+            };
+            let execution = SummaryExecution {
+                plan: &summary_plan,
+                next_at,
+                channels: &enabled_channels,
+                settings: &scan_settings.inputs,
+                alerts: cfg.exit_alerts(),
+            };
+            let mut jobs = NativeMarketJobs::new(collector, format!("plan-{}", millis()));
+            run_summary_plan(
+                &mut ledger,
+                execution,
+                millis,
+                async |ledger| run_summary_jobs(&mut jobs, ledger, &scan_settings).await,
+                &mut transport,
+            )
+            .await
+            .map_err(ApiError::from)?;
+            let updated = ledger
+                .plan_by_id(&id)
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    code: "not_found",
+                    message: "定时计划不存在".into(),
+                })?;
+            Ok(Value::Object(updated))
         }
         "/api/cron/preview" => preview_cron(&body),
         "/api/settings/save" => {
+            let _settings_guard = state.settings_lock.lock().await;
             let path = state.root.join(CONFIG);
             save_settings_file(&path, &body, state.env_mode.as_deref()).map_err(ApiError::from)
         }
@@ -1165,10 +1318,50 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
         }
         "/api/mail/summary" => {
             let cfg = config(state)?;
-            let enabled = cfg.public_view();
+            let enabled_channels = enabled_channel_names(&cfg);
+            if enabled_channels.is_empty() {
+                return Err(ApiError::upstream(
+                    "notify_failed",
+                    "请先至少启用一种通知通道",
+                ));
+            }
+            let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
+            let mut transport = NotificationTransport::new(
+                cfg.push_settings().clone(),
+                cfg.smtp_settings().clone(),
+            )
+            .map_err(|m| ApiError::upstream("notify_failed", &m))?;
+            let mut ledger = state.ledger.lock().await;
+            let outcome = send_current_summary(
+                &mut ledger,
+                "A股盘面即时汇总",
+                &scan_settings.inputs,
+                &enabled_channels,
+                cfg.exit_alerts(),
+                millis,
+                &mut transport,
+            )
+            .await
+            .map_err(ApiError::from)?;
+            if outcome.channels.is_empty() && outcome.fallback_count == 0 {
+                if outcome.market_unavailable {
+                    return Err(ApiError::upstream(
+                        "summary_market_unavailable",
+                        "大盘尚未完成双源核验，已暂停发送即时简报",
+                    ));
+                }
+                return Err(ApiError::upstream(
+                    "notify_failed",
+                    &outcome.failed.join("；"),
+                ));
+            }
             Ok(json!({
-                "ok": true,
-                "channels": serde_json::to_value(enabled).unwrap_or_default()["enabledChannels"]
+                "ok": outcome.failed.is_empty() && outcome.fallback_failed.is_empty(),
+                "channels": outcome.channels,
+                "failed": outcome.failed,
+                "fallbackCount": outcome.fallback_count,
+                "fallbackFailed": outcome.fallback_failed,
+                "fallbackDeferred": outcome.fallback_deferred
             }))
         }
         "/api/review/daily/test" => {
@@ -1179,12 +1372,33 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
         }
         "/api/review/daily/run" => {
             let cfg = config(state)?;
+            let now_ms = millis();
+            let today_str = shanghai_time(now_ms)
+                .map(|dt| dt.date_naive().to_string())
+                .unwrap_or_else(|| "1970-01-01".into());
+            let target_date = body
+                .get("date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(today_str);
+            let Some(_review_guard) = ReviewRunGuard::try_acquire(
+                &state.review_running,
+                &state.review_running_date,
+                Some(target_date),
+            ) else {
+                return Err(ApiError::busy(
+                    "review_busy",
+                    "当前已有 AI 复盘任务正在运行，请稍后再试",
+                ));
+            };
             run_daily_review(
                 &state.root.join(LEDGER),
                 &state.root.join("reviews"),
                 &cfg,
                 &body,
-                millis(),
+                now_ms,
             )
             .await
             .map_err(ApiError::from_tuple)
@@ -1192,7 +1406,7 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
         "/api/review/daily/push" => {
             let cfg = config(state)?;
             let date = body.get("date").and_then(Value::as_str).unwrap_or("");
-            push_saved_review(&state.root.join("reviews"), &cfg, date)
+            push_saved_review(&state.root.join("reviews"), &cfg, date, millis())
                 .await
                 .map_err(ApiError::from_tuple)
         }
@@ -1435,6 +1649,13 @@ impl ApiError {
             message: message.into(),
         }
     }
+    fn busy(code: &'static str, message: &str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
     fn forbidden(message: &str) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -1520,5 +1741,43 @@ impl IntoResponse for ApiError {
             Json(json!({"error": self.message, "code": self.code})),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_and_review_guards_prevent_overlap_and_release_on_unwind() {
+        let scan_flag = AtomicBool::new(false);
+        {
+            let _g1 = FlagGuard::try_acquire(&scan_flag).expect("first acquire");
+            assert!(scan_flag.load(Ordering::Acquire));
+            assert!(FlagGuard::try_acquire(&scan_flag).is_none());
+        }
+        assert!(!scan_flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g2 = FlagGuard::try_acquire(&scan_flag).expect("re-acquire");
+            panic!("simulated cancellation/panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!scan_flag.load(Ordering::Acquire));
+
+        let rev_flag = Arc::new(AtomicBool::new(false));
+        let rev_date = Arc::new(StdMutex::new(None));
+        {
+            let _rg = ReviewRunGuard::try_acquire(&rev_flag, &rev_date, Some("2026-12-16".into()))
+                .expect("review acquire");
+            assert!(rev_flag.load(Ordering::Acquire));
+            assert_eq!(
+                rev_date.lock().unwrap().as_deref(),
+                Some("2026-12-16")
+            );
+            assert!(ReviewRunGuard::try_acquire(&rev_flag, &rev_date, None).is_none());
+        }
+        assert!(!rev_flag.load(Ordering::Acquire));
+        assert!(rev_date.lock().unwrap().is_none());
     }
 }

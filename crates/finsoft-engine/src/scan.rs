@@ -27,7 +27,9 @@ pub(crate) mod observed;
 mod protection;
 mod short_risk;
 use evidence::{accept_observation, dependencies_current, market_input};
-pub use observed::{ObservedTarget, collect_shadow_observation, record_observed_target};
+pub use observed::{
+    ObservedTarget, collect_shadow_observation, load_shadow_checkpoint, record_observed_target,
+};
 
 /// 核验过身份的行情输入，价格与各依赖保留实际观测时间。
 pub struct ScanQuote<'a> {

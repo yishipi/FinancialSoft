@@ -168,10 +168,71 @@ impl Default for ExitAlertPolicy {
     }
 }
 
-struct DeliverySummary {
-    success: usize,
-    fallback: usize,
+/// 即时汇总简报与独立退出补发的发送结果。
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImmediateSummaryOutcome {
+    pub channels: Vec<String>,
+    pub failed: Vec<String>,
+    pub fallback_count: usize,
+    pub fallback_failed: Vec<String>,
+    pub fallback_deferred: Vec<String>,
+    pub market_unavailable: bool,
+}
+
+#[derive(Default)]
+struct DeliveryReport {
+    sent_channels: Vec<String>,
+    failed: Vec<String>,
+    fallback_count: usize,
+    fallback_failed: Vec<String>,
+    fallback_deferred: Vec<String>,
+    market_unavailable: bool,
     issues: Vec<String>,
+    superseded: bool,
+}
+
+/// 在仅允许的原生账本内发送当下盘面即时汇总，不触发新一轮扫盘，并复用独立吊灯退出补发规则。
+pub async fn send_current_summary(
+    ledger: &mut LedgerWriter,
+    label: &str,
+    settings: &PositionSettings<'_>,
+    channels: &[&str],
+    alerts: ExitAlertPolicy,
+    clock: impl Fn() -> i64,
+    transport: &mut impl SummaryTransport,
+) -> Result<ImmediateSummaryOutcome, LedgerWriteError> {
+    if settings.source_domain != SHADOW_HISTORY_DOMAIN || settings.decision_key.is_empty() {
+        return Err(LedgerWriteError::Invalid("仅允许在原生账本发送汇总简报"));
+    }
+    let keys: BTreeSet<String> = ledger
+        .shadow_scan_targets()?
+        .into_iter()
+        .filter_map(|row| row["secid"].as_str().map(str::to_owned))
+        .collect();
+    let radar = ledger.latest_radar_ranked()?;
+    let report = deliver_channels(
+        ledger,
+        label,
+        settings,
+        channels,
+        alerts,
+        &keys,
+        &radar,
+        Vec::new(),
+        None,
+        &clock,
+        transport,
+    )
+    .await?;
+    Ok(ImmediateSummaryOutcome {
+        channels: report.sent_channels,
+        failed: report.failed,
+        fallback_count: report.fallback_count,
+        fallback_failed: report.fallback_failed,
+        fallback_deferred: report.fallback_deferred,
+        market_unavailable: report.market_unavailable,
+    })
 }
 
 async fn deliver(
@@ -203,31 +264,82 @@ async fn deliver(
             "未启用任何推送通道".into(),
         ));
     }
-    let mut report = DeliverySummary {
-        success: 0,
-        fallback: 0,
-        issues: work.issues,
-    };
     let keys = work.targets.into_iter().collect::<BTreeSet<_>>();
-    let radar = work.radar;
-    for channel in channels.iter().copied().collect::<BTreeSet<_>>() {
-        if !ledger.summary_plan_active(plan.id, run)? {
-            return Ok((SummaryOutcome::Superseded, "skipped", String::new()));
+    let report = deliver_channels(
+        ledger,
+        plan.label,
+        settings,
+        channels,
+        alerts,
+        &keys,
+        &work.radar,
+        work.issues,
+        Some((plan.id, run)),
+        clock,
+        transport,
+    )
+    .await?;
+    if report.superseded {
+        return Ok((SummaryOutcome::Superseded, "skipped", String::new()));
+    }
+    let success = report.sent_channels.len();
+    let fallback = report.fallback_count;
+    let message = format!(
+        "{success} 个通道送达简报，{fallback} 条吊灯退出单独送达{}",
+        if report.issues.is_empty() {
+            String::new()
+        } else {
+            format!("；{}", report.issues.join("；"))
         }
-        let batch = prepare_batch(ledger, settings, &keys, &radar, clock())?;
+    );
+    Ok(if report.issues.is_empty() {
+        (SummaryOutcome::Succeeded, "succeeded", message)
+    } else if success > 0 || fallback > 0 {
+        (SummaryOutcome::Partial, "partial", message)
+    } else {
+        (SummaryOutcome::Failed, "failed", message)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_channels(
+    ledger: &mut LedgerWriter,
+    label: &str,
+    settings: &PositionSettings<'_>,
+    channels: &[&str],
+    alerts: ExitAlertPolicy,
+    keys: &BTreeSet<String>,
+    radar: &[Value],
+    initial_issues: Vec<String>,
+    active_run: Option<(&str, &str)>,
+    clock: &impl Fn() -> i64,
+    transport: &mut impl SummaryTransport,
+) -> Result<DeliveryReport, LedgerWriteError> {
+    let mut report = DeliveryReport {
+        issues: initial_issues,
+        ..DeliveryReport::default()
+    };
+    for channel in channels.iter().copied().collect::<BTreeSet<_>>() {
+        if let Some((plan_id, run)) = active_run
+            && !ledger.summary_plan_active(plan_id, run)?
+        {
+            report.superseded = true;
+            return Ok(report);
+        }
+        let batch = prepare_batch(ledger, settings, keys, radar, clock())?;
         if batch.market.is_some() {
             match transport
                 .send(
                     channel,
                     SummaryMessage::Digest {
-                        label: plan.label,
+                        label,
                         batch: &batch,
                     },
                 )
                 .await
             {
                 Ok(ids) => {
-                    report.success += 1;
+                    report.sent_channels.push(channel.to_owned());
                     for exit in batch.signals.iter().filter(|signal| {
                         signal.independent_exit() && ids.contains(&signal.version.id)
                     }) {
@@ -239,23 +351,31 @@ async fn deliver(
                         )?;
                     }
                 }
-                Err(error) => report.issues.push(format!("{channel} 简报失败（{error}）")),
+                Err(error) => {
+                    report.failed.push(format!("{channel}: {error}"));
+                    report.issues.push(format!("{channel} 简报失败（{error}）"));
+                }
             }
         } else {
+            report.market_unavailable = true;
+            report.failed.push(format!("{channel}: 大盘未核验"));
             report
                 .issues
                 .push(format!("{channel} 大盘未核验，已暂停简报"));
         }
-        let candidates = prepare_batch(ledger, settings, &keys, &[], clock())?;
+        let candidates = prepare_batch(ledger, settings, keys, &[], clock())?;
         for candidate in candidates
             .signals
             .iter()
             .filter(|signal| signal.independent_exit())
         {
-            if !ledger.summary_plan_active(plan.id, run)? {
-                return Ok((SummaryOutcome::Superseded, "skipped", String::new()));
+            if let Some((plan_id, run)) = active_run
+                && !ledger.summary_plan_active(plan_id, run)?
+            {
+                report.superseded = true;
+                return Ok(report);
             }
-            let current = prepare_batch(ledger, settings, &keys, &[], clock())?;
+            let current = prepare_batch(ledger, settings, keys, &[], clock())?;
             let Some(exit) = current
                 .signals
                 .iter()
@@ -271,6 +391,7 @@ async fn deliver(
                 Some(true) => (),
                 Some(false) => continue,
                 None => {
+                    report.fallback_deferred.push(channel.to_owned());
                     report
                         .issues
                         .push(format!("{channel} 吊灯退出补发等待重试"));
@@ -285,10 +406,11 @@ async fn deliver(
                         &[channel],
                         clock(),
                     )?;
-                    report.fallback += 1;
+                    report.fallback_count += 1;
                 }
                 Err(error) => {
                     ledger.defer_exit_alert(&exit.version, channel, attempt)?;
+                    report.fallback_failed.push(format!("{channel}: {error}"));
                     report
                         .issues
                         .push(format!("{channel} 吊灯退出补发失败（{error}）"));
@@ -296,23 +418,7 @@ async fn deliver(
             }
         }
     }
-    let message = format!(
-        "{} 个通道送达简报，{} 条吊灯退出单独送达{}",
-        report.success,
-        report.fallback,
-        if report.issues.is_empty() {
-            String::new()
-        } else {
-            format!("；{}", report.issues.join("；"))
-        }
-    );
-    Ok(if report.issues.is_empty() {
-        (SummaryOutcome::Succeeded, "succeeded", message)
-    } else if report.success > 0 || report.fallback > 0 {
-        (SummaryOutcome::Partial, "partial", message)
-    } else {
-        (SummaryOutcome::Failed, "failed", message)
-    })
+    Ok(report)
 }
 
 fn exit_alert_allowed(

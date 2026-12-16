@@ -109,13 +109,7 @@ impl ConsoleSessions {
     pub(crate) fn authorized(&self, authorization: Option<&str>) -> bool {
         authorization
             .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|value| {
-                matches(value, &self.bearer)
-                    || self
-                        .remote_token
-                        .as_deref()
-                        .is_some_and(|remote| matches(value, remote))
-            })
+            .is_some_and(|value| matches(value, &self.bearer))
     }
 }
 

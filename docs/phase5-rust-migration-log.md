@@ -111,6 +111,17 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 
 ## 六、分批执行流水记录（按时间倒序追加）
 
+### 2026-12-16 · 全量代码 Open Code Review (OCR) 审查与缺陷清零（Agent: Antigravity）
+- **审查报告**：[docs/full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)（`178/178` 可审查文件 100% 覆盖）
+- **修复摘要**：
+  1. `apps/server/src/session.rs`：`authorized()` 仅接受经 `/api/session` 换取的会话 `bearer`，移除直接凭 `remote_token` 绕过 `AuthThrottle` 指数退避限速的通道；
+  2. `apps/server/src/lib.rs`：新增 RAII `FlagGuard` / `OwnedFlagGuard` / `ReviewRunGuard`（防异步取消或 panic 永久锁死 `scanning` / `review_running`），并发手动扫盘/复盘明确返回 `409`，新增 `settings_lock` 串行化 `/api/settings/save`；
+  3. `crates/finsoft-ai/src/archive.rs`、`apps/server/src/review_api.rs`、`state_view.rs`：补充 `dailyReview.today` 与实时 `running`/`runningDate` 状态，并在自动/手动推送复盘后经 `update_review_meta_atomic` 原子持久化 `pushed`/`pushChannels`/`pushError`/`pushedAt` 至 `meta.json`（防重启重复推送）；
+  4. `crates/finsoft-engine/src/runtime.rs`、`summary.rs`、`crates/finsoft-storage/src/market_window.rs`、`apps/server/src/lib.rs`：公开 `run_summary_jobs`、抽取共享 `deliver_channels` 并新增 `send_current_summary()` / `latest_radar_ranked()`，将 `/api/plans/run` 与 `/api/mail/summary` 从存根升级为真实扫盘/雷达/评分卡/简报+吊灯退出补发闭环并对齐前端响应结构；
+  5. `apps/server/src/backtest_api.rs`、`crates/finsoft-engine/src/scan.rs`：`ensure_history` 传入 `load_shadow_checkpoint` 与 `ShadowHistoryBase`/修订/已解决争议日付，修复已有 `priceRevision > 0` 窗口增量发布被拒的问题；
+  6. `crates/finsoft-storage/src/holding.rs`：消除生产路径 `refresh_stop_input` 中唯一剩余 `.unwrap()`。
+- **全量回归结果**：`cargo test --workspace --locked`（**73 passed, 0 failed, 2 ignored**）、`cargo clippy --workspace --all-targets --locked`（0 errors）、`apps/tauri-app` `cargo check --locked`（0 errors）、`export-golden-fixtures --check`（6/6 一致）、`sync-gateway-market-rules --check`（通过）、`pytest`（**90 passed**）、`npm test`（**417 passed, 0 failed, 8 skipped**）、`rust-chrome-e2e.mjs`（**RUST_CHROME_E2E_OK**）。
+
 ### 2026-12-15 · 工程收口 4 项全面修复与实机验收（Agent: Antigravity）
 - **修复内容**：
   1. **生产模式调度与旧缓存域过渡**：

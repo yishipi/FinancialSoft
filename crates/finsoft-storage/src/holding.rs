@@ -420,7 +420,9 @@ fn refresh_stop_input(
         "trimmedOnce": position.trimmed_once != 0, "commissionRate": costs.commission_rate,
         "minCommission": costs.min_commission, "mutatedAt": timestamp,
     });
-    snapshot.extend(input.as_object().unwrap().clone());
+    if let Value::Object(map) = input {
+        snapshot.extend(map);
+    }
     position.stop_input_snapshot = Some(Value::Object(snapshot).to_string());
     Ok(())
 }

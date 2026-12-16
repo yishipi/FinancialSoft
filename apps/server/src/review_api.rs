@@ -5,15 +5,26 @@ use chrono::{DateTime, SecondsFormat};
 use finsoft_ai::{
     AiClient, DisabledNewsProvider, NewsContextProvider, is_daily_review_ai_configured,
     list_review_dates, publish_review_atomic, read_review_record, resolve_ai_endpoint_config,
-    sanitize_error_message, should_trigger_scheduled_review, write_attempt_atomic,
+    sanitize_error_message, should_trigger_scheduled_review, update_review_meta_atomic,
+    write_attempt_atomic,
 };
 use finsoft_core::calendar::shanghai_time;
-use finsoft_engine::config::Config;
+use finsoft_engine::{config::Config, push::DailyReviewPushOutcome};
 use finsoft_storage::{LedgerReader, SHADOW_HISTORY_DOMAIN};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn review_status_summary(reviews_dir: &Path, cfg: &Config, date_hint: &str) -> Value {
+pub(crate) fn review_status_summary(
+    reviews_dir: &Path,
+    cfg: &Config,
+    date_hint: &str,
+    running: bool,
+    running_date: Option<&str>,
+    now_ms: i64,
+) -> Value {
+    let today = shanghai_time(now_ms)
+        .map(|dt| dt.date_naive().to_string())
+        .unwrap_or_default();
     let dates = list_review_dates(reviews_dir);
     let target_date = if !date_hint.is_empty() {
         date_hint.to_owned()
@@ -29,8 +40,9 @@ pub(crate) fn review_status_summary(reviews_dir: &Path, cfg: &Config, date_hint:
     };
     let dr = cfg.daily_review_settings();
     json!({
-        "running": false,
-        "runningDate": Value::Null,
+        "today": today,
+        "running": running,
+        "runningDate": running_date,
         "enabled": dr.enabled,
         "scheduleTime": dr.schedule_time,
         "aiConfigured": is_daily_review_ai_configured(cfg.llm_settings(), dr),
@@ -39,7 +51,13 @@ pub(crate) fn review_status_summary(reviews_dir: &Path, cfg: &Config, date_hint:
     })
 }
 
-pub(crate) fn get_daily_review(reviews_dir: &Path, cfg: &Config, requested_date: &str) -> Value {
+pub(crate) fn get_daily_review(
+    reviews_dir: &Path,
+    cfg: &Config,
+    requested_date: &str,
+    running: bool,
+    running_date: Option<&str>,
+) -> Value {
     let dates = list_review_dates(reviews_dir);
     let target = if !requested_date.is_empty() {
         requested_date.to_owned()
@@ -55,8 +73,8 @@ pub(crate) fn get_daily_review(reviews_dir: &Path, cfg: &Config, requested_date:
     };
     let dr = cfg.daily_review_settings();
     json!({
-        "running": false,
-        "runningDate": Value::Null,
+        "running": running,
+        "runningDate": running_date,
         "aiConfigured": is_daily_review_ai_configured(cfg.llm_settings(), dr),
         "dates": dates,
         "review": review
@@ -184,7 +202,7 @@ pub(crate) async fn run_daily_review(
         }
     };
 
-    let meta = json!({
+    let mut meta = json!({
         "reviewDate": review_date,
         "status": "done",
         "trigger": trigger,
@@ -225,6 +243,7 @@ pub(crate) async fn run_daily_review(
                 &[],
             )
             .await;
+        persist_push_meta(reviews_dir, &review_date, &run_id, &mut meta, &out, now_ms);
         push_outcome = serde_json::to_value(&out).unwrap_or_default();
     }
 
@@ -270,6 +289,7 @@ pub(crate) async fn push_saved_review(
     reviews_dir: &Path,
     cfg: &Config,
     requested_date: &str,
+    now_ms: i64,
 ) -> Result<Value, (u16, &'static str, String)> {
     let dates = list_review_dates(reviews_dir);
     let review_date = if !requested_date.is_empty() {
@@ -284,18 +304,22 @@ pub(crate) async fn push_saved_review(
     let rec = read_review_record(reviews_dir, &review_date, false)
         .map_err(|e| (503, "review_archive_unavailable", e.to_string()))?
         .ok_or((404, "not_found", format!("{review_date} 尚无复盘记录")))?;
-    let meta = rec.meta.as_ref().ok_or((
+    let mut updated_meta = rec.meta.clone().ok_or((
         404,
         "not_found",
         format!("{review_date} 尚无已完成的复盘简报可推送"),
     ))?;
-    let title = meta["title"].as_str().unwrap_or("");
-    let brief = meta["brief"].as_str().filter(|s| !s.is_empty()).ok_or((
-        404,
-        "not_found",
-        format!("{review_date} 尚无已完成的复盘简报可推送"),
-    ))?;
-    let delivered: Vec<String> = meta["pushChannels"]
+    let title = updated_meta["title"].as_str().unwrap_or("").to_owned();
+    let brief = updated_meta["brief"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            404,
+            "not_found",
+            format!("{review_date} 尚无已完成的复盘简报可推送"),
+        ))?
+        .to_owned();
+    let delivered: Vec<String> = updated_meta["pushChannels"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -312,12 +336,22 @@ pub(crate) async fn push_saved_review(
     let out = transport
         .send_daily_review(
             &review_date,
-            title,
-            brief,
+            &title,
+            &brief,
             rec.review_path.to_str(),
             &delivered,
         )
         .await;
+    if !out.already_delivered {
+        persist_push_meta(
+            reviews_dir,
+            &review_date,
+            &rec.report_version,
+            &mut updated_meta,
+            &out,
+            now_ms,
+        );
+    }
     if !out.sent && !out.already_delivered {
         return Err((
             502,
@@ -333,6 +367,46 @@ pub(crate) async fn push_saved_review(
         "failed": out.failed,
         "error": out.error
     }))
+}
+
+fn persist_push_meta(
+    reviews_dir: &Path,
+    review_date: &str,
+    run_id: &str,
+    meta: &mut Value,
+    out: &DailyReviewPushOutcome,
+    now_ms: i64,
+) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    let mut channels: Vec<String> = obj
+        .get("pushChannels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for ch in &out.channels {
+        if !channels.iter().any(|existing| existing == ch) {
+            channels.push(ch.clone());
+        }
+    }
+    let was_pushed = obj.get("pushed").and_then(Value::as_bool).unwrap_or(false);
+    obj.insert("pushed".into(), json!(was_pushed || out.sent));
+    obj.insert("pushChannels".into(), json!(channels));
+    if !out.error.is_empty() {
+        obj.insert("pushError".into(), json!(out.error));
+    } else if out.sent {
+        obj.remove("pushError");
+    }
+    if out.sent {
+        obj.insert("pushedAt".into(), json!(iso_time(now_ms)));
+    }
+    let _ = update_review_meta_atomic(reviews_dir, review_date, run_id, meta);
 }
 
 async fn build_snapshot_from_ledger(
