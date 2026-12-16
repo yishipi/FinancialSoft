@@ -866,3 +866,71 @@ fn signal_archive_snapshot_and_delivery_have_atomic_conflict_guards() {
     assert_eq!(after.signal_history, state.signal_history);
     assert_eq!(after.signal_deliveries, state.signal_deliveries);
 }
+
+#[test]
+fn migrates_missing_legacy_strategy_column_and_retired_strategies_like_node() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE watchlist (
+            id TEXT PRIMARY KEY,
+            secid TEXT NOT NULL UNIQUE,
+            preferredStrategy TEXT NOT NULL DEFAULT 'auto',
+            positionStatus TEXT NOT NULL DEFAULT 'flat',
+            decisionRevision INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE alert_state (
+            targetKey TEXT NOT NULL,
+            channel TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (targetKey, channel)
+         );
+         INSERT INTO watchlist (id,secid,preferredStrategy,positionStatus,decisionRevision)
+         VALUES ('w1','0.300627','adaptive_short','holding',3),
+                ('w2','1.512710','rsrs','flat',1),
+                ('w3','1.601319','atr_vol_trend','holding',2);
+         INSERT INTO alert_state (targetKey,channel) VALUES ('0.300627','bark'),('1.512710','smtp'),('1.601319','bark');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut writer = LedgerWriter::open_existing(&path).unwrap();
+    let migrated = writer.migrate_retired_watchlist_strategies().unwrap();
+    assert_eq!(migrated, 2);
+    // 幂等二次调用不再改动
+    assert_eq!(writer.migrate_retired_watchlist_strategies().unwrap(), 0);
+    drop(writer);
+
+    let verify = rusqlite::Connection::open(&path).unwrap();
+    let w1: (String, Option<String>, i64) = verify
+        .query_row(
+            "SELECT preferredStrategy,legacyStrategyMigrated,decisionRevision FROM watchlist WHERE id='w1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(w1, ("auto".into(), Some("adaptive_short".into()), 4));
+
+    let w2: (String, Option<String>, i64) = verify
+        .query_row(
+            "SELECT preferredStrategy,legacyStrategyMigrated,decisionRevision FROM watchlist WHERE id='w2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(w2, ("auto".into(), None, 2));
+
+    let w3: (String, Option<String>, i64) = verify
+        .query_row(
+            "SELECT preferredStrategy,legacyStrategyMigrated,decisionRevision FROM watchlist WHERE id='w3'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(w3, ("atr_vol_trend".into(), None, 2));
+
+    let left_alerts: i64 = verify
+        .query_row("SELECT COUNT(*) FROM alert_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left_alerts, 1);
+}

@@ -105,6 +105,51 @@ impl LedgerWriter {
         Ok(legacy_rows.max(0) as usize)
     }
 
+    /// 兼容旧版 Node 账本表结构与已归档的六套旧策略（对齐 `src/store.js#migrateRetiredWatchStrategies`）：
+    /// 若缺少 `legacyStrategyMigrated` 列则幂等补齐，并将仍绑定旧策略的自选切换为 `auto`
+    /// （持仓标的原策略名留存到 `legacyStrategyMigrated` 供前端提示确认），同时递增版本并清理旧告警冷却。
+    pub fn migrate_retired_watchlist_strategies(&mut self) -> Result<usize, LedgerWriteError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut cols = tx.prepare("PRAGMA table_info(watchlist)")?;
+        let has_col = cols
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "legacyStrategyMigrated");
+        drop(cols);
+        if !has_col {
+            tx.execute("ALTER TABLE watchlist ADD COLUMN legacyStrategyMigrated TEXT", [])?;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT secid FROM watchlist WHERE preferredStrategy IN (
+                'market_vp_trend', 'adaptive_short', 'rsrs', 'dual_thrust', 'kalman_dtw', 'mean_reversion'
+            )",
+        )?;
+        let secids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        if !secids.is_empty() {
+            tx.execute(
+                "UPDATE watchlist
+                    SET legacyStrategyMigrated = CASE WHEN positionStatus='holding' THEN preferredStrategy END,
+                        preferredStrategy = 'auto',
+                        decisionRevision = decisionRevision + 1
+                  WHERE preferredStrategy IN (
+                      'market_vp_trend', 'adaptive_short', 'rsrs', 'dual_thrust', 'kalman_dtw', 'mean_reversion'
+                  )",
+                [],
+            )?;
+            let mut clear = tx.prepare("DELETE FROM alert_state WHERE targetKey=?")?;
+            for secid in &secids {
+                clear.execute([secid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(secids.len())
+    }
+
     /// 是否已完成正式切换并由 Rust 原生引擎接管（非影子副本）。
     pub fn is_native_production(&self) -> Result<bool, LedgerWriteError> {
         let marker: Option<String> = self

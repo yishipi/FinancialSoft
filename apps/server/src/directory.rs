@@ -90,15 +90,22 @@ pub fn prepare_shadow(
         );
     }
     fs::create_dir(&target)?;
-    let _target_lease = DirectoryLease::acquire(&target.canonicalize()?)?;
-    fs::copy(source.join(CONFIG), target.join(CONFIG))?;
-    let archive = source.join("reviews");
-    match fs::symlink_metadata(&archive) {
-        Ok(_) => copy_archive(&archive, &target.join("reviews"))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
+    let init = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let _target_lease = DirectoryLease::acquire(&target.canonicalize()?)?;
+        fs::copy(source.join(CONFIG), target.join(CONFIG))?;
+        let archive = source.join("reviews");
+        match fs::symlink_metadata(&archive) {
+            Ok(_) => copy_archive(&archive, &target.join("reviews"))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        LedgerWriter::create_shadow_copy(source.join(LEDGER), target.join(LEDGER))?;
+        Ok(())
+    })();
+    if let Err(err) = init {
+        let _ = fs::remove_dir_all(&target);
+        return Err(err);
     }
-    LedgerWriter::create_shadow_copy(source.join(LEDGER), target.join(LEDGER))?;
     Ok(target)
 }
 
@@ -115,6 +122,7 @@ pub(crate) fn open_ledger(
             "原生控制台默认只允许写入已创建的隔离账本（正式账本需在完成 5 日影子验收后显式开启）",
         ));
     }
+    let _ = writer.migrate_retired_watchlist_strategies()?;
     if allow_production && !is_shadow {
         // 正式切换幂等清理旧 Node 非 Rust 行情缓存域（保留全部持仓、自选、信号与计划），写入原生账本标记。
         let _ = writer.migrate_legacy_market_cache()?;
