@@ -1,6 +1,7 @@
 # Phase 5 Rust 迁移进度与交接日志
 
 > **用途**：供不同 Agent（Codex / Antigravity / 其他模型）与人工开发者无缝接力，固定已验证基线、工具链路径、红线约束、影子验收状态与剩余批次清单。  
+> **项目记忆与接入计划**：[project-memory.md](project-memory.md)（架构收口、N4120 目标环境、实测数据、同花顺 `Financial-API` 接入计划）  
 > **配套规范**：[phase5-simplification-and-rust-migration-plan.md](phase5-simplification-and-rust-migration-plan.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)  
 > **目标路线**：路线 2（全量推进 Phase 5：`finsoft-market` 补全 → `finsoft-ai` 与盘后复盘 → 完整 `apps/server` 控制台、静态 Web UI 托管与定时调度 → 切换演练与回退工具 → 正式切换，**生产账本切换放在最后**；已按用户选择移除独立 Tauri 桌面窗口与托盘壳，统一以 `finsoft-server` 配合本机或远程浏览器看完整 UI）。
 
