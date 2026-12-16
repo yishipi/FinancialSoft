@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MarketHistory, marketHistoryVersion } from '../src/market/history.js';
-import { createHithinkDailySource, HithinkClient, parseHithinkAnnouncements, parseHithinkDaily } from '../src/market/hithink.js';
+import { createHithinkDailySource, HithinkClient, parseHithinkAnnouncements, parseHithinkDaily, prefetchHithinkDailyBatch } from '../src/market/hithink.js';
 import { normalizeSymbol } from '../src/input.js';
 import { httpEndpoint } from '../src/notificationChannels.js';
 import { SandboxMarketCollector } from '../src/marketData.js';
@@ -131,6 +131,108 @@ test('同花顺更换密钥期间不会缓存旧公告或旧请求的备用源�
       store.close();
     }
   });
+});
+
+test('15:05 之后双源定稿不使用盘中发起的同花顺缓存，即使回包延迟且 OHLC 未变', async t => {
+  for (const delayed of [false, true]) await t.test(delayed ? '跨界回包' : '盘中已缓存', async t => {
+    const store = new FinancialStore(':memory:');
+    t.after(() => store.close());
+    const cutoff = atClose + 5 * 60_000;
+    let time = cutoff - 1000;
+    const clock = () => time;
+    const settings = { hithink: hithinkConfig('key') };
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    let calls = 0;
+    const client = new HithinkClient({ now: clock, fetchImpl: async url => {
+      const volume = time < cutoff ? 10000 : 90000;
+      if (++calls === 2) started.resolve();
+      if (delayed) await release.promise;
+      return Response.json({ code: 0, data: { interval: '1d', adjust: new URL(url).searchParams.get('adjust'),
+        item: [{ thscode: '600000.SH', item: [{ ...row, date_ms: row.date_ms - 86400000 }, { ...row, volume }] }] } });
+    } });
+    const daily = createHithinkDailySource(() => settings, { client, now: clock });
+    const prefetch = prefetchHithinkDailyBatch([symbol], settings, { client, now: clock, limit: 5 });
+    await started.promise;
+    if (delayed) time = cutoff;
+    release.resolve();
+    await prefetch;
+    time = cutoff;
+    const history = new MarketHistory(store, clock, [daily, source('tencent', () => bars.with(-1, { ...bars.at(-1), volume: 900 }))]);
+    const snapshot = await history.read(null, symbol, 2);
+    assert.deepEqual(snapshot.finalizedVendors, ['hithink', 'tencent']);
+    assert.equal(snapshot.raw.at(-1).volume, 900);
+    assert.equal(calls, 4);
+    await daily.bars(null, symbol, { mode: 'raw', day: date, limit: 2 });
+    assert.equal(calls, 4);
+    await daily.bars(null, symbol, { mode: 'raw', day: date, limit: 2, force: true });
+    assert.equal(calls, 5);
+  });
+});
+
+test('候选争议在途即暂停使用，换 Key 后不撤销原日线、轮动、持仓和评分证据', async t => {
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  const client = new HithinkClient({ now });
+  const history = new MarketHistory(store, now, [source('tencent'), source('sina')], { configEpoch: () => client.epoch });
+  const initial = await history.read(null, symbol, 2);
+  const rotation = await history.readRotation(null, symbol, 2);
+  const item = store.saveWatchItem({ ...symbol, enabled: true, name: '浦发银行', positionStatus: 'holding',
+    holdingShares: 100, costPrice: 10, positionOpenedAt: bars[0].date + 'T10:00:00+08:00' });
+  const signal = store.recordSignal({ targetKey: item.secid, targetName: item.name, targetKind: item.kind, action: 'buy',
+    actionLabel: '买入', price: 10, score: 80, confidence: 80, capturedAt: bars[0].date + 'T14:00:00+08:00',
+    dimensions: [], reasons: [], risks: [], levels: { quoteDate: bars[0].date } });
+  store.updateSignalEvaluation(signal.id, { evalRet1d: 1, evaluationEvidence: { evalRet1d: { baseDate: bars[0].date, endDate: date } } });
+  assert.equal(store.listEvaluatedSignals()[0].id, signal.id);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  history.configure({ sources: [
+    source('hithink', () => bars.with(0, { ...bars[0], high: 10.25 })), source('tencent'),
+    source('sina', async () => { entered.resolve(); await release.promise; return bars; })
+  ] });
+  const pending = history.read(null, symbol, 2, { force: true });
+  const rejected = assert.rejects(pending, { code: 'hithink_config_changed' });
+  await entered.promise;
+  try {
+    assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
+    assert.equal(store.acceptsMarketHistoryRevision(symbol.tencentCode, initial.priceRevision, date, now(), []), false);
+    assert.equal(store.readRotationHistory(symbol.tencentCode), null);
+    assert.deepEqual(store.listEvaluatedSignals(), []);
+  } finally {
+    client.reset();
+    release.resolve();
+    await rejected;
+  }
+  assert.equal(store.readMarketHistory(symbol.tencentCode).valid, true);
+  assert.equal(store.readRotationHistory(symbol.tencentCode).rotationVersion, rotation.rotationVersion);
+  assert.deepEqual(store.marketPriceConflicts(symbol.tencentCode, 'sandbox'), []);
+  assert.deepEqual(store.marketReferences(symbol.tencentCode), []);
+  assert.equal(store.watchItem(item.id).peakNeedsReview, item.peakNeedsReview);
+  assert.equal(store.getLatestSnapshot(item.secid).id, signal.id);
+  assert.equal(store.getSignalForEvaluation(signal.id).evalRet1d, 1);
+  assert.equal(store.listEvaluatedSignals()[0].id, signal.id);
+});
+
+test('长窗出现争议后在近窗补查中换 Key，不保留争议或未确认的参考价', async t => {
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  const client = new HithinkClient({ now });
+  const window = ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14', date]
+    .map(date => ({ ...bars[0], date }));
+  let near = 0;
+  const sources = ['hithink', 'tencent'].map(id => source(id, ({ limit, mode }) => {
+    if (limit > 3) {
+      if (mode === 'qfq') return [];
+      return id === 'tencent' ? window : window.with(1, { ...window[1], high: 10.3 });
+    }
+    if (!near++) client.reset();
+    return window.slice(-limit);
+  }));
+  const history = new MarketHistory(store, now, sources, { configEpoch: () => client.epoch });
+  await assert.rejects(history.read(null, symbol, 5, { quote: sameVendorQuote, fallbackLimit: 2 }),
+    { code: 'hithink_config_changed' });
+  assert.ok(near > 0);
+  assert.deepEqual(store.marketReferences(symbol.tencentCode), []);
+  assert.deepEqual(store.marketPriceConflicts(symbol.tencentCode, 'sandbox'), []);
+  assert.equal(store.readMarketHistory(symbol.tencentCode), null);
 });
 
 test('同花顺批量日线要求分组代码、周期和复权准确，单标允许缺少可选回显', async () => {

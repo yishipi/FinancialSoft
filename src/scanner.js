@@ -442,7 +442,9 @@ export class MarketScanner {
         this.#setScanPause('MARKET', `大盘行情不可用：${error.message}`, scanStartedAt, { verificationRequired });
       }
       results.errors.push({ target: '大盘', error: error.message, verificationRequired });
-      this.store.updateSandboxStatus('eastmoney', `error: ${error.message.slice(0, 60)}`);
+      if (this.collector.marketMode !== 'simple') {
+        this.store.updateSandboxStatus('eastmoney', `error: ${error.message.slice(0, 60)}`);
+      }
     }
 
     const usableTargets = await this.#scanTargets(results, settings, {
@@ -666,6 +668,7 @@ export class MarketScanner {
   async #evaluateAndRecordTarget(item, bundle, marketSignal, settings, {
     forceHistory, suppressPerSignalAlert
   }) {
+    if (bundle.hithinkEpoch != null) this.collector.hithinkClient.assertEpoch(bundle.hithinkEpoch);
     const settingsKey = this.#currentDecisionKey(settings);
     const holidays = parseHolidays(settings.holidays);
     const now = this.collector.now?.() ?? Date.now();

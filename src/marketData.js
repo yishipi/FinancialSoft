@@ -305,7 +305,8 @@ export class SandboxMarketCollector {
 
   /** 获取已校验日线，并把当前有效报价附加到分析窗口。 */
   async collectTargetBundle(watchItem, prefetchedQuote = null, { deferArchiveRetry = false } = {}) {
-    return await this.#withPrimarySandbox(async ({ context }) => {
+    const hithinkEpoch = this.hithinkClient.epoch;
+    const bundle = await this.#withPrimarySandbox(async ({ context }) => {
       const { secid, code, tencentCode, kind } = watchItem;
       const holidays = parseHolidays(this.store.settings().holidays);
       const compatible = kind === 'stock' ? quote => hasObservedName(quote, code) : undefined;
@@ -317,6 +318,7 @@ export class SandboxMarketCollector {
         kind === 'stock' ? this.fetchAnnouncementsCached(context, code, 1800_000, tencentCode) : [],
         this.history.read(context, BENCHMARK, LIVE_HISTORY_BARS, { requireCurrent: true, recent: true })
       ]);
+      this.hithinkClient.assertEpoch(hithinkEpoch);
       if (historyResult.status === 'rejected') throw historyResult.reason;
       const fflow = flowResult.value ?? null;
       const history = historyResult.value;
@@ -388,7 +390,7 @@ export class SandboxMarketCollector {
         ? checkedHoldingPeaks(snapshot, verificationStart, quote, watchItem, { complete: !canResumeChandelier }) : null;
       if (this.marketMode !== 'simple') this.store.updateSandboxStatus('eastmoney', 'ok');
       return {
-        capturedAt: new Date(observedAt).toISOString(), source: quote.source, watchItem, quote,
+        capturedAt: new Date(observedAt).toISOString(), source: quote.source, watchItem, quote, hithinkEpoch,
         quoteUnverified, verificationRequired, quoteDependencies,
         dailyKline: continuous.bars, dailyKlineAligned: daily.aligned === true, dailyKlineError,
         dailyHistoryGap: continuous.break ?? (snapshot.historicalExcludedThrough &&
@@ -408,6 +410,9 @@ export class SandboxMarketCollector {
         announcements
       };
     });
+    // 公告可能先于资金流和风格基准返回，交付组合前再次核验。
+    this.hithinkClient.assertEpoch(hithinkEpoch);
+    return bundle;
   }
 
   /** 报价和日 K 作为一组核验，遇到口径冲突再尝试其它报价源。 */

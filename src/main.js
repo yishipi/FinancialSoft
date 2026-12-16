@@ -136,7 +136,7 @@ async function startLocalServer(directory, options) {
 async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
   const savedSettings = store.settings({ strict: false });
-  const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim() || '';
+  const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim().toLowerCase() || '';
   const envEngine = DATA_ENGINES.includes(envEngineRaw) ? envEngineRaw : '';
   const effectiveEngine = dataEngine == null ? (envEngine || savedSettings.dataEngine) : readDataEngine(dataEngine);
   const simple = effectiveEngine === 'simple';
@@ -173,11 +173,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     await runtime.gatewayManager.start().catch(() => false);
   }
   const gatewayStatus = (configuredMode = store.settings({ strict: false }).marketMode) => {
-    const base = runtime.gatewayManager
-      ? runtime.gatewayManager.status()
-      : runtime.marketMode === 'direct'
-        ? { mode: 'direct', managed: false, ready: true, running: true, baseUrl: '', circuitOpen: false, lastError: '', providers: null }
-        : { mode: runtime.marketMode, managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
+    // 进程内直连引擎无需启动 Python。就绪表示引擎可运行，行情质量由扫盘状态报告。
+    const inProcess = simple || runtime.marketMode === 'direct';
+    const base = runtime.gatewayManager?.status() ?? {
+      managed: false, ready: inProcess, running: inProcess, baseUrl: '', circuitOpen: false, lastError: '', providers: null
+    };
     return { ...base, mode: runtime.marketMode, configuredMode, envOverride: envModeOverride };
   };
 

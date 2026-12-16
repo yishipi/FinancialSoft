@@ -452,7 +452,8 @@ export class DailyReviewService {
     this.reviewGenerator = reviewGenerator;
     this.aiFetch = aiFetch;
     this.newsProvider = newsProvider ?? (store
-      ? createHithinkNewsProvider(() => store.settings({ strict: false }), () => store.listWatchlist(), { now, fetchImpl: newsFetch })
+      ? createHithinkNewsProvider(() => store.settings({ strict: false }), () => store.listWatchlist(),
+        { client: collector?.hithinkClient, now, fetchImpl: newsFetch })
       : DISABLED_NEWS_PROVIDER);
     this.withMarketOp = withMarketOp;
     this.assertMarketAvailable = assertMarketAvailable;
@@ -837,8 +838,12 @@ export class DailyReviewService {
           { status: 409, code: 'review_market_unavailable' });
       }
       const includeExactAmounts = cfg.includeExactAmounts === true;
+      // 按采集开始时的新闻来源绑定版本，避免中途启用新闻误伤无新闻复盘。
+      const newsClient = !historical && this.newsProvider.id === 'hithink' ? this.collector?.hithinkClient : null;
+      const newsEpoch = newsClient?.epoch;
       if (!historical) snapshot = { ...snapshot, newsContext: await this.#collectNewsContext(reviewDate, signal) };
       signal.throwIfAborted();
+      if (newsClient) newsClient.assertEpoch(newsEpoch);
       if (!historical) this.#assertCurrentMarketEvidence(snapshot);
       mkdirSync(dir, { recursive: true });
       writeJsonAtomic(join(dir, 'snapshot.json'), snapshot);
@@ -848,6 +853,7 @@ export class DailyReviewService {
         timeoutSeconds, signal, fetchImpl: this.aiFetch
       });
       signal.throwIfAborted();
+      if (newsClient) newsClient.assertEpoch(newsEpoch);
       if (!historical) this.#assertCurrentMarketEvidence(snapshot);
 
       writeFileSync(reviewPath, `${result.markdown}\n`, 'utf8');

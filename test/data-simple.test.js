@@ -98,7 +98,7 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   const previousBacktest = await before.json();
   assert.equal(before.status, 200, previousBacktest.error);
   assert.equal(previousBacktest.canBind, true);
-  const binding = previousBacktest.results.find(result => result.bindingToken);
+  const binding = previousBacktest.results.find(result => result.bindingToken && result.strategyId !== 'atr_vol_trend');
   assert.ok(binding);
   const checkpoint = (await client.post('/api/scan/target', { id: item.id }));
   assert.equal(checkpoint.status, 200);
@@ -108,6 +108,12 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   const signal = app.store.recentSignals({ targetKey: target.secid })[0] ?? app.store.pinSignalToHistory(app.store.getLatestSnapshot(target.secid));
   const historicId = app.store.recentSignals({ targetKey: target.secid })[0]?.id || signal?.id;
   assert.ok(historicId);
+  const pause = () => {
+    const snapshot = app.store.getLatestSnapshot(target.secid);
+    app.store.upsertLatestSnapshot({ ...snapshot, price: 10.5, levels: { ...snapshot.levels,
+      marketHistoryRevision: null, quoteUnverified: true, dataPausedReason: '待核验的参考报价' } });
+  };
+  pause();
   const reviewDir = join(root, 'reviews', day);
   await mkdir(reviewDir, { recursive: true });
   await writeFile(join(reviewDir, 'review.md'), '## 切域前的复盘', 'utf8');
@@ -122,6 +128,8 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   assert.equal(save.status, 200);
   let state = await client.get('/api/state');
   assert.equal(state.dataEngine, 'legacy');
+  assert.equal(state.latestSignals[target.secid].price, 10.5);
+  assert.equal(state.latestSignals[target.secid].referenceQuoteCurrent, true);
   assert.equal(state.configuredDataEngine, 'simple');
   assert.equal(state.nextDataEngine, 'simple');
   assert.equal(app.store.activeSourceDomain, 'sandbox');
@@ -146,6 +154,7 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   assert.equal(holding.chandelierProtection.status, 'unavailable');
   assert.equal(holding.stopEffectivePrice, null);
   assert.equal(state.latestSignals[target.secid], undefined);
+  assert.equal((await client.get('/api/state?health=1')).latestSignals[target.secid], undefined);
   assert.ok(state.recentSignals.some(row => row.id === historicId));
   assert.match((await client.get('/api/review/daily?date=' + day)).review.markdown, /切域前的复盘/);
   const staleBinding = await client.post('/api/watchlist/strategy', { code: target.code, strategy: binding.strategyId,
@@ -171,6 +180,10 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   const newBacktest = await rebuilt.json();
   assert.ok(newBacktest.canBind);
   assert.notEqual(newBacktest.historyVersion, previousBacktest.historyVersion);
+  const replayed = await client.post('/api/watchlist/strategy', { code: target.code, strategy: binding.strategyId,
+    bindingToken: binding.bindingToken, historyVersion: previousBacktest.historyVersion, bindingRunId: previousBacktest.bindingRunId });
+  assert.equal(replayed.status, 409);
+  pause();
 
   assert.equal((await client.post('/api/settings/save', { dataEngine: 'legacy' })).status, 200);
   assert.equal((await client.get('/api/state')).dataEngine, 'simple');
@@ -182,10 +195,71 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   assert.equal(state.dataEngine, 'legacy');
   assert.equal(app.store.activeSourceDomain, 'sandbox');
   assert.equal(app.store.readMarketHistory(target.tencentCode).valid, false);
+  assert.equal(state.latestSignals[target.secid], undefined);
   assert.equal(state.watchlist.find(watch => watch.id === item.id).holdingShares, 200);
   assert.equal(state.watchlist.find(watch => watch.id === item.id).chandelierProtection.status, 'unavailable');
   assert.ok(state.recentSignals.some(row => row.id === historicId));
   assert.match((await client.get('/api/review/daily?date=' + day)).review.markdown, /切域前的复盘/);
+});
+
+test('公告已取回后等待资金流时更换 Key，旧组合不能进入分析', async t => {
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  const now = () => at(day, '15:25');
+  const collector = marketFixture({ now, dates: fixtureDates(), rows: ordinaryBar })(null, store, {
+    marketMode: 'simple', hithinkFetch: async () => Response.json({ code: 0, data: { items: [{ date: day, title: '旧公告' }] } })
+  });
+  store.saveSettings({ hithink: { enabled: true, apiKey: 'before' } });
+  collector.fetchAnnouncementsCached = SandboxMarketCollector.prototype.fetchAnnouncementsCached;
+  const flow = Promise.withResolvers();
+  collector.fetchMainFlow = () => flow.promise;
+  const pending = collector.collectTargetBundle({ ...target, name: '浦发银行' });
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(collector.annCache.get(target.tencentCode).items[0].title, '旧公告');
+    assert.equal(collector.history.pending.size, 0);
+    store.saveSettings({ hithink: { apiKey: 'after' } });
+    collector.resetHithinkClient();
+  } finally {
+    flow.resolve(null);
+  }
+  await assert.rejects(pending, { code: 'hithink_config_changed' });
+});
+
+test('simple 的完整与轻量状态均报告本地引擎就绪，无需启动网关进程', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'finsoft-simple-status-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { app, get } = await openApp(root, { dataEngine: 'simple', marketMode: 'gateway' });
+  try {
+    assert.equal(app.gatewayManager, null);
+    for (const path of ['/api/state', '/api/state?health=1']) {
+      const { marketGateway } = await get(path);
+      assert.equal(marketGateway.mode, 'simple');
+      assert.equal(marketGateway.ready, true, path);
+      assert.equal(marketGateway.running, true, path);
+      assert.equal(marketGateway.managed, false);
+      assert.equal(marketGateway.baseUrl, '');
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('simple 扫盘失败保留行情暂停和报错，切回沙盒后保留原检查记录', async t => {
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  store.syncDataEngine('legacy', 'sandbox');
+  store.updateSandboxStatus('eastmoney', 'ok');
+  const original = store.sandbox('eastmoney');
+  store.syncDataEngine('simple', 'sandbox');
+  const collector = new SandboxMarketCollector(null, store, { marketMode: 'simple', now: () => at(day, '10:15') });
+  collector.collectMarketOverview = async () => { throw new Error('模拟断网'); };
+  const scanner = new MarketScanner(store, null, collector, {});
+  await assert.rejects(scanner.scanNow(), /模拟断网/);
+  assert.match(scanner.marketDataError, /模拟断网/);
+  assert.match(scanner.lastError, /模拟断网/);
+  store.syncDataEngine('legacy', 'sandbox');
+  assert.deepEqual(store.sandbox('eastmoney'), original);
 });
 
 test('显式引擎覆盖环境变量，未传参时环境变量覆盖已保存模式', async t => {
@@ -198,8 +272,8 @@ test('显式引擎覆盖环境变量，未传参时环境变量覆盖已保存�
     await app?.close();
     await rm(root, { recursive: true, force: true });
   });
-  process.env.FINSOFT_DATA_ENGINE = 'simple';
-  const common = { collectorFactory: () => ({ now: () => at(day, '15:30') }) };
+  process.env.FINSOFT_DATA_ENGINE = 'SIMPLE';
+  const common = { marketMode: 'sandbox', collectorFactory: () => ({ now: () => at(day, '15:30') }) };
   let client = await openApp(root, { ...common, dataEngine: 'legacy' });
   app = client.app;
   let state = await client.get('/api/state');
@@ -209,15 +283,21 @@ test('显式引擎覆盖环境变量，未传参时环境变量覆盖已保存�
   assert.equal(state.dataEngineEnvOverride, true);
   await app.close();
   app = null;
-  client = await openApp(root, common);
-  app = client.app;
-  state = await client.get('/api/state');
-  assert.equal(state.dataEngine, 'simple');
-  assert.equal(state.configuredDataEngine, 'legacy');
-  assert.equal(state.nextDataEngine, 'simple');
-  assert.equal(state.dataEngineEnvOverride, true);
-  assert.equal(app.sandbox, null);
-  assert.equal(app.gatewayManager, null);
+  for (const value of ['SIMPLE', 'Simple', '  simple  ', 'invalid']) {
+    process.env.FINSOFT_DATA_ENGINE = value;
+    client = await openApp(root, common);
+    app = client.app;
+    state = await client.get('/api/state');
+    const expected = value === 'invalid' ? 'legacy' : 'simple';
+    assert.equal(state.dataEngine, expected, value);
+    assert.equal(state.configuredDataEngine, 'legacy');
+    assert.equal(state.nextDataEngine, expected);
+    assert.equal(state.dataEngineEnvOverride, expected === 'simple');
+    assert.equal(app.sandbox === null, expected === 'simple');
+    assert.equal(app.gatewayManager, null);
+    await app.close();
+    app = null;
+  }
 });
 
 test('simple 在 15:05 跨界重新取今日定稿，第二家原始行情停报则拒绝发布', async () => {

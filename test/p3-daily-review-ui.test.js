@@ -651,6 +651,65 @@ test('同日旧基准不验证除权后的账本，确认已知除权后恢复�
   }
 });
 
+test('复盘只在本轮依赖同花顺新闻时因配置变化中止', async t => {
+  for (const phase of ['等待新闻时换 Key', '等待模型时换 Key', '等待模型时首次启用新闻']) await t.test(phase, async () => {
+    const initiallyEnabled = phase !== '等待模型时首次启用新闻';
+    const waitForNews = phase === '等待新闻时换 Key';
+    const root = tempDir();
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    let calls = 0, pushes = 0, newsRequests = 0;
+    const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, marketMode: 'sandbox',
+      dailyReviewOptions: {
+        now: () => at(reviewDate, '15:30'),
+        newsFetch: async (url, init) => {
+          newsRequests++;
+          const key = init.headers['X-api-key'];
+          if (waitForNews && key === 'before') { entered.resolve(); await release.promise; }
+          return Response.json({ code: 0, data: { items: [{ create_time_ms: at(reviewDate, '14:00'),
+            title: key === 'before' ? '旧新闻' : '新新闻' }] } });
+        },
+        reviewGenerator: async ({ snapshot }) => {
+          calls++;
+          if (!waitForNews) { entered.resolve(); await release.promise; }
+          const headline = snapshot.newsContext.provider === 'none' ? '未启用新闻' : snapshot.newsContext.items[0].title;
+          return { title: '盘后复盘', brief: '简报', markdown: '# ' + headline };
+        },
+        notifier: { async sendDailyReview() { pushes++; return { sent: true, channels: [] }; } }
+      } });
+    try {
+      app.store.saveSettings({ llm: AI_FIXTURE, hithink: { enabled: initiallyEnabled, apiKey: initiallyEnabled ? 'before' : '' } });
+      publishClose(app.store, 'sh000001', reviewDate, 3300);
+      saveReviewMarket(app.store, reviewDate);
+      const headers = { Origin: app.origin, 'Content-Type': 'application/json' };
+      const post = (path, body) => fetch(app.origin + path, { method: 'POST', headers, body: JSON.stringify(body) });
+      const auth = await post('/api/session', { token: new URL(app.launchUrl).hash.slice('#session='.length) });
+      headers.Authorization = 'Bearer ' + (await auth.json()).session;
+      const run = app.dailyReview.runNow({ skipScan: true, push: true });
+      await Promise.race([entered.promise, run.then(() => assert.fail('复盘提前完成'))]);
+      assert.equal((await post('/api/settings/save', { hithink: { enabled: true, apiKey: 'after' } })).status, 200);
+      release.resolve();
+      if (initiallyEnabled) {
+        await assert.rejects(run, { code: 'hithink_config_changed' });
+        assert.equal(calls, waitForNews ? 0 : 1);
+        assert.equal(pushes, 0);
+        assert.equal(existsSync(join(root, 'reviews', reviewDate, 'report.json')), false);
+      } else {
+        const saved = await run;
+        assert.equal(newsRequests, 0);
+        assert.equal(calls, 1);
+        assert.equal(pushes, 1);
+        assert.match(readFileSync(saved.reviewPath, 'utf8'), /未启用新闻/);
+      }
+      const fresh = await app.dailyReview.runNow({ skipScan: true, force: true, push: false });
+      assert.match(fresh.markdown, /新新闻/);
+    } finally {
+      release.resolve();
+      await app.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 test('定时复盘独立于盘中自动扫描，并发补推同一报告只发送一次', async () => {
   const root = tempDir();
   const delivery = Promise.withResolvers();

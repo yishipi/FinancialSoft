@@ -306,9 +306,18 @@ export class MarketHistory {
     if (expected !== this.configEpoch?.()) throw hithinkConfigChanged();
   }
 
+  /** 长窗、近窗补查与收盘跨界重试共用一次争议判定。配置切换时只解除临时暂停。 */
+  #checkPrices(symbol, select) {
+    const configEpoch = this.configEpoch?.();
+    return this.store.withMarketPriceCheck(symbol, this.sourceDomain, () => this.#assertConfigEpoch(configEpoch),
+      check => select({ check, configEpoch }));
+  }
+
   async read(context, symbol, limit, { useSnapshot, ...options } = {}) {
     return await this.withSymbolWrite(symbol, async () => {
-      const snapshot = await this.#read(context, symbol, limit, options);
+      const { snapshot, publish } = await this.#checkPrices(symbol, scope =>
+        this.#read(context, symbol, limit, { ...options, ...scope }));
+      if (publish) this.publish(symbol, snapshot);
       return useSnapshot ? await useSnapshot(snapshot) : snapshot;
     });
   }
@@ -328,7 +337,8 @@ export class MarketHistory {
           now < previous.retryCoverageAt) return previous;
 
       const configEpoch = this.configEpoch?.();
-      const next = await this.#stageWindow(context, symbol, limit, { previous, rotationReplay: true, configEpoch });
+      const next = await this.#checkPrices(symbol, scope =>
+        this.#stageWindow(context, symbol, limit, { previous, rotationReplay: true, ...scope }));
       this.#assertConfigEpoch(configEpoch);
       if (domain !== this.sourceDomain || calendarKey !== settingsKey()) {
         throw new AppError('轮动采集期间行情通道或交易日历已变更，请重试', { code: 'backtest_history_changed', status: 409 });
@@ -345,7 +355,8 @@ export class MarketHistory {
   }
 
   /** 长窗失败时，只能通过独立验过的近窗继续发布，当前收盘或报价冲突仍走原门禁。 */
-  async #read(context, symbol, limit, { quote: observedQuote, force = false, volumeFrom, recent = false, fallbackLimit = 0, deferArchiveRetry = false } = {}) {
+  async #read(context, symbol, limit, { quote: observedQuote, force = false, volumeFrom, recent = false, fallbackLimit = 0,
+      deferArchiveRetry = false, configEpoch, check }) {
     const now = this.now();
     const time = getShanghaiTime(now);
     const day = time.dateStr;
@@ -356,7 +367,6 @@ export class MarketHistory {
     const latestCompleted = latestCompletedTradingDate(now, holidays);
     const requiredThrough = latestCompleted;
     const proofCalendar = historyCalendarKey(holidays);
-    const configEpoch = this.configEpoch?.();
     const volumeStart = symbol.kind === 'index' ? '' : volumeFrom || latestCompleted;
     const afterClose = time.weekday >= 1 && time.weekday <= 5 && time.minutesOfDay >= 905;
     const marketKey = symbol.tencentCode;
@@ -401,12 +411,12 @@ export class MarketHistory {
       const gaps = missingDailyVolumeCount(previous.raw, volumeStart);
       const filledByQuote = volume != null && latestBar.date >= volumeStart ? 1 : 0;
       if (!newVolumeConflict && (gaps <= filledByQuote || now < previous.retryCoverageAt)) {
-        return this.#reuseVerifiedHistory(symbol, previous, quote, ref, volume, calendar);
+        return { snapshot: this.#reuseVerifiedHistory(symbol, previous, quote, ref, volume, calendar) };
       }
       volumeRetry = true;
     }
-    const stageOptions = { quote: verifiedQuote, force, volumeFrom, recent, fallbackLimit, configEpoch };
-    const next = await this.stage(context, symbol, limit, stageOptions).then(result => {
+    const stageOptions = { quote: verifiedQuote, force, volumeFrom, recent, fallbackLimit, configEpoch, check };
+    const next = await this.#stage(context, symbol, limit, stageOptions).then(result => {
       this.#assertConfigEpoch(configEpoch);
       const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = result;
       if (!verification) return snapshot;
@@ -455,12 +465,11 @@ export class MarketHistory {
         }
       }
       this.#assertConfigEpoch(configEpoch);
-      if (previous) this.store.invalidateMarketHistory(marketKey);
+      if (previous) check.invalidate = true;
       throw noNewRecentRows && fallback?.verificationError ? fallback.verificationError : error;
     });
     this.#assertConfigEpoch(configEpoch);
-    this.publish(symbol, next);
-    return next;
+    return { snapshot: { ...next, [HISTORY_CONFIG_EPOCH]: configEpoch }, publish: true };
   }
 
   /** 复用已核验日 K，并补记已核验而尚未发布的换口径事实。 */
@@ -530,7 +539,10 @@ export class MarketHistory {
 
   /** 回测、重建和实时采集共用定稿校验，跨越收盘定稿界线时重新读取窗口。 */
   async stage(context, symbol, limit, options = {}) {
-    options = { configEpoch: this.configEpoch?.(), ...options };
+    return this.#checkPrices(symbol, scope => this.#stage(context, symbol, limit, { ...options, ...scope }));
+  }
+
+  async #stage(context, symbol, limit, options) {
     if (!options.force) return this.#stageCurrent(context, symbol, limit, options);
     const { previous } = this.#previousWindow(symbol, options.previous);
     const requestedCount = dailyWindowSize(Math.max(limit, previous?.archiveRequestedCount ?? 0), previous, options.recent);
@@ -545,7 +557,7 @@ export class MarketHistory {
       } catch (recentError) {
         if (recentError.code === HITHINK_CONFIG_CHANGED) throw recentError;
         if (previous?.valid && !this.#isStageCurrent(previous, options)) {
-          this.store.invalidateMarketHistory(symbol.tencentCode);
+          options.check.invalidate = true;
         }
         throw recentError;
       }
@@ -627,7 +639,7 @@ export class MarketHistory {
 
   /** 试同源原始/前复权配对，再用已验证过身份和日期的独立原始来源对照。 */
   async #stageWindow(context, symbol, limit, { quote, previous: suppliedPrevious,
-      force = false, rotationReplay = false, volumeFrom, configEpoch,
+      force = false, rotationReplay = false, volumeFrom, configEpoch, check,
       recent = false, fallbackLimit = 0, requireSettledRecentVolume = false, priorObservations = [] } = {}) {
     const { previous, initialRevision, knownStockRebaseDate, knownPriceBasisBreak } = this.#previousWindow(symbol, suppliedPrevious);
     const observedAt = this.now();
@@ -647,7 +659,7 @@ export class MarketHistory {
     const requestedCount = dailyWindowSize(limit, previous, recent);
     const observedReference = this.#quoteReference(symbol, quote, previous);
     if (observedReference && !observedReference.conflict) {
-      this.store.saveMarketReference(symbol.tencentCode, observedReference.date, observedReference, false, this.sourceDomain);
+      check.reference = observedReference;
     }
     const references = this.store.marketReferences(symbol.tencentCode, '', { sourceDomain: this.sourceDomain });
     const confirmedByDate = new Map(references.filter(ref => ref.confirmed &&
@@ -658,7 +670,7 @@ export class MarketHistory {
     if (!rotationReplay && previous?.valid && (previous.raw.at(-1)?.date < requiredThrough || observedReference?.conflict ||
         (symbol.kind === 'stock' && quote?.quoteDate >= previous.adjusted.at(-1)?.date &&
         quote.prevClose > 0 && prior && differsFromReference(prior.close, quote.prevClose, symbol.kind)))) {
-      this.store.invalidateMarketHistory(symbol.tencentCode);
+      check.invalidate = true;
     }
     const adjustedDates = knownAdjustedDates(previous, symbol.kind);
     // 多取一根已收盘柱，为实际窗口的首日提供同口径前收证据。
@@ -734,7 +746,7 @@ export class MarketHistory {
         vendors.set(id, { bar, fresh, cutoff });
         prices.set(key, vendors);
       }
-      this.store.recordMarketPriceConflicts(symbol, this.sourceDomain, conflicts);
+      check.conflicts.push(...conflicts);
     };
     const recordObservation = observation => {
       if (allowsRecentRetry) observations.push(observation);
@@ -1290,7 +1302,7 @@ export class MarketHistory {
             const prior = previousRaw.get(bar.date);
             return prior && rotationBarAgreement(bar, prior, tick) === false;
           }));
-        if (conflictsWithPrevious) this.store.invalidateRotationHistory(marketKey, this.sourceDomain);
+        if (conflictsWithPrevious) check.invalidateRotation = true;
         else if (!verificationError && !sawCorrection && this.store.readRotationHistory(marketKey, this.sourceDomain)) {
           return withRotationBoundaries(previous);
         }
@@ -1322,7 +1334,7 @@ export class MarketHistory {
     const incomplete = best && best.raw.length < requestedCount;
     const nearVolumeConflict = requireSettledRecentVolume && snapshotBars(best).some(bar => bar.volumeConflict);
     if (force && ((contradictsPrevious && (!best || incomplete)) || nearVolumeConflict)) {
-      this.store.invalidateMarketHistory(marketKey);
+      check.invalidate = true;
     }
     if (nearVolumeConflict) {
       throw new AppError('近窗日 K 存在未核验的成交状态，已暂停依赖该标的行情的功能', { code: 'data_unavailable', status: 502 });

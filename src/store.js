@@ -367,6 +367,7 @@ const DEFAULT_PLANS = [
 
 /** SQLite WAL 持久化存储 + 明文 config.json 配置文件。 */
 export class FinancialStore {
+  #priceChecks = new Set();
   constructor(file, { configFile } = {}) {
     this.dbFile = file;
     this.configFile = configFile || (file === ':memory:' ? null : join(dirname(file), 'config.json'));
@@ -893,6 +894,9 @@ export class FinancialStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       previousMode = this.db.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get()?.value ?? null;
+      // 暂停诊断不一定有日线版本。切域时一并撤下实时槽位，历史信号留在 signals。
+      const previousDomain = previousMode === 'hybrid' ? 'gateway' : (previousMode ?? 'sandbox');
+      if (previousDomain !== domain) this.db.exec('DELETE FROM latest_target_snapshots');
       this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE sourceDomain != ? AND valid=1').run(domain);
       this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(mode);
       if (config && config.marketMode !== mode) {
@@ -916,8 +920,10 @@ export class FinancialStore {
     const row = this.db.prepare('SELECT valid, snapshot, sourceDomain FROM market_daily_history WHERE symbol=?').get(symbol);
     if (!row) return null;
     const domain = row.sourceDomain || 'sandbox';
-    const valid = Boolean(row.valid) && (!sourceDomain || domain === sourceDomain);
-    return { ...JSON.parse(row.snapshot), sourceDomain: domain, valid };
+    const snapshot = JSON.parse(row.snapshot);
+    const first = snapshot.verifiedSegments?.[0]?.raw[0]?.date ?? snapshot.raw[0]?.date;
+    const valid = Boolean(row.valid) && (!sourceDomain || domain === sourceDomain) && !this.#priceCheckPending(symbol, domain, first);
+    return { ...snapshot, sourceDomain: domain, valid };
   }
 
   readRotationHistory(symbol, sourceDomain = this.activeSourceDomain ?? 'sandbox') {
@@ -951,9 +957,38 @@ export class FinancialStore {
     this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE symbol=?').run(symbol);
   }
 
+  /** 在途争议立即阻断读取，不跨网络等待持有 SQLite 事务。只有当前配置的结果才撤销持久证据。 */
+  async withMarketPriceCheck(symbol, sourceDomain, assertCurrent, select) {
+    const check = { symbol, sourceDomain, conflicts: [], invalidate: false };
+    this.#priceChecks.add(check);
+    try {
+      return await select(check);
+    } finally {
+      this.#priceChecks.delete(check);
+      assertCurrent();
+      this.recordMarketPriceConflicts(symbol, sourceDomain, check.conflicts);
+      if (check.invalidate) this.invalidateMarketHistory(symbol.tencentCode);
+      if (check.invalidateRotation) this.invalidateRotationHistory(symbol.tencentCode, sourceDomain);
+      if (check.reference) this.saveMarketReference(symbol.tencentCode, check.reference.date, check.reference, false, sourceDomain);
+    }
+  }
+
+  // 与持久化撤销条件一致，窗口起点以前的争议不应封锁独立核验的近窗。
+  #priceCheckPending(symbol, sourceDomain, first = '') {
+    for (const check of this.#priceChecks) {
+      if (check.symbol.tencentCode === symbol && check.sourceDomain === sourceDomain &&
+          (check.invalidate || check.conflicts.some(({ date }) => date >= first))) return true;
+    }
+    return false;
+  }
+
   marketPriceConflicts(symbol, sourceDomain) {
-    return this.db.prepare(`SELECT date, mode FROM market_daily_price_conflicts
+    const conflicts = this.db.prepare(`SELECT date, mode FROM market_daily_price_conflicts
       WHERE symbol=? AND sourceDomain=? ORDER BY date, mode`).all(symbol, sourceDomain);
+    for (const check of this.#priceChecks) {
+      if (check.symbol.tencentCode === symbol && check.sourceDomain === sourceDomain) conflicts.push(...check.conflicts);
+    }
+    return conflicts;
   }
 
   #clearMarketPriceConflicts(symbol, sourceDomain, conflicts) {
@@ -1591,13 +1626,17 @@ export class FinancialStore {
   }
 
   listEvaluatedSignals(limit = 500) {
+    const disputed = new Set();
+    for (const check of this.#priceChecks) {
+      if (check.conflicts.length) disputed.add(check.symbol.tencentCode === 'sh000001' ? 'MARKET' : check.symbol.secid);
+    }
     return this.db.prepare(`
       SELECT * FROM signals
       WHERE ${EVALUABLE_SIGNAL}
         AND evaluationVersion = ?
         AND ${HAS_EVALUATION}
       ORDER BY capturedAt DESC LIMIT ?
-    `).all(SIGNAL_EVALUATION_VERSION, limit).map(parseSignal);
+    `).all(SIGNAL_EVALUATION_VERSION, limit).filter(row => !disputed.has(row.targetKey)).map(parseSignal);
   }
 
   getSignal(id) {
@@ -1630,6 +1669,7 @@ export class FinancialStore {
   /** 允许同一账本版本的暂停诊断回到页面，实际行情仍须有有效历史版本。 */
   #currentTargetSnapshot(signal, item, now, holidays) {
     const levels = signal.levels;
+    if (levels?.dataPausedReason && this.#priceCheckPending(item.tencentCode, this.activeSourceDomain ?? 'sandbox')) return false;
     return this.acceptsSignalHistory(signal, item.tencentCode, now, holidays) ||
       Boolean(levels?.dataPausedReason && levels.watchId === item.id && levels.decisionRevision === item.decisionRevision);
   }
@@ -1718,6 +1758,7 @@ export class FinancialStore {
   acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { allowAdvancedLastDate = false } = {}) {
     if (!symbol || !Number.isInteger(revision) || !lastDate) return false;
     const history = this.db.prepare(`SELECT valid, sourceDomain, json_extract(snapshot, '$.priceRevision') AS revision,
+      COALESCE(json_extract(snapshot, '$.verifiedSegments[0].raw[0].date'), json_extract(snapshot, '$.raw[0].date')) AS firstDate,
       json_extract(snapshot, '$.finalizedDate') AS finalizedDate,
       json_extract(snapshot, '$.proofCalendar') AS proofCalendar,
       json_type(snapshot, '$.finalizedVendors') AS proofType,
@@ -1728,7 +1769,8 @@ export class FinancialStore {
     // 盘后回顾以生成时间为准，日线正常追加后仍允许回顾同一价格版本的旧信号。
     const dateMatches = allowAdvancedLastDate ? history?.lastDate >= lastDate : history?.lastDate === lastDate;
     const closeMatches = allowAdvancedLastDate ? history?.lastDate >= requiredDate : history?.lastDate === requiredDate;
-    return Boolean(history?.valid && (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
+    return Boolean(history?.valid && !this.#priceCheckPending(symbol, history.sourceDomain, history.firstDate) &&
+      (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
       history.revision === revision && dateMatches && lastDate >= requiredDate &&
       closeMatches && history.finalizedDate === history.lastDate && history.proofType === 'array' &&
       history.proofCalendar === historyCalendarKey(holidays) && history.proofCount >= 2);
