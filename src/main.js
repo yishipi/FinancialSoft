@@ -18,7 +18,7 @@ import { MarketGatewayManager } from './market/gatewayManager.js';
 import { DEFAULT_HITHINK_BASE_URL, validateHithinkBaseUrl } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
 import { prepareDailyReplay } from './market/replay.js';
-import { SandboxMarketCollector } from './marketData.js';
+import { SandboxMarketCollector, requireLegacyMarketEngine } from './marketData.js';
 import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret, SECRET_MASK } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
@@ -29,7 +29,7 @@ import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from '.
 import { runRotationBacktest } from './rotationBacktester.js';
 import { DailyReviewService } from './dailyReview.js';
 import { resolveAiEndpointConfig } from './llm.js';
-import { FinancialStore } from './store.js';
+import { DATA_ENGINES, FinancialStore } from './store.js';
 import { LEGACY_STRATEGY_LABELS } from './legacyStrategies.js';
 import { DEFAULT_REVIEW_TIME, filterCompletedDailyBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes } from './tradingClock.js';
 export { filterCompletedDailyBars };
@@ -74,6 +74,7 @@ export async function startApp({
   autoDailyReview = autoSchedule,
   sandboxOptions,
   collectorFactory,
+  dataEngine,
   marketMode,
   gatewayOptions,
   mailOptions,
@@ -93,6 +94,7 @@ export async function startApp({
       autoDailyReview,
       sandboxOptions,
       collectorFactory,
+      dataEngine,
       marketMode,
       gatewayOptions,
       mailOptions,
@@ -131,15 +133,26 @@ async function startLocalServer(directory, options) {
   }
 }
 
-async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
+async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
+  const savedSettings = store.settings({ strict: false });
+  const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim() || '';
+  const envEngine = DATA_ENGINES.includes(envEngineRaw) ? envEngineRaw : '';
+  const effectiveEngine = dataEngine == null ? (envEngine || savedSettings.dataEngine) : readDataEngine(dataEngine);
+  const simple = effectiveEngine === 'simple';
+  const dataEngineStatus = configuredDataEngine => ({
+    dataEngine: effectiveEngine,
+    configuredDataEngine,
+    nextDataEngine: envEngine || configuredDataEngine,
+    dataEngineEnvOverride: Boolean(envEngine)
+  });
   const envModeRaw = process.env.FINSOFT_MARKET_MODE?.trim() || '';
   const envModeOverride = Boolean(marketMode == null && envModeRaw);
-  const persistedMode = store.settings({ strict: false }).marketMode;
+  const persistedMode = savedSettings.marketMode;
   const rawMode = String(marketMode ?? (envModeRaw || persistedMode) ?? 'sandbox').trim().toLowerCase();
   const effectiveMode = ALLOWED_MARKET_MODES.includes(rawMode) ? rawMode : 'sandbox';
-  runtime.marketMode = effectiveMode;
-  store.syncMarketMode(effectiveMode);
+  runtime.marketMode = simple ? 'simple' : effectiveMode;
+  store.syncDataEngine(effectiveEngine, effectiveMode);
 
   const usesGateway = mode => mode === 'hybrid' || mode === 'gateway';
   const resolveGatewayManaged = mode => {
@@ -155,7 +168,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     ...gatewayOptions
   });
 
-  runtime.gatewayManager = usesGateway(effectiveMode) ? createGatewayManager(effectiveMode) : null;
+  runtime.gatewayManager = !simple && usesGateway(effectiveMode) ? createGatewayManager(effectiveMode) : null;
   if (runtime.gatewayManager) {
     await runtime.gatewayManager.start().catch(() => false);
   }
@@ -168,12 +181,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     return { ...base, mode: runtime.marketMode, configuredMode, envOverride: envModeOverride };
   };
 
-  const sandbox = runtime.sandbox = new BrowserSandboxRuntime(join(directory, 'profiles'), {
+  const sandbox = runtime.sandbox = simple ? null : new BrowserSandboxRuntime(join(directory, 'profiles'), {
     ...sandboxOptions,
     getSettings: () => store.settings()
   });
   const gatewayAvailable = () => runtime.gatewayManager?.available === true;
-  const collectorOptions = { marketMode: effectiveMode, gatewayClient: runtime.gatewayManager?.client ?? null, gatewayAvailable };
+  const collectorOptions = { marketMode: runtime.marketMode, gatewayClient: runtime.gatewayManager?.client ?? null, gatewayAvailable };
   const collector = collectorFactory
     ? collectorFactory(sandbox, store, collectorOptions)
     : new SandboxMarketCollector(sandbox, store, collectorOptions);
@@ -281,6 +294,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
 
   /** 同时隔离网页、调度器和退出流程发起的行情操作。 */
   const setMarketMode = async rawNextMode => {
+    requireLegacyMarketEngine(runtime.marketMode);
     const nextMode = String(rawNextMode ?? '').trim().toLowerCase();
     if (!ALLOWED_MARKET_MODES.includes(nextMode)) {
       throw new AppError('行情模式仅支持 direct / sandbox / hybrid / gateway');
@@ -299,7 +313,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const api = createApiRoutes({
     store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
-    gatewayStatus, setMarketMode, withMarketOp
+    gatewayStatus, setMarketMode, withMarketOp,
+    withLegacyMarket: fn => input => {
+      requireLegacyMarketEngine(runtime.marketMode);
+      return fn(input);
+    }
   });
 
   let launchToken = randomBytes(32).toString('base64url');
@@ -372,11 +390,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           return { ...item, ...risk, stopEffectivePrice: risk.chandelierProtection?.stopEffectivePrice ?? null };
         });
         const marketGateway = gatewayStatus(settings.marketMode);
+        const engine = dataEngineStatus(settings.dataEngine);
         const params = new URL(request.url, origin).searchParams;
         if (params.get('health') === '1') {
-          return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway });
+          return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway, ...engine });
         }
-        const sandboxes = store.listSandboxes();
+        const sandboxes = simple ? [] : store.listSandboxes();
         const marketSnapshot = currentMarketSnapshot(store.latestMarketSnapshot(), now, holidays);
         const today = getShanghaiTime(now).dateStr;
         const displaySignals = Object.fromEntries(Object.entries(latestSignals).map(([key, signal]) => [key, {
@@ -389,6 +408,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         return sendJson(response, 200, {
           scanner: status,
           marketGateway,
+          ...engine,
           currentMarketSignal,
           marketSnapshot,
           watchlist,
@@ -399,7 +419,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           radar: currentRadarSnapshot(store.latestRadarSnapshot(), store, now, holidays),
           scorecard: summarizeScorecard(store),
           sandboxes,
-          sandboxStates: sandbox.statusList(sandboxes.map(s => s.id)),
+          sandboxStates: sandbox?.statusList(sandboxes.map(s => s.id)) ?? [],
           plans: store.listPlans(),
           emailLogs: store.recentEmailLogs(50),
           settings,
@@ -503,7 +523,7 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp }) {
+function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy) => createHmac('sha256', backtestBindingKey)
@@ -525,12 +545,12 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       setScheduling(Boolean(input.enabled));
       return scanner.status();
     }],
-    ['/api/gateway/probe', () => withMarketOp(async () => {
+    ['/api/gateway/probe', withLegacyMarket(() => withMarketOp(async () => {
       const gatewayManager = getGatewayManager();
       if (gatewayManager) await gatewayManager.probe();
       return gatewayStatus();
-    })],
-    ['/api/gateway/mode', input => setMarketMode(text(input.mode, '行情模式'))],
+    }))],
+    ['/api/gateway/mode', withLegacyMarket(input => setMarketMode(text(input.mode, '行情模式')))],
     ['/api/watchlist/lookup', input => withMarketOp(async () => {
       const sym = readSymbol(input);
       const quote = await verifiedWatchQuote(sym);
@@ -747,17 +767,14 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       store.updateSignalEmail(signal.id, { emailed: true, emailStatus: `手动${result.summary || '已推送'}` });
       return result;
     }],
-    ['/api/sandboxes/open', input => {
-      const sb = store.sandbox(text(input.id, '沙盒ID'));
-      return sandbox.openManual(sb);
-    }],
-    ['/api/sandboxes/close', input => sandbox.closeManual(store.sandbox(text(input.id, '沙盒ID')).id)],
-    ['/api/sandboxes/probe', input => withMarketOp(() => collector.probeSandbox(text(input.id, '沙盒ID')))],
-    ['/api/sandboxes/verify', () => withMarketOp(() => collector.openMarketVerification())],
-    ['/api/sandboxes/sleep', async input => ({
+    ['/api/sandboxes/open', withLegacyMarket(input => sandbox.openManual(store.sandbox(text(input.id, '沙盒ID'))))],
+    ['/api/sandboxes/close', withLegacyMarket(input => sandbox.closeManual(store.sandbox(text(input.id, '沙盒ID')).id))],
+    ['/api/sandboxes/probe', withLegacyMarket(input => withMarketOp(() => collector.probeSandbox(text(input.id, '沙盒ID'))))],
+    ['/api/sandboxes/verify', withLegacyMarket(() => withMarketOp(() => collector.openMarketVerification()))],
+    ['/api/sandboxes/sleep', withLegacyMarket(async input => ({
       slept: await sandbox.sleepResident(store.sandbox(text(input.id, '沙盒ID')).id)
-    })],
-    ['/api/sandboxes/reset', input => sandbox.resetProfile(store.sandbox(text(input.id, '沙盒ID')).id)],
+    }))],
+    ['/api/sandboxes/reset', withLegacyMarket(input => sandbox.resetProfile(store.sandbox(text(input.id, '沙盒ID')).id))],
     ['/api/plans/save', input => {
       const id = text(input.id, '任务ID', { optional: true, max: 80 }) || undefined;
       const label = text(input.label, '任务名称', { max: 80 });
@@ -889,6 +906,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
     ['/api/settings/save', async input => {
       const current = store.settings({ strict: true });
       const patch = {};
+      if (Object.hasOwn(input, 'dataEngine')) patch.dataEngine = readDataEngine(input.dataEngine);
       if (input.strategyMode != null) {
         const mode = text(input.strategyMode, '策略模式');
         if (!ALLOWED_GLOBAL_STRATEGIES.includes(mode)) throw new AppError('策略模式无效');
@@ -1121,6 +1139,12 @@ function currentStyleBacktestVersion(store, symbol, now, rawBenchmarkConfig = 'a
 function verifiedStyleHistoryVersion(store, code, requiredDate, holidays) {
   const history = store.readMarketHistory(code);
   return history?.proofCalendar === historyCalendarKey(holidays) ? marketHistoryVersion(history, requiredDate) : null;
+}
+
+function readDataEngine(input) {
+  const engine = text(input, '行情引擎');
+  if (!DATA_ENGINES.includes(engine)) throw new AppError('行情引擎仅支持 legacy 或 simple');
+  return engine;
 }
 
 function readBenchmarkConfig(input) {

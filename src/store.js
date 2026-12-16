@@ -247,7 +247,10 @@ const schema = `
   );
 `;
 
+export const DATA_ENGINES = Object.freeze(['legacy', 'simple']);
+
 export const DEFAULT_SETTINGS = {
+  dataEngine: 'legacy',
   marketMode: 'sandbox', // 'sandbox' | 'hybrid' | 'gateway'
   strategyMode: 'balanced', // 'balanced' | 'short_term' | 'asymmetric_reentry' | 'swing'
   scanIntervalSeconds: 30,
@@ -871,10 +874,19 @@ export class FinancialStore {
     return this.watchItem(item.id);
   }
 
-  /** 日线失效与模式记录一起提交，持久化失败时恢复原配置后再返回。 */
+  /** 引擎在启动时选定日线作用域，保留账本和归档。 */
+  syncDataEngine(engine, mode) {
+    return engine === 'simple' ? this.#syncMarketScope('simple', 'simple', false) : this.syncMarketMode(mode);
+  }
+
   syncMarketMode(mode = 'sandbox', { persist = false } = {}) {
     const normalized = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(mode) ? mode : 'sandbox';
-    const domain = normalized === 'direct' ? 'direct' : normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    const domain = normalized === 'hybrid' || normalized === 'gateway' ? 'gateway' : normalized;
+    return this.#syncMarketScope(normalized, domain, persist);
+  }
+
+  /** 日线失效和行情作用域一起提交，持久化失败时恢复原配置。 */
+  #syncMarketScope(mode, domain, persist) {
     const config = persist ? this.settings() : null;
     let previousMode;
     let configWritten = false;
@@ -882,9 +894,9 @@ export class FinancialStore {
     try {
       previousMode = this.db.prepare("SELECT value FROM settings WHERE key='lastMarketMode'").get()?.value ?? null;
       this.db.prepare('UPDATE market_daily_history SET valid=0 WHERE sourceDomain != ? AND valid=1').run(domain);
-      this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(normalized);
-      if (config && config.marketMode !== normalized) {
-        this.writeConfigFile({ ...config, marketMode: normalized });
+      this.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastMarketMode', ?)").run(mode);
+      if (config && config.marketMode !== mode) {
+        this.writeConfigFile({ ...config, marketMode: mode });
         configWritten = true;
       }
       this.db.exec('COMMIT');
@@ -897,7 +909,7 @@ export class FinancialStore {
       throw error;
     }
     this.activeSourceDomain = domain;
-    return { previousMode, mode: normalized, sourceDomain: domain };
+    return { previousMode, mode, sourceDomain: domain };
   }
 
   readMarketHistory(symbol, { sourceDomain = this.activeSourceDomain } = {}) {
@@ -1939,6 +1951,7 @@ function mergeSettings(raw) {
     ...DEFAULT_SETTINGS,
     ...src,
     marketMode,
+    dataEngine: DATA_ENGINES.includes(src.dataEngine) ? src.dataEngine : DEFAULT_SETTINGS.dataEngine,
     tradingCosts: {
       commissionRate: validNum(srcCosts.commissionRate, 0, 0.01, DEFAULT_SETTINGS.tradingCosts.commissionRate),
       minCommission: validNum(srcCosts.minCommission, 0, 50, DEFAULT_SETTINGS.tradingCosts.minCommission),

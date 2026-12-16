@@ -25,6 +25,14 @@ const CORE_INDEX_CODES = CORE_INDEX_SECIDS.map(secid => (secid[0] === '1' ? 'sh'
 
 const EM_COOLDOWN_MS = 3 * 60_000;
 
+/** 网关与浏览器操作使用同一引擎门禁。 */
+export function requireLegacyMarketEngine(marketMode) {
+  if (marketMode === 'simple') {
+    throw new AppError('极简行情引擎使用直连数据源。请保存传统引擎并重启后再管理网关或沙盒',
+      { status: 409, code: 'market_engine_conflict' });
+  }
+}
+
 /** 多源行情服务。采集、校验和缓存通过同一接口向业务提供标准行情。 */
 export class SandboxMarketCollector {
   #verificationUrl = '';
@@ -40,7 +48,7 @@ export class SandboxMarketCollector {
   } = {}) {
     this.sandboxRuntime = sandboxRuntime;
     this.store = store;
-    const verificationUrl = store.marketVerificationUrl();
+    const verificationUrl = marketMode === 'simple' ? '' : store.marketVerificationUrl();
     if (isTencentMarketUrl(verificationUrl)) this.#verificationUrl = verificationUrl;
     this.now = now;
     this.captureShadowEvidence = captureShadowEvidence;
@@ -81,8 +89,12 @@ export class SandboxMarketCollector {
 
   /** 运行期实时切换行情采集模式、网关客户端与历史来源域。 */
   setMarketMode({ marketMode = 'sandbox', gatewayClient = null, gatewayAvailable = () => true } = {}) {
-    const normalized = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
-    const nextDomain = normalized === 'direct' ? 'direct' : normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    if (this.marketMode && marketMode !== this.marketMode) {
+      requireLegacyMarketEngine(this.marketMode);
+      requireLegacyMarketEngine(marketMode);
+    }
+    const normalized = ['simple', 'direct', 'sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
+    const nextDomain = normalized === 'hybrid' || normalized === 'gateway' ? 'gateway' : normalized;
     const domainChanged = this.sourceDomain !== undefined && this.sourceDomain !== nextDomain;
     if (this.marketMode !== normalized) this.#verificationFallbackEnabled = false;
     this.marketMode = normalized;
@@ -151,7 +163,7 @@ export class SandboxMarketCollector {
   }
 
   #recordVerification(error) {
-    if (error?.code !== MARKET_VERIFICATION_REQUIRED || !isTencentMarketUrl(error.verificationUrl)) return false;
+    if (this.marketMode === 'simple' || error?.code !== MARKET_VERIFICATION_REQUIRED || !isTencentMarketUrl(error.verificationUrl)) return false;
     if (this.#verificationUrl !== error.verificationUrl) this.store.saveMarketVerificationUrl(error.verificationUrl);
     this.#verificationUrl = error.verificationUrl;
     return true;
@@ -163,6 +175,7 @@ export class SandboxMarketCollector {
 
   /** 用主沙盒资料打开供应商要求验证的地址，用户在 Chrome 中完成验证。 */
   async openMarketVerification() {
+    requireLegacyMarketEngine(this.marketMode);
     if (!this.#verificationUrl) throw new AppError('当前没有待处理的行情验证');
     const result = await this.sandboxRuntime.openManual({ ...this.store.sandbox('eastmoney'), homeUrl: this.#verificationUrl });
     this.#verificationFallbackEnabled = true;
@@ -222,12 +235,12 @@ export class SandboxMarketCollector {
       const shContinuous = continuousDailyWindow(shDaily.bars, [], holidays);
       const coverage = marketCoverage(indices, observedAt, holidays);
       // 东财广度不可用或熔断时，优先拉取全量腾讯行业板块做软降级估算（保持 coverage=false，不参与量化评分与 AI 复盘）。
-      if (!(coverage.breadth.coverage.sh && coverage.breadth.coverage.sz)) {
+      if (this.marketMode !== 'simple' && !(coverage.breadth.coverage.sh && coverage.breadth.coverage.sz)) {
         const allSectors = await this.fetchSectors(context, 'down', 120).catch(() => []);
         const estimated = estimateBreadthFromSectors(allSectors.length ? allSectors : [...topSectors, ...bottomSectors]);
         if (estimated) coverage.breadth = { ...coverage.breadth, ...estimated };
       }
-      this.store.updateSandboxStatus('eastmoney', 'ok');
+      if (this.marketMode !== 'simple') this.store.updateSandboxStatus('eastmoney', 'ok');
       return {
         capturedAt: new Date(observedAt).toISOString(),
         marketDate,
@@ -373,7 +386,7 @@ export class SandboxMarketCollector {
       ));
       const holdingPeakEvidence = watchItem.positionStatus === 'holding' && !positionBasisUnverified && !quoteUnverified
         ? checkedHoldingPeaks(snapshot, verificationStart, quote, watchItem, { complete: !canResumeChandelier }) : null;
-      this.store.updateSandboxStatus('eastmoney', 'ok');
+      if (this.marketMode !== 'simple') this.store.updateSandboxStatus('eastmoney', 'ok');
       return {
         capturedAt: new Date(observedAt).toISOString(), source: quote.source, watchItem, quote,
         quoteUnverified, verificationRequired, quoteDependencies,
@@ -659,6 +672,7 @@ export class SandboxMarketCollector {
 
   /** 探测成功后保留用户主动启动的主沙盒。 */
   async probeSandbox(sandboxId) {
+    requireLegacyMarketEngine(this.marketMode);
     const sandbox = this.store.sandbox(sandboxId);
     const started = performance.now();
     return await this.sandboxRuntime.withResident(sandbox, async ({ context, page }) => {

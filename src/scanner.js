@@ -238,15 +238,15 @@ export class MarketScanner {
       // 2. 非交易时段自动休眠沙盒释放 Chrome 内存（绝不关闭正在执行回测/雷达/单标扫描的活跃沙盒）
       const shouldScan = session.isTrading || settings.scanOutsideTradingHours;
       if (!shouldScan) {
-        const isBusy = typeof this.sandboxRuntime.isBusy === 'function' && this.sandboxRuntime.isBusy('eastmoney');
-        if (settings.autoSleepSandbox && !session.shouldKeepWarm && !this.sandboxRuntime.isManualOpen('eastmoney') && !isBusy) {
+        const isBusy = this.sandboxRuntime?.isBusy?.('eastmoney');
+        if (this.sandboxRuntime && settings.autoSleepSandbox && !session.shouldKeepWarm && !this.sandboxRuntime.isManualOpen('eastmoney') && !isBusy) {
           await this.sandboxRuntime.sleepResident('eastmoney', { automatic: true });
         }
         return;
       }
 
       // 3. 若用户正在手动使用主沙盒 Chrome 登录，跳过本轮定时扫盘，不报错也不中断调度
-      if (this.sandboxRuntime.isManualOpen('eastmoney') && this.collector.marketMode !== 'gateway' &&
+      if (this.sandboxRuntime?.isManualOpen('eastmoney') && this.collector.marketMode !== 'gateway' &&
           this.collector.marketMode !== 'direct' && this.collector.gatewayReady !== true) {
         this.lastError = '主沙盒手动浏览器打开中，已暂停自动扫盘，关闭窗口后自动恢复';
         return;
@@ -554,7 +554,7 @@ export class MarketScanner {
     this.holidayProbeUntil = Date.now() + 15 * 60_000;
     this.nextScanAt = this.holidayProbeUntil;
     results.errors[0].error += '，连续 3 次未核验到当日成交，疑似休市，将于 15 分钟后复核';
-    if (settings.autoSleepSandbox && !this.sandboxRuntime.isManualOpen('eastmoney') && !this.sandboxRuntime.isBusy?.('eastmoney')) {
+    if (this.sandboxRuntime && settings.autoSleepSandbox && !this.sandboxRuntime.isManualOpen('eastmoney') && !this.sandboxRuntime.isBusy?.('eastmoney')) {
       await this.sandboxRuntime.sleepResident('eastmoney', { automatic: true });
     }
   }

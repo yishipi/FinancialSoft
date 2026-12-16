@@ -143,6 +143,15 @@ function renderGatewaySection(gw, offline) {
 export function renderSandboxes({ workspace, state, api, notify, render, refresh, runAction }) {
   const { sandboxes, sandboxStates, marketGateway } = state.data;
   const offline = Boolean(state.offline);
+  if (state.data.dataEngine === 'simple') {
+    workspace.innerHTML = `
+      <div class="page-heading"><div><h1>行情通道</h1><p>当前使用极简直连引擎</p></div></div>
+      <section class="section"><div class="section-body">
+        <p>行情通过 HTTP 直连数据源。日 K 收盘价由两个独立来源核验。</p>
+        ${offline ? `<p class="hint">${esc(OFFLINE_QUOTE_REASON)}</p>` : ''}
+      </div></section>`;
+    return;
+  }
   const stateMap = Object.fromEntries(sandboxStates.map(s => [s.id, s]));
 
   const withPendingLock = async (key, task) => {

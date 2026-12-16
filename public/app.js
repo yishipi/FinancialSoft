@@ -157,7 +157,7 @@ window.addEventListener('resize', hideFloatingTip);
 function updateConnectionText(data) {
   const sc = data.scanner;
   const gwMode = data.marketGateway?.mode;
-  const modeTag = gwMode === 'gateway' ? ' · 纯网关' : gwMode === 'hybrid' ? ' · 混合网关' : '';
+  const modeTag = gwMode === 'simple' ? ' · 极简直连' : gwMode === 'gateway' ? ' · 纯网关' : gwMode === 'hybrid' ? ' · 混合网关' : '';
   connectionText.textContent = sc.scanning
     ? `正在扫描行情…${modeTag}`
     : `${sc.enabled ? '自动扫描已开启' : '自动扫描已暂停'} · ${sc.session.label}${modeTag}`;
@@ -253,7 +253,7 @@ function updateNavBadges(data) {
   }).map(s => s.targetKey)).size;
   setBadge('signals', actionableToday > 0 ? actionableToday : '', 'info');
 
-  const sandboxWarn = Boolean(data.scanner?.verificationRequired || data.marketGateway?.circuitOpen ||
+  const sandboxWarn = data.dataEngine !== 'simple' && Boolean(data.scanner?.verificationRequired || data.marketGateway?.circuitOpen ||
     (data.marketGateway && data.marketGateway.mode !== 'sandbox' && !data.marketGateway.ready) ||
     data.sandboxStates?.some(s => s.lastError) || data.sandboxes?.some(s => s.lastStatus === 'error'));
   setBadge('sandboxes', sandboxWarn ? '!' : '', sandboxWarn ? '' : '');
@@ -581,6 +581,7 @@ async function runAction(operation, body, okMsg, { refreshAfter = true, button =
 
 /** 只有用户确认后才打开供应商的浏览器验证页。 */
 async function promptMarketVerification() {
+  if (state.data?.dataEngine === 'simple') return;
   if (!confirm('腾讯行情要求浏览器验证。是否打开东方财富主沙盒？完成验证后请关闭该 Chrome 窗口，再重试当前操作。')) return;
   try {
     await api.openMarketVerification();

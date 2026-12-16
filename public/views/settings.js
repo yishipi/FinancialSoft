@@ -6,6 +6,9 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
   const dr = s.dailyReview || {};
   const ht = s.hithink || {};
+  const { dataEngine, configuredDataEngine, nextDataEngine, dataEngineEnvOverride, marketGateway } = state.data;
+  const canSetEngine = Boolean(dataEngine && marketGateway?.mode !== 'native');
+  const engineLabel = value => value === 'simple' ? '极简直连' : '传统多通道';
   state.settingsDirty = false;
   workspace.innerHTML = `
     <div class="page-heading sticky-heading">
@@ -21,8 +24,17 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
 
     <form id="settings-form" class="settings-grid">
       <section class="section">
-        <div class="section-header"><h2>扫描与浏览器沙盒策略</h2></div>
+        <div class="section-header"><h2>扫描与行情设置</h2></div>
         <div class="section-body field-grid">
+          ${canSetEngine ? `
+            <label>行情引擎（保存后重启生效）
+              <select name="dataEngine">
+                <option value="legacy" ${configuredDataEngine === 'legacy' ? 'selected' : ''}>传统多通道</option>
+                <option value="simple" ${configuredDataEngine === 'simple' ? 'selected' : ''}>极简直连</option>
+              </select>
+            </label>
+            <p class="hint">当前运行：${engineLabel(dataEngine)}。重启后：${engineLabel(nextDataEngine)}。${dataEngineEnvOverride
+              ? ' 重启时由 <code>FINSOFT_DATA_ENGINE</code> 决定。' : ''}</p>` : ''}
           <label>盘中扫描间隔（秒，自动 ±15% 随机抖动）
             <input name="scanIntervalSeconds" type="number" min="10" max="3600" value="${s.scanIntervalSeconds}">
           </label>
@@ -30,8 +42,8 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
             <input name="alertCooldownMinutes" type="number" min="1" max="1440" value="${s.alertCooldownMinutes}">
           </label>
           <label class="check full"><input name="scanOutsideTradingHours" type="checkbox" ${s.scanOutsideTradingHours ? 'checked' : ''}> 非交易时段也继续定时扫描（调试时可勾）</label>
-          <label class="check full"><input name="autoSleepSandbox" type="checkbox" ${s.autoSleepSandbox ? 'checked' : ''}> 非交易时段自动休眠后台沙盒，手动探测启动的主沙盒保持就绪</label>
-          <label class="check full"><input name="hideAutomation" type="checkbox" ${s.hideAutomation ? 'checked' : ''}> 移除浏览器 --enable-automation 自动化标记</label>
+          ${dataEngine !== 'simple' ? `<label class="check full"><input name="autoSleepSandbox" type="checkbox" ${s.autoSleepSandbox ? 'checked' : ''}> 非交易时段自动休眠后台沙盒，手动探测启动的主沙盒保持就绪</label>
+          <label class="check full"><input name="hideAutomation" type="checkbox" ${s.hideAutomation ? 'checked' : ''}> 移除浏览器 --enable-automation 自动化标记</label>` : ''}
           <label class="full">额外法定节假日休市日期（逗号/换行分隔 YYYY-MM-DD）
             <textarea name="holidays" placeholder="例如：2026-10-01, 2026-10-02">${esc(s.holidays || '')}</textarea>
           </label>
@@ -262,12 +274,13 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   });
 
   const collectSettings = () => ({
+    ...(canSetEngine ? { dataEngine: form.elements.dataEngine.value } : {}),
     strategyMode: form.elements.strategyMode.value,
     scanIntervalSeconds: Number(form.elements.scanIntervalSeconds.value),
     alertCooldownMinutes: Number(form.elements.alertCooldownMinutes.value),
     scanOutsideTradingHours: form.elements.scanOutsideTradingHours.checked,
-    autoSleepSandbox: form.elements.autoSleepSandbox.checked,
-    hideAutomation: form.elements.hideAutomation.checked,
+    ...(form.elements.autoSleepSandbox ? { autoSleepSandbox: form.elements.autoSleepSandbox.checked,
+      hideAutomation: form.elements.hideAutomation.checked } : {}),
     holidays: form.elements.holidays.value,
     buyThreshold: Number(form.elements.buyThreshold.value),
     strongBuyThreshold: Number(form.elements.strongBuyThreshold.value),
