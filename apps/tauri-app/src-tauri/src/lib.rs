@@ -65,18 +65,134 @@ async fn finsoft_request(_method: String, _path: String, _body: Option<Value>) -
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn resolve_desktop_data_dir() -> (PathBuf, bool) {
+fn resolve_desktop_data_dir() -> (PathBuf, bool, bool) {
     let allow_prod = std::env::var("FINSOFT_ALLOW_PRODUCTION_LEDGER").ok().as_deref() == Some("1");
     if let Ok(explicit) = std::env::var("FINSOFT_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            return (PathBuf::from(trimmed), allow_prod);
+            return (PathBuf::from(trimmed), allow_prod, true);
         }
     }
-    let fallback = std::env::current_dir()
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let beside_exe = exe_dir.join("data-shadow");
+        if beside_exe.join("finsoft.sqlite").is_file() {
+            return (beside_exe, allow_prod, false);
+        }
+    }
+    let cwd_shadow = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("data-shadow");
-    (fallback, allow_prod)
+    if cwd_shadow.join("finsoft.sqlite").is_file() {
+        return (cwd_shadow, allow_prod, false);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        return (exe_dir.join("data-shadow"), allow_prod, false);
+    }
+    (cwd_shadow, allow_prod, false)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn find_legacy_data_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("FinancialSoft"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("data"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("data"));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("finsoft.sqlite").is_file() && dir.join("config.json").is_file())
+}
+
+#[cfg(windows)]
+fn win_dialog(title: &str, message: &str, flags: u32) -> i32 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let text = wide(message);
+    let caption = wide(title);
+    unsafe { MessageBoxW(0, text.as_ptr(), caption.as_ptr(), flags) }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn show_error_dialog(message: &str) {
+    #[cfg(windows)]
+    {
+        const MB_OK: u32 = 0x0;
+        const MB_ICONERROR: u32 = 0x10;
+        win_dialog("A股脉搏 — 启动失败", message, MB_OK | MB_ICONERROR);
+    }
+    #[cfg(not(windows))]
+    eprintln!("A股脉搏启动失败：{message}");
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn ask_prepare_shadow_dialog(source: &std::path::Path, target: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        const MB_YESNO: u32 = 0x4;
+        const MB_ICONQUESTION: u32 = 0x20;
+        const IDYES: i32 = 6;
+        let msg = format!(
+            "未检测到影子数据目录：\n{}\n\n检测到本机存在现有数据目录：\n{}\n\n是否只读复制一份隔离影子副本并立即启动？（绝不会修改原生产数据目录）",
+            target.display(),
+            source.display()
+        );
+        win_dialog("A股脉搏 — 初始化影子目录", &msg, MB_YESNO | MB_ICONQUESTION) == IDYES
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, target);
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn ensure_desktop_data_ready() -> Result<(PathBuf, bool), Option<String>> {
+    let (data_dir, allow_prod, explicit_env) = resolve_desktop_data_dir();
+    if data_dir.join("finsoft.sqlite").is_file() {
+        return Ok((data_dir, allow_prod));
+    }
+    if !allow_prod
+        && !explicit_env
+        && let Some(source) = find_legacy_data_dir()
+    {
+        if !ask_prepare_shadow_dialog(&source, &data_dir) {
+            return Err(None);
+        }
+        finsoft_server::prepare_shadow(&source, &data_dir).map_err(|err| {
+            Some(format!(
+                "无法创建隔离影子目录（请确认旧版 A股脉搏/Node 服务已完全退出）：\n{err}"
+            ))
+        })?;
+        return Ok((data_dir, allow_prod));
+    }
+    Err(Some(format!(
+        "未找到可用的数据目录：\n{}\n\n当前默认不会直接打开未核验的生产账本。请先停止旧版程序后执行：\nfinsoft-server.exe prepare-shadow \"%LOCALAPPDATA%\\FinancialSoft\" \"{}\"\n\n或通过环境变量 FINSOFT_DATA_DIR 指定隔离目录路径。",
+        data_dir.display(),
+        data_dir.display()
+    )))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -98,17 +214,32 @@ pub fn run() {
             show_main_window(app);
         }))
         .setup(|app| {
-            let (data_dir, allow_production_ledger) = resolve_desktop_data_dir();
+            let (data_dir, allow_production_ledger) = match ensure_desktop_data_ready() {
+                Ok(cfg) => cfg,
+                Err(Some(msg)) => {
+                    show_error_dialog(&msg);
+                    std::process::exit(1);
+                }
+                Err(None) => std::process::exit(0),
+            };
             let auto_schedule = std::env::var("FINSOFT_AUTO_SCHEDULE").ok().as_deref() != Some("0");
             let opts = finsoft_server::ServerOptions {
                 auto_schedule,
                 allow_production_ledger,
                 ..Default::default()
             };
-            let console = tauri::async_runtime::block_on(
+            let console = match tauri::async_runtime::block_on(
                 finsoft_server::ShadowConsole::start_with_options(&data_dir, 0, opts),
-            )
-            .map_err(|err| err as Box<dyn std::error::Error>)?;
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    show_error_dialog(&format!(
+                        "无法加载数据目录：\n{}\n\n原因：{err}",
+                        data_dir.display()
+                    ));
+                    std::process::exit(1);
+                }
+            };
             let holder = Arc::new(Mutex::new(Some(console)));
             app.manage(DesktopState {
                 console: holder.clone(),
@@ -177,7 +308,11 @@ pub fn run() {
             }
         });
 
-    builder
-        .run(tauri::generate_context!())
-        .expect("启动 A股脉搏 Tauri 桌面端失败");
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        show_error_dialog(&format!(
+            "A股脉搏桌面端窗口初始化失败（请确认系统已安装 Microsoft Edge WebView2 运行时）：\n{err}"
+        ));
+        std::process::exit(1);
+    }
 }
