@@ -62,28 +62,6 @@ function makeAbortError(signal) {
   return err;
 }
 
-function parseIpcError(err) {
-  if (err && typeof err === 'object' && ('code' in err || 'status' in err)) {
-    const wrapped = new Error(err.error || err.message || '本机桌面服务请求失败');
-    wrapped.code = err.code;
-    wrapped.status = err.status;
-    return wrapped;
-  }
-  const raw = typeof err === 'string' ? err : err?.message || '';
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      const wrapped = new Error(parsed.error || '本机桌面服务请求失败');
-      wrapped.code = parsed.code;
-      wrapped.status = parsed.status;
-      return wrapped;
-    }
-  } catch {
-    // 非结构化 IPC 错误字符串，直接透传文本
-  }
-  return err instanceof Error ? err : new Error(raw || '本机桌面服务请求失败');
-}
-
 /** LocalHttpTransport 实现本机 Node/Rust 服务的授权、JSON 请求和错误语义。 */
 export function createLocalHttpTransport({ fetchImpl = globalThis.fetch, storage = globalThis.sessionStorage } = {}) {
   const key = 'finsoft_session';
@@ -125,45 +103,7 @@ export function createLocalHttpTransport({ fetchImpl = globalThis.fetch, storage
   };
 }
 
-/** TauriIpcTransport 通过 Tauri v2 原生命令 `finsoft_request` 直连内嵌 Rust 核心，无需本机端口令牌。 */
-export function createTauriIpcTransport({ invokeImpl = globalThis.__TAURI_INTERNALS__?.invoke } = {}) {
-  if (typeof invokeImpl !== 'function') {
-    throw new Error('当前环境未检测到 Tauri IPC 运行时。');
-  }
-  async function request({ method, path, body, signal }) {
-    if (signal?.aborted) throw makeAbortError(signal);
-    const ipcPromise = invokeImpl('finsoft_request', {
-      method,
-      path,
-      body: body === undefined ? null : body
-    });
-    const run = signal
-      ? new Promise((resolve, reject) => {
-          const onAbort = () => reject(makeAbortError(signal));
-          signal.addEventListener('abort', onAbort, { once: true });
-          ipcPromise.then(
-            value => { signal.removeEventListener('abort', onAbort); resolve(value); },
-            err => { signal.removeEventListener('abort', onAbort); reject(err); }
-          );
-        })
-      : ipcPromise;
-    try {
-      const data = await run;
-      if (data === undefined) throw new Error('桌面核心返回空响应');
-      return data;
-    } catch (error) {
-      if (signal?.aborted) throw makeAbortError(signal);
-      throw parseIpcError(error);
-    }
-  }
-  return {
-    mode: 'tauri-ipc',
-    request,
-    async bootstrapSession() {}
-  };
-}
-
-/** RemoteHttpTransport 面向远程无头 finsoft-server（如手机端经 Tailscale/HTTPS 接入单主账本）。 */
+/** RemoteHttpTransport 面向远程无头 finsoft-server（如主力电脑/手机经 Tailscale/局域网接入单主账本）。 */
 export function createRemoteHttpTransport({
   baseUrl,
   fetchImpl = globalThis.fetch,
@@ -213,13 +153,10 @@ export function createRemoteHttpTransport({
 
 /**
  * 传输边界只要求 request({ method, path, body, signal }) 返回解析后的业务响应。
- * 默认按环境自动选择：显式 adapter > Tauri IPC > Remote HTTP > 本机 Local HTTP。
+ * 默认按环境自动选择：显式 adapter > Remote HTTP > 本机 Local HTTP。
  */
-export function createTransport({ adapter, mode, baseUrl, fetchImpl, storage, invokeImpl } = {}) {
+export function createTransport({ adapter, mode, baseUrl, fetchImpl, storage } = {}) {
   if (adapter) return adapter;
-  if (mode === 'tauri' || (!mode && !baseUrl && !fetchImpl && typeof (invokeImpl ?? globalThis.__TAURI_INTERNALS__?.invoke) === 'function')) {
-    return createTauriIpcTransport({ invokeImpl });
-  }
   if (mode === 'remote' || baseUrl) {
     return createRemoteHttpTransport({ baseUrl, fetchImpl, storage });
   }

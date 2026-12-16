@@ -283,7 +283,7 @@
 > **启动时机**：Step 1 全部 4 个 Batch 完成且全量测试（含真实 Chrome E2E）100% 绿灯后启动。
 
 1. **`public/api.js` 通信传输层抽象（`Transport`）**：
-   - 拆出 `createTransport()` 适配接口，实现 `LocalHttpTransport`（当前 Node 后端），预留 `TauriIpcTransport` 与 `RemoteHttpTransport`（带 `baseUrl` + 持久化认证态）；
+   - 拆出 `createTransport()` 适配接口，实现 `LocalHttpTransport`（本机服务）与 `RemoteHttpTransport`（带 `baseUrl` + 持久化认证态）；
    - 将所有裸路径字符串收口为强语义方法（`api.getState(opts)`、`api.saveWatchItem(payload)`、`api.runBacktest(payload)` 等），冻结契约文档 `docs/api-contract.md`。
 2. **移动端可见性轮询与响应式样式**：
    - `public/app.js` 8 秒轮询绑定 `document.visibilityState === 'visible'`：切后台立即暂停定时器，切回前台触发一次节流刷新；
@@ -295,7 +295,7 @@
 
 ---
 
-## 四、Step 3 规范：Rust + Tauri v2 全终端迁移蓝图
+## 四、Step 3 规范：Rust 原生服务端与浏览器控制台迁移蓝图
 
 1. **Cargo Workspace 分层**：
    - `crates/finsoft-core`（纯计算无 IO，零平台依赖）：交易日历（显式固定 `FixedOffset::east_opt(8 * 3600)`，严禁依赖宿主系统时区）、指标、除权复原（整数分/厘或 `rust_decimal` + `i128` 整除对齐 JS `BigInt`）、3 套策略、日线回测、18-ETF 轮动、吊灯风控状态机；**首关即用 `fixtures/golden/` 逐日逐笔全量断言通过**。
@@ -303,7 +303,7 @@
    - `crates/finsoft-storage`（`rusqlite` bundled SQLite，无缝兼容旧 `finsoft.sqlite` 表结构与只读忽略旧 `intraday_*` 表）。
    - `crates/finsoft-ai`（统一 AI 客户端 + `newsContext` Trait 扩展槽 + 默认金额脱敏）+ `crates/finsoft-notify`（全通道推送 + Bark 字节安全截断）。
    - `crates/finsoft-engine`（扫盘调度、持仓账本、盘后复盘编排）。
-   - `apps/tauri-app`（Windows / macOS / Linux / Android / iOS 全终端，复用 `public/`）+ `apps/server`（可选单文件 `axum` 无头服务端）。
+   - `apps/server`（单文件 `axum` 控制台服务端与静态前端托管，支持本机浏览器与远程 Tailscale/HTTPS 访问，复用 `public/`；原规划的独立 Tauri 桌面托盘壳已按用户需求取消，避免额外 WebView 窗口负担）。
 2. **全终端单主账本铁律（防脑裂）**：
    - **远程服务端模式**：服务端为唯一写入账本，手机端仅本地只读缓存，所有持仓/自选变更直达服务端；
    - **本地单机模式**：独立本机 SQLite，跨设备仅支持显式带版本号确认的快照导出/导入，禁止隐式双写合并。

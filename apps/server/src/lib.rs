@@ -299,25 +299,6 @@ impl ShadowConsole {
         self.state.sessions.issue_url(self.origin())
     }
 
-    /// 供桌面端 Tauri IPC 直接调用同一业务路由，无需重复实现 HTTP 编解码。
-    pub async fn invoke_api(
-        &self,
-        method: &str,
-        path_and_query: &str,
-        body: Value,
-    ) -> Result<Value, (u16, &'static str, String)> {
-        let (path, query) = match path_and_query.split_once('?') {
-            Some((p, q)) => (p, q),
-            None => (path_and_query, ""),
-        };
-        let res = match method {
-            "GET" => handle_get(&self.state, path, query).await,
-            "POST" => handle_post(&self.state, path, body).await,
-            _ => Err(ApiError::missing_route()),
-        };
-        res.map_err(|err| (err.status.as_u16(), err.code, err.message))
-    }
-
     /// 供集成测试与运维按指定时间戳触发一次定时盘后复盘判定（默认北京时间 15:30~15:45）。
     pub async fn tick_scheduled_review_at(
         &self,

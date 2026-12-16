@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"A股脉搏最小权限能力集：主窗口控制与内部 IPC 调用","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-show","core:window:allow-hide","core:window:allow-unminimize","core:window:allow-set-focus"]}}

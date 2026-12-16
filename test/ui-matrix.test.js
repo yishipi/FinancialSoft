@@ -54,31 +54,6 @@ test('控制台 API 使用具名调用并保留查询、授权、离线和错误
     method: 'GET', path: '/api/review/daily?date=2026-06-01', body: undefined, signal: undefined
   });
 
-  // Tauri IPC 传输适配器：直调 finsoft_request，免浏览器令牌，保留结构化错误码与状态
-  const ipcCalls = [];
-  const tauriTransport = createTransport({
-    mode: 'tauri',
-    invokeImpl: async (cmd, payload) => {
-      ipcCalls.push({ cmd, payload });
-      if (payload.path === '/api/watchlist/strategy') {
-        throw JSON.stringify({ status: 409, code: 'backtest_strategy_unavailable', error: '绑定凭据无效' });
-      }
-      return { ok: true, mode: 'native' };
-    }
-  });
-  assert.equal(tauriTransport.mode, 'tauri-ipc');
-  await tauriTransport.bootstrapSession();
-  const tauriApi = createApi(tauriTransport);
-  assert.deepEqual(await tauriApi.getState({ health: true }), { ok: true, mode: 'native' });
-  assert.deepEqual(ipcCalls[0], {
-    cmd: 'finsoft_request',
-    payload: { method: 'GET', path: '/api/state?health=1', body: null }
-  });
-  await assert.rejects(
-    tauriApi.bindWatchStrategy({ strategy: 'vp_mean_reversion' }),
-    { status: 409, code: 'backtest_strategy_unavailable', message: '绑定凭据无效' }
-  );
-
   // Remote HTTP 传输适配器：URL 归一化、按源持久化会话与 401 清理
   const remoteStore = new Map();
   const remoteStorage = {

@@ -422,7 +422,7 @@ async fn full_console_serves_public_assets_crud_settings_ai_review_and_auth_thro
         .unwrap()
         .to_owned();
 
-    // 4. 完整 /api/state、?health=1 以及 Tauri IPC 直调桥
+    // 4. 完整 /api/state 与 ?health=1 轻量读取
     let full_state: Value = client
         .get(format!("{origin}/api/state"))
         .bearer_auth(&session)
@@ -438,12 +438,17 @@ async fn full_console_serves_public_assets_crud_settings_ai_review_and_auth_thro
     assert!(full_state["styleBenchmarks"]["codes"].is_array());
     assert!(full_state["scorecard"]["evaluatedTotal"].is_number());
 
-    let ipc_health = app
-        .invoke_api("GET", "/api/state?health=1", json!({}))
+    let health_state: Value = client
+        .get(format!("{origin}/api/state?health=1"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    assert!(ipc_health["scanner"].is_object());
-    assert!(ipc_health["watchlist"].is_array());
+    assert!(health_state["scanner"].is_object());
+    assert!(health_state["watchlist"].is_array());
 
     // 5. 自选增改删 + 计划增删 + 调度启停
     let toggled: Value = post(&client, &origin, "/api/scan/toggle", Some(&session), r#"{"enabled":true}"#)
@@ -894,24 +899,56 @@ async fn cutover_backup_and_rollback_guard_preserve_post_cutover_edits_for_node(
     )
     .await
     .unwrap();
-    let added = app
-        .invoke_api(
-            "POST",
-            "/api/watchlist/save",
-            json!({
-                "code": "SH600519",
-                "name": "贵州茅台",
-                "preferredStrategy": "vp_mean_reversion",
-                "note": "切换后新增标的"
-            }),
-        )
-        .await
+    let origin = app.origin().to_owned();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
         .unwrap();
+    let tok = launch_token(&app);
+    let session = post(
+        &client,
+        &origin,
+        "/api/session",
+        None,
+        &json!({"token": tok}).to_string(),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let added: Value = post(
+        &client,
+        &origin,
+        "/api/watchlist/save",
+        Some(&session),
+        &json!({
+            "code": "SH600519",
+            "name": "贵州茅台",
+            "preferredStrategy": "vp_mean_reversion",
+            "note": "切换后新增标的"
+        })
+        .to_string(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(added["code"], "600519");
-    let saved_cfg = app
-        .invoke_api("POST", "/api/settings/save", json!({"buyThreshold": 72}))
-        .await
-        .unwrap();
+    let saved_cfg: Value = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        r#"{"buyThreshold":72}"#,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(saved_cfg["buyThreshold"], 72);
 
     // 模拟切换后新增一篇盘后复盘归档
@@ -1080,7 +1117,36 @@ async fn production_ledger_migrates_legacy_cache_persists_scheduler_and_triggers
     )
     .await
     .unwrap();
-    let st = app.invoke_api("GET", "/api/state", json!({})).await.unwrap();
+    let origin = app.origin().to_owned();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let tok = launch_token(&app);
+    let session = post(
+        &client,
+        &origin,
+        "/api/session",
+        None,
+        &json!({"token": tok}).to_string(),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let st: Value = client
+        .get(format!("{origin}/api/state"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert!(!st["watchlist"].as_array().unwrap().is_empty());
 
     // 启动回环 mock OpenAI + mock Bark，验证定时盘后复盘（北京时间 15:30~15:45）精确触发与防重入
@@ -1127,33 +1193,34 @@ async fn production_ledger_migrates_legacy_cache_persists_scheduler_and_triggers
         }
     });
 
-    let _ = app
-        .invoke_api(
-            "POST",
-            "/api/settings/save",
-            json!({
-                "llm": {
+    let _ = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "llm": {
+                "enabled": true,
+                "baseUrl": format!("http://{ai_addr}/v1"),
+                "apiKey": "sk-sched-test-1234",
+                "model": "mock-sched"
+            },
+            "dailyReview": {
+                "enabled": true,
+                "scheduleTime": "15:30",
+                "autoPush": true
+            },
+            "push": {
+                "bark": {
                     "enabled": true,
-                    "baseUrl": format!("http://{ai_addr}/v1"),
-                    "apiKey": "sk-sched-test-1234",
-                    "model": "mock-sched"
-                },
-                "dailyReview": {
-                    "enabled": true,
-                    "scheduleTime": "15:30",
-                    "autoPush": true
-                },
-                "push": {
-                    "bark": {
-                        "enabled": true,
-                        "serverUrl": format!("http://{bark_addr}"),
-                        "deviceKey": "dev-sched"
-                    }
+                    "serverUrl": format!("http://{bark_addr}"),
+                    "deviceKey": "dev-sched"
                 }
-            }),
-        )
-        .await
-        .unwrap();
+            }
+        })
+        .to_string(),
+    )
+    .await;
 
     // 2026-12-16 为周三交易日：15:20 不触发；15:35 自动触发并推送；15:36 不重复触发
     let ts_1520 = chrono::DateTime::parse_from_rfc3339("2026-12-16T15:20:00+08:00")

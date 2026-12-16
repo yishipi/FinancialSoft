@@ -1,6 +1,6 @@
 # FinancialSoft 控制台 API 契约
 
-此文档冻结 Phase 5 Step 2 的前端调用契约。当前实现使用本机 Node HTTP 服务。页面经 [public/api.js](../public/api.js) 调用具名方法。新的传输实现接收 `request({ method, path, body, signal })`，返回已解析的业务响应，并以带 `status`、`code` 和 `message` 的错误拒绝失败请求。Tauri IPC 和远程 HTTP 预留同一接口，分别管理连接及凭据。远程服务的地址、持久化认证和 TLS 由后续部署模式实现。
+此文档冻结 Phase 5 Step 2 的前端调用契约。当前实现通过本机与远程 HTTP 服务（Node 参考链路与 Rust `finsoft-server`）提供接口。页面经 [public/api.js](../public/api.js) 调用具名方法。传输实现接收 `request({ method, path, body, signal })`，返回已解析的业务响应，并以带 `status`、`code` 和 `message` 的错误拒绝失败请求。远程 HTTP 模式管理远端 URL 与持久化认证凭据，可由反向代理或 Tailscale 提供 TLS。
 
 ## 会话与状态
 

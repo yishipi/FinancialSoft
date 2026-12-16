@@ -1,6 +1,5 @@
 node_modules/
 /target/
-apps/tauri-app/src-tauri/target/
 artifacts/
 desktop/bin/
 desktop/obj/

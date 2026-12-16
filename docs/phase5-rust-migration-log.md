@@ -2,7 +2,7 @@
 
 > **用途**：供不同 Agent（Codex / Antigravity / 其他模型）与人工开发者无缝接力，固定已验证基线、工具链路径、红线约束、影子验收状态与剩余批次清单。  
 > **配套规范**：[phase5-simplification-and-rust-migration-plan.md](phase5-simplification-and-rust-migration-plan.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)  
-> **目标路线**：路线 2（全量推进 Phase 5：`finsoft-market` 补全 → `finsoft-ai` 与盘后复盘 → 完整 `apps/server` 控制台与定时调度 → `apps/tauri-app` 全终端壳 → Windows 正式切换与回退演练，**Windows 生产账本切换放在最后**）。
+> **目标路线**：路线 2（全量推进 Phase 5：`finsoft-market` 补全 → `finsoft-ai` 与盘后复盘 → 完整 `apps/server` 控制台、静态 Web UI 托管与定时调度 → 切换演练与回退工具 → 正式切换，**生产账本切换放在最后**；已按用户选择移除独立 Tauri 桌面窗口与托盘壳，统一以 `finsoft-server` 配合本机或远程浏览器看完整 UI）。
 
 ---
 
@@ -81,7 +81,7 @@ services\market-gateway\.venv\Scripts\pytest.exe services/market-gateway
 | **M8 · `crates/finsoft-ai` 与每日盘后复盘** | ① 统一 OpenAI 兼容 AI 客户端（`resolve_ai_endpoint_config`、`response_format` 400/422 自动降级、512 KiB 响应上限、`<think>` 剥离、凭据脱敏）；② 单标信号 AI 二次复核（严格量化结构化入参）；③ 每日盘后复盘（`build_outbound_review_payload` 正向白名单脱敏、`NewsContextProvider` Trait 与清洗、原子发布 `reviews/YYYY-MM-DD/` 归档、定时触发窗口 `15:30~15:45`、Bark 2800B UTF-8 截断）；④ 接入 `finsoft-engine` 配置解析与复盘推送 | ✅ 已完成（67/67 全绿） |
 | **M9 · `apps/server` 全量 API 契约 + 前端托管 + 调度** | ① 托管 `public/` 静态前端（严格 CSP + 零外部依赖）；② 补齐 [docs/api-contract.md](api-contract.md) 全部路由：`GET /api/state`（含 `health=1`）、`/api/backtest/version`、`/api/backtest/run`（含图表数据与 `bindingToken` 签发/校验）、`/api/rotation/backtest`、`/api/scan/now\|target\|toggle`、`/api/watchlist/lookup\|save\|open-position\|strategy\|ack-migration\|delete`、`/api/kline/rebuild`、`/api/radar/scan`、`/api/scorecard/evaluate`、`/api/signals/review\|email`、`/api/mail/summary\|test`、`/api/push/test`、`/api/plans/save\|delete\|run`、`/api/settings/save`、`/api/review/daily`（GET + run/push/test）；③ 挂接后台 `ScanRuntime` 定时循环（支持启停与优雅退出）；④ 远程模式安全基线（默认仅绑 `127.0.0.1`，可选远程鉴权+登录失败退避限速） | ✅ 已完成（69/69 全绿） |
 | **M10 · `apps/tauri-app` 全终端壳与切换演练工具** | ① 搭建并实机编译链接 Tauri v2 工程（含 PNG/ICO 应用图标、`Cargo.lock`、`cargo build --locked` 通过，复用 `public/`，桌面系统托盘、单实例互斥、IPC 命令 `finsoft_request` 直连 `ShadowConsole::invoke_api`，移动端强制远程瘦客户端防脑裂）并扩展 `public/api.js`（`TauriIpcTransport` / `RemoteHttpTransport`）及单测；② 补齐生产切换一致性备份（`VACUUM INTO` + `config.json` + `reviews/` + `cutover-manifest.json`）、旧 Node 缓存域幂等迁移、持久化 `ScanScheduler` + `15:30~15:45` 自动盘后复盘、防静默覆盖双向回退演练，并通过实网 Rust 行情测试与真实 Chrome 全 7 视图 E2E | ✅ 已完成（71+2 Rust + Tauri build + Chrome E2E + 417 Node + 90 Python 全绿） |
-| **M11 · Windows 正式生产切换（纯交易日/人工门禁）** | **工程代码、Tauri 编译、实网采集与真实 Chrome E2E 已全部就绪**；当前仅剩依赖交易日历与用户实盘操作的 3 项人工门禁：① 补满连续 5 个交易日盘中+收盘影子验收（当前 `0/5` 完整日）；② 真实 SMTP/Bark/微信/AI 生产凭据实网送达核验；③ 停旧 Node 后执行 `backup-cutover` → `serve-production ... --i-completed-5-day-shadow-soak`（或 Tauri 安装包）正式切换 | ⏳ 仅剩交易日影子满 5 天 + 实网凭据人工放行 |
+| **M11 · 正式生产切换（纯交易日/人工门禁）** | **工程代码、实网采集与真实 Chrome E2E 已全部就绪**；当前仅剩依赖交易日历与用户实盘操作的 3 项人工门禁：① 补满连续 5 个交易日盘中+收盘影子验收（当前 `0/5` 完整日）；② 真实 SMTP/Bark/微信/AI 生产凭据实网送达核验；③ 停旧 Node 后执行 `backup-cutover` → `serve-production ... --i-completed-5-day-shadow-soak` 正式切换（由 `finsoft-server` 直接托管浏览器控制台 UI） | ⏳ 仅剩交易日影子满 5 天 + 实网凭据人工放行 |
 
 ---
 
@@ -97,7 +97,7 @@ cargo run -p finsoft-server -- backup-cutover .\data .\backups\pre-rust-cutover
 # 2. 独立核验备份目录与原目录完整性
 cargo run -p finsoft-server -- verify-dir .\backups\pre-rust-cutover
 
-# 3. 确认已满 5/5 交易日盘中+收盘影子验收且真实推送送达后，显式解锁生产账本启动（或打包 apps/tauri-app）
+# 3. 确认已满 5/5 交易日盘中+收盘影子验收且真实推送送达后，显式解锁生产账本启动（通过本机或远程浏览器访问 UI）
 cargo run -p finsoft-server -- serve-production .\data 3210 --i-completed-5-day-shadow-soak
 
 # 4. 如需回退到旧版 Node：严禁直接覆盖！先经 rollback-prepare 比对并保留 Rust 期间新增持仓/设置/复盘：
@@ -110,6 +110,14 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 ---
 
 ## 六、分批执行流水记录（按时间倒序追加）
+
+### 2026-12-16 · 移除独立桌面窗口与托盘壳，收口为 `finsoft-server` + 浏览器 UI（Agent: Antigravity）
+- **决策原因**：用户明确决定不再维护 `finsoft-tauri-app.exe` 独立桌面窗口与系统托盘逻辑，统一以轻量 `finsoft-server`（24.5 MB 待机）+ 本机/远程浏览器查看完整 `public/` 控制台 UI（尤其适合 N4120 8G 小主机常驻）。
+- **清理内容**：
+  - 删除 `apps/tauri-app/` 整个目录及 `Cargo.toml` / `.gitignore` 中对应配置；
+  - 清理 `public/api.js` 中 `createTauriIpcTransport` / `parseIpcError` / `mode === 'tauri'` 分支及 `test/ui-matrix.test.js` 对应测试（完整保留 `LocalHttpTransport` 与 `RemoteHttpTransport`）；
+  - 移除 `apps/server/src/lib.rs` 中 `ShadowConsole::invoke_api` 直调桥，并将 `apps/server/tests/console.rs` 对应检查切换为真实 HTTP `GET /api/state?health=1`；
+  - 更新发布打包目录为纯服务端 + 浏览器 UI 一键启动包 `artifacts/rust-server-windows-x64`。
 
 ### 2026-12-16 · 全量代码 Open Code Review (OCR) 审查与缺陷清零（Agent: Antigravity）
 - **审查报告**：[docs/full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)（`178/178` 可审查文件 100% 覆盖）
