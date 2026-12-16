@@ -8,6 +8,7 @@ import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
 import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
 import { hasBreadthCounts, marketCoverage, quoteDependency } from './market/snapshot.js';
 import { createGatewayDailySources, normalizeGatewayQuote } from './market/gatewaySources.js';
+import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HithinkClient } from './market/hithink.js';
 import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuote, isTencentMarketUrl, matchesEastmoneySecurity, readApiResponse, toNum } from './market/sources.js';
 
 const BENCHMARK = { code: '000001', market: 'SH', secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
@@ -34,7 +35,8 @@ export class SandboxMarketCollector {
     marketMode = 'sandbox',
     gatewayClient = null,
     gatewayAvailable = () => true,
-    captureShadowEvidence = false
+    captureShadowEvidence = false,
+    hithinkFetch
   } = {}) {
     this.sandboxRuntime = sandboxRuntime;
     this.store = store;
@@ -44,11 +46,19 @@ export class SandboxMarketCollector {
     this.captureShadowEvidence = captureShadowEvidence;
     this.annCache = new Map();   // code -> { fetchedAt, items }
     this.emCooldownUntil = 0;
-    this.history = new MarketHistory(store, now, dailySources, {
+    this.hithinkClient = new HithinkClient({ now, fetchImpl: hithinkFetch });
+    this.hithinkDailySource = createHithinkDailySource(() => this.store.settings({ strict: false }), { client: this.hithinkClient, now });
+    this.history = new MarketHistory(store, now, this.#directDailySources(), {
       onArchiveVerification: error => this.#recordVerification(error),
       sourceDomain: 'sandbox'
     });
     this.setMarketMode({ marketMode, gatewayClient, gatewayAvailable });
+  }
+
+  #directDailySources() {
+    const firstNonTencent = dailySources.findIndex(source => source.id !== 'tencent');
+    const split = firstNonTencent >= 0 ? firstNonTencent : dailySources.length;
+    return [...dailySources.slice(0, split), this.hithinkDailySource, ...dailySources.slice(split)];
   }
 
   /** 运行期实时切换行情采集模式、网关客户端与历史来源域。 */
@@ -61,9 +71,10 @@ export class SandboxMarketCollector {
     this.sourceDomain = nextDomain;
     this.gatewayClient = gatewayClient;
     this.gatewayAvailable = gatewayAvailable;
+    const direct = this.#directDailySources();
     const historySources = this.marketMode === 'sandbox' || !this.gatewayClient
-      ? dailySources
-      : [...createGatewayDailySources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...dailySources];
+      ? direct
+      : [...createGatewayDailySources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...direct];
     this.history.configure({ sources: historySources, sourceDomain: this.sourceDomain });
     this.emCooldownUntil = 0;
     if (domainChanged) this.annCache.clear();
@@ -159,6 +170,10 @@ export class SandboxMarketCollector {
         if (!isMarketQuoteCurrent(best, this.now(), holidays)) {
           const sina = await fetchSinaQuote(context, key, '').catch(() => null);
           best = selectQuote([best, sina], this.now(), holidays);
+        }
+        if (!isMarketQuoteCurrent(best, this.now(), holidays) && activeHithinkConfig(this.store.settings({ strict: false }))) {
+          const ht = await fetchHithinkQuote(key, this.store.settings({ strict: false }), { client: this.hithinkClient }).catch(() => null);
+          best = selectQuote([best, ht], this.now(), holidays);
         }
         return best ? { ...best, secid } : null;
       }));
@@ -751,10 +766,16 @@ export class SandboxMarketCollector {
   }
 
   #fetchBackupQuotes(context, secid, tencentCode, fallbackName, onFailure = () => null) {
-    return Promise.all([
+    const tasks = [
       fetchSinaQuote(context, tencentCode, fallbackName).catch(onFailure),
       this.fetchEastmoneyQuote(context, secid, fallbackName).catch(onFailure)
-    ]);
+    ];
+    // 同花顺快照不含中文简称，仅对无名称核验要求的指数作为独立报价回退源。
+    const settings = this.store.settings({ strict: false });
+    if (normalizeSymbol(tencentCode).kind === 'index' && activeHithinkConfig(settings)) {
+      tasks.push(fetchHithinkQuote(tencentCode, settings, { client: this.hithinkClient }).catch(onFailure));
+    }
+    return Promise.all(tasks);
   }
 
   async fetchTencentQuote(context, tencentCode, fallbackName, { skipGateway = false, compatible } = {}) {
@@ -910,6 +931,18 @@ export class SandboxMarketCollector {
     const key = symbol.tencentCode;
     const cached = this.annCache.get(key);
     if (cached && this.now() - cached.fetchedAt < ttlMs) return cached.items;
+    const settings = this.store.settings({ strict: false });
+    if (symbol.kind === 'stock' && activeHithinkConfig(settings)) {
+      try {
+        const items = await fetchHithinkAnnouncements(symbol, settings, { limit: 6, client: this.hithinkClient });
+        if (Array.isArray(items)) {
+          this.annCache.set(key, { fetchedAt: this.now(), items });
+          return items;
+        }
+      } catch {
+        // 同花顺公告接口异常或限流时无感回退网关 / 东财
+      }
+    }
     if (this.gatewayReady) {
       try {
         const res = await this.gatewayClient.announcements(key, { limit: 6 });

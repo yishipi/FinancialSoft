@@ -112,6 +112,14 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 
 ## 六、分批执行流水记录（按时间倒序追加）
 
+### 2026-12-16 · Node 版同步补齐同花顺 `Financial-API` 并确立「Node 优先 + 改动台账」双轨规范（Agent: Antigravity）
+- **决策原因**：当前开发机受亚信安全 EDR 拦截未签名 Rust `.exe`，用户决定先将 Node 版与 Rust 版功能完全对齐，后续日常改动优先维护 Node 版，所有变更记录到 [docs/project-memory.md](project-memory.md) 改动台账及根目录 [AGENTS.md](../AGENTS.md)，待 N4120 小主机确认可用后按台账一次性回迁至 Rust。
+- **核心交付**：
+  - 新增 [src/market/hithink.js](../src/market/hithink.js)（`HithinkClient`、HTTPS/回环校验、禁止重定向、4 并发、HTTP 429/`code=4001` 60s 冷却、`createHithinkDailySource`、`fetchHithinkQuote`、`fetchHithinkAnnouncements`、`createHithinkNewsProvider`）；
+  - 接入 [src/marketData.js](../src/marketData.js)（支持腾讯 + 同花顺双源定稿、ETF 仅 `qfq`、指数报价回退、公告优先同花顺失败回退网关/东财）、[src/dailyReview.js](../src/dailyReview.js)（默认绑定动态新闻提供器）及 [src/llm.js](../src/llm.js)（`X-api-key` 脱敏）；
+  - 新增 [test/hithink-api.test.js](../test/hithink-api.test.js) 4 组确定性测试，创建 [AGENTS.md](../AGENTS.md) 并在 [docs/project-memory.md](project-memory.md) 建立「改动追溯台账（Node → Rust 待同步清单）」。
+- **全量回归结果**：Node `npm test` **421 passed / 0 failed / 8 skipped**；Rust `cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**；黄金夹具 **6/6** 一致；Python `pytest` **90 passed**。
+
 ### 2026-12-16 · 接入同花顺官方 `Financial-API`（阶段 0~3 全量落地，Agent: Antigravity）
 - **核心交付**：
   - **阶段 0**：新增只读探测脚本 [scripts/probe-hithink-api.mjs](../scripts/probe-hithink-api.mjs)（通过 `$env:HITHINK_FINANCE_API_KEY` 探测快照/不复权与前复权日线/公告/A 股快讯并比对腾讯源价格与股/手倍数，零账本写入）。

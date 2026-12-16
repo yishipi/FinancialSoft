@@ -35,6 +35,7 @@ export function sanitizeErrorMessage(message, apiKey = '') {
   if (apiKey) sanitized = sanitized.replaceAll(apiKey, '[REDACTED]');
   return sanitized
     .replace(/\bBearer\s+(?:"[^"]*"|'[^']*'|[^\s"',;]+)/gi, 'Bearer [REDACTED]')
+    .replace(/\b(X-api-key[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;]+)/gi, '$1[REDACTED]')
     .replace(/([?&](?:key|api_key|token)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,})/g, '[REDACTED]');
 }

@@ -1013,6 +1013,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
           ? text(ht.apiKey ?? '', '同花顺 API Key', { optional: true, max: 200 })
           : (current.hithink?.apiKey && rawBase === oldBase ? SECRET_MASK : '');
         const apiKey = restoreBoundSecret(rawKey, { baseUrl: oldBase, apiKey: current.hithink?.apiKey || '' }, { baseUrl: rawBase }, 'apiKey', ['baseUrl']);
+        if (apiKey && /[\x00-\x1f\x7f]/.test(apiKey)) throw new AppError('同花顺 API Key 含无效字符');
         patch.hithink = {
           enabled: Boolean(ht.enabled ?? current.hithink?.enabled),
           baseUrl: rawBase,

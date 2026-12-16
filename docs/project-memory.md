@@ -1,7 +1,17 @@
-# FinancialSoft（A股脉搏）项目记忆文档与后续接入计划
+# FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-16（同花顺 `Financial-API` 阶段 0~3 已落地并全量通过验证）  
+> **最后更新**：2026-12-16（Node 版与 Rust 版功能全量对齐；后续进入 **Node 优先** 开发模式，改动统一记入本文第六节台账）  
+> **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
+
+---
+
+## 零、开发主轨约定（Node 优先 · 改动必记 · 后续按台账回迁 Rust）
+
+1. **双轨现状**：截至 `2026-12-16`，仓库内同时保留 **Node 版（`src/`）** 与 **Rust 版（`crates/` + `apps/server/`）**，共享同一套浏览器 UI（`public/`）、`config.json` 与 `finsoft.sqlite` 结构，**两套代码功能已完全对齐**（均含同花顺官方 `Financial-API` 阶段 0～3）。
+2. **日常优先 Node**：因当前工作机受亚信安全 EDR 拦截未签名 Rust `.exe`，日常使用（`npm start`）与后续所有新功能/修复**一律优先修改 Node 版（`src/` + `public/`）**；暂不在本机双写 Rust。
+3. **改动强制入账**：每次改动必须在本文 **「六、改动追溯台账（Node → Rust 待同步清单）」** 追加记录，标明 `⏳ 待迁至 Rust` 或 `✅ 已对齐`；待用户确认 **N4120 小主机可用** 后，按台账一次性把增量改动迁回 Rust 并在小主机编译/验收。
+4. **测试防误写提醒**：Node 集成测试调用 `startApp` 必须传 `root: tempDir`（不是 `dataDir`），避免回落到 `%LOCALAPPDATA%\FinancialSoft`。
 
 ---
 
@@ -17,8 +27,10 @@
    - `crates/finsoft-ai`：统一 OpenAI 兼容客户端、正向白名单脱敏（`NewsContextProvider` 已落地 `HithinkNewsProvider`，默认禁用、开启 `hithink` 后拉取持仓公告与 A 股快讯）、每日盘后复盘原子归档与错误日志凭据脱敏（含 `X-api-key` 遮罩）。
    - `crates/finsoft-engine`：扫描与简报编排、轮动雷达、评分卡、5 通道通知（SMTP/Bark/WxPusher/PushPlus/Server酱）及调度器。
    - `apps/server`：`axum` HTTP 服务、静态 `public/` 托管、`/api/session` + `AuthThrottle` 指数退避、目录锁（Windows 命名管道 `\\.\pipe\finsoft-<sha256>` / 非 Windows `fs2`）与 `backup-cutover`/`verify-dir`/`rollback-prepare` 运维 CLI。
-3. **旧版链路保留状态**
-   - `src/`（Node.js 24 参考实现）、`services/market-gateway/`（Python 行情网关）与 `desktop/`（旧 C# 托盘）**暂留未删**：用于 M11 5 日影子并跑对拍、回退兜底和自动化回归基线，切库稳定前禁止提前删除。
+3. **双版本共存与共享层**
+   - `src/`（Node.js 24，**当前主力开发与本机日常运行版本**）：已同步接入同花顺 `Financial-API`（`src/market/hithink.js` + `src/marketData.js` + `src/dailyReview.js` + `src/store.js` + `src/main.js` + `src/llm.js`），与 Rust 版功能 100% 对齐；
+   - `crates/` + `apps/server/`（Rust 原生服务，**已对齐冻结，待 N4120 小主机就绪后按台账增量回迁**）；
+   - `public/`（共享浏览器控制台 UI）、`services/market-gateway/`（Python 行情网关）与 `fixtures/golden/`（6 组黄金算法夹具）均保留在同仓库内统一维护。
 
 ---
 
@@ -44,9 +56,12 @@
 
 ## 三、质量保障与上线门禁（M11 现状）
 
-1. **已完成的验证基线**
+1. **已完成的验证基线（Node 与 Rust 双轨全量对齐）**
    - 全仓 178 文件 Open Code Review 完成，7 项缺陷清零并补回归测试；
-   - 同花顺 `Financial-API` 阶段 0~3 全部完成：`cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**（2 项为显式实网长测）、黄金夹具 **6/6** 一致、`pytest` **90 passed**、`npm test` **417 passed**（8 项按需浏览器测试 skipped）、`rust-chrome-e2e.mjs` **7 视图 0 报错**、`probe-hithink-api.mjs` 语法与空 Key 守卫校验通过，Release 版 `artifacts/rust-server-windows-x64` 已同步。
+   - 同花顺 `Financial-API` 阶段 0~3 已在 **Rust 版与 Node 版双边落地并通过全量回归**：
+     - Node `npm test`：**421 passed / 0 failed / 8 skipped**（含新增 4 组 `test/hithink-api.test.js` 确定性回环测试）；
+     - Rust `cargo test --workspace --locked`：**80 passed / 0 failed / 2 ignored**（2 项为显式实网长测）；
+     - 黄金夹具：**6/6** 一致；Python `pytest`：**90 passed**；`rust-chrome-e2e.mjs`：**7 视图 0 报错**；Release 产物 `artifacts/rust-server-windows-x64` 已同步。
 2. **尚未完成的 M11 人工/交易日门禁**
    - **连续 5 个交易日「盘中 + 收盘」并行影子验收**：目前仅完成 `2026-12-15` 收盘窗（**`0/5` 完整日**）；
    - **真实生产凭据实网送达核验**：SMTP / Bark / WxPusher / PushPlus / Server酱 与真实 AI 接口待用生产凭据实网端到端验证；
@@ -84,17 +99,32 @@
 - **Rust 配置与接口**：`crates/finsoft-engine/src/config.rs`（新增 `HithinkSettings`、`ConfigView.hithink` 脱敏视图、`active_hithink_config()`，不改变 `decisionSettingsKey`）；`apps/server/src/settings_api.rs`（HTTPS 强校验、仅允许本机回环 HTTP 测试、端点绑定 `restore_secret` 更换 `baseUrl` 拒复用旧 Key）；`crates/finsoft-ai/src/config.rs`（`sanitize_error_message` 同步遮罩 `X-api-key`）。
 - **前端与 Node 回退兼容**：`public/views/settings.js` 新增“同花顺金融数据 API（可选增强数据源）”配置卡片；`src/store.js` 与 `src/main.js` 同步补齐 `hithink` 脱敏与端点绑定保存，确保回退旧版 Node 不泄密、不丢配置。
 
-### ✅ 阶段 2：`crates/finsoft-market` 同花顺适配器（已完成并验证）
-- **改动范围**：`symbol.rs`（`thscode()`）、`quote.rs`（`hithink_quote`）、`sources.rs`（`Vendor::Hithink`、`HithinkConfig`、`HttpSources::with_hithink`、独立 `redirect::Policy::none()` + HTTPS-only 客户端、4 并发 `Semaphore`、`code=4001`/HTTP 429 60s 退避冷却、5 年/10 年滚动窗口安全裁剪）、`collector.rs`（支持 `Tencent + Hithink` 双源确认与 ETF 仅 `Qfq` 路由、限流/失败自动回退免费源）、`extras.rs`（公告优先同花顺失败回退东财/巨潮）、`apps/server/src/lib.rs`（贯通 `make_collector` / `spawn_scheduler` / `run_scan_once`）。
-- **离线确定性测试**：新增回环 HTTP 测试覆盖快照、日线、ETF `Qfq`-only 守卫、公告、`code=2003` 鉴权失败、`code=4001` 限流冷却，以及 `collector` 双源配对与限流回退测试。
+### ✅ 阶段 2：`crates/finsoft-market` 与 Node `src/market/` 同花顺适配器（双边已完成并验证）
+- **Rust 侧**：`symbol.rs`（`thscode()`）、`quote.rs`（`hithink_quote`）、`sources.rs`（`Vendor::Hithink`、`HithinkConfig`、`HttpSources::with_hithink`、独立 `redirect::Policy::none()` + HTTPS-only 客户端、4 并发 `Semaphore`、`code=4001`/HTTP 429 60s 退避冷却、5 年/10 年滚动窗口安全裁剪）、`collector.rs`（支持 `Tencent + Hithink` 双源确认与 ETF 仅 `Qfq` 路由、限流/失败自动回退免费源）、`extras.rs`（公告优先同花顺失败回退东财/巨潮）、`apps/server/src/lib.rs`。
+- **Node 侧**：新增 [src/market/hithink.js](../src/market/hithink.js)（`HithinkClient`、4 并发、`redirect: 'manual'`、2 MiB 响应上限、HTTP 429/`code=4001` 60s 冷却、`createHithinkDailySource`、`fetchHithinkQuote`、`fetchHithinkAnnouncements`），接入 [src/marketData.js](../src/marketData.js)（腾讯+同花顺双源定稿、ETF 仅 `qfq`、指数报价回退、个股公告优先同花顺失败回退网关/东财），并由 [test/hithink-api.test.js](../test/hithink-api.test.js) 覆盖。
 
-### ✅ 阶段 3：`crates/finsoft-ai` 盘后复盘新闻上下文扩展（已完成并验证）
-- **改动范围**：新增 [crates/finsoft-ai/src/hithink_news.rs](../crates/finsoft-ai/src/hithink_news.rs) 实现 `HithinkNewsProvider`（优先拉取持仓 A 股近 3 日公告并转为 `CN.<MKT>.<CODE>` 标签，再补充 A 股快讯，所有文本经 `sanitize_news_context` 剥离 HTML/URL/Markdown 并控制在 20 条/2998 字以内；任意异常仅降级 `unavailable` 绝不阻断复盘），并接入 `apps/server/src/review_api.rs`。
-- **端到端验证**：`apps/server/tests/console.rs` 新增 `hithink_settings_secret_binding_and_daily_review_news_context` 覆盖设置保存脱敏、换端点拒复用旧 Key、禁止远程明文 HTTP 及复盘出站脱敏验证。
+### ✅ 阶段 3：`crates/finsoft-ai` 与 Node `src/dailyReview.js` 盘后复盘新闻上下文（双边已完成并验证）
+- **Rust 侧**：[crates/finsoft-ai/src/hithink_news.rs](../crates/finsoft-ai/src/hithink_news.rs) 实现 `HithinkNewsProvider` 并接入 `apps/server/src/review_api.rs`；`apps/server/tests/console.rs` 覆盖端到端设置保存脱敏与复盘出站清洗。
+- **Node 侧**：[src/market/hithink.js](../src/market/hithink.js) 导出 `createHithinkNewsProvider` 并默认接入 [src/dailyReview.js](../src/dailyReview.js)（未启用自动返回 `disabled/none` 零网络请求；启用后优先拉取持仓 A 股近 3 日公告并补充 A 股快讯，经 `sanitizeNewsContext` 脱敏，异常仅降级 `unavailable`）；[src/llm.js](../src/llm.js) 同步补充 `X-api-key` 错误脱敏。
 
-### ⏳ 阶段 4：实网 3–5 日影子对比、精简冗余源与 N4120 上线验收（待实网 Key 验证后执行）
-- **目标**：在影子副本用真实 API Key 跑通 Stage 0 探测并稳定运行 **3–5 个交易日** 后，再决定是否精简东财/搜狐/巨潮冗余爬虫。
-- **执行步骤**：
+### ⏳ 阶段 4：实网探测与 N4120 小主机就绪后回迁收口
+- **近期在本机（Node 版）**：
   1. 用真实 `HITHINK_FINANCE_API_KEY` 执行 `node scripts/probe-hithink-api.mjs` 核验盘中/盘后字段与成交量倍数；
-  2. 在影子目录（`artifacts/rust-server-windows-x64/data-shadow`）的设置页启用同花顺 API，连续跑 **3–5 个交易日**「同花顺 + 腾讯」影子对比（同步推进 M11 的 5/5 交易日盘中+收盘双窗门禁）；
-  3. 表现稳定后再按需精简冗余源，完成实网推送凭据送达核验后部署至 N4120 正式切库运行。
+  2. 直接运行 `npm start`，在浏览器设置页填入 Key 并勾选启用同花顺 API，在日常看盘中实测 3–5 个交易日。
+- **后续在 N4120 小主机（Rust 版回迁）**：
+  1. 按下方「六、改动追溯台账」中所有 `⏳ 待迁至 Rust` 项同步补齐 Rust 代码；
+  2. 在 N4120 上跑通 `cargo test` + 黄金夹具 + 5 日影子验收与真实通道送达核验后正式切库运行。
+
+---
+
+## 六、改动追溯台账（Node → Rust 待同步清单）
+
+> **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
+
+| 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | *(本次提交)* | 将同花顺 `Financial-API` 行情/日线/公告/盘后复盘新闻上下文与 `X-api-key` 脱敏同步补齐至 Node 版，双轨功能全量对齐；建立 `AGENTS.md` 与改动追溯台账 | `src/market/hithink.js`, `src/marketData.js`, `src/dailyReview.js`, `src/llm.js`, `src/main.js`, `test/hithink-api.test.js`, `AGENTS.md`, `docs/project-memory.md`, `docs/phase5-rust-migration-log.md` | 复用既有 `config.json.hithink` 字段，无 SQLite/黄金夹具变更 | ✅ 已对齐 |
+| 2026-12-16 | `7f437b7` | 同花顺 `Financial-API` 阶段 0~3 落地（探针脚本、配置与设置页、`crates/finsoft-market` 适配器、`crates/finsoft-ai` 新闻提供器） | `scripts/probe-hithink-api.mjs`, `crates/finsoft-market/*`, `crates/finsoft-ai/*`, `crates/finsoft-engine/src/config.rs`, `apps/server/*`, `public/views/settings.js`, `src/store.js`, `src/main.js` | `config.json` 新增可选 `hithink` 段（不影响 `decisionSettingsKey`） | ✅ 已对齐 |
+| 2026-12-16 | `0a59d60` | 修复旧库缺 `legacyStrategyMigrated` 列与 6 套归档策略自动迁移；完成实盘账本影子副本迁移验证 | `crates/finsoft-storage/src/shadow.rs`, `apps/server/src/directory.rs`, `crates/finsoft-storage/tests/ledger.rs` | 对齐 Node `src/store.js` 旧策略迁移逻辑 | ✅ 已对齐 |
+| 2026-12-16 | `efbbdc6` | 移除 `apps/tauri-app` 桌面窗口与托盘壳，统一收口为服务端 + 浏览器 `public/` 控制台 UI | `Cargo.toml`, `public/api.js`, `apps/server/*`, `test/ui-matrix.test.js` | 移除 `TauriIpcTransport`，保留 `LocalHttpTransport` / `RemoteHttpTransport` | ✅ 已对齐 |
+| 2026-12-16 | `88ffb01` | 全仓 178 文件 Open Code Review 与 7 项缺陷修复 | `docs/full-codebase-ocr-review-20261215.md` 及对应 Rust/Node 模块 | 无破坏性变更 | ✅ 已对齐 |

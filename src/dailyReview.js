@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import { AppError, busyError, hasValidOhlc, isBarDate, normalizeSymbol, record } from './input.js';
 import { generateDailyReviewWithAI, isDailyReviewAiConfigured, probeDailyReviewAi, resolveAiEndpointConfig, sanitizeErrorMessage } from './llm.js';
 import { hasHistoryGap, marketHistoryVersion } from './market/history.js';
+import { activeHithinkConfig, createHithinkNewsProvider } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
 import { toShanghaiDateStr } from './positionRisk.js';
 import { matchesFinalClose, matchesFinalQuote, priceTick } from './priceBasis.js';
@@ -431,7 +432,7 @@ export class DailyReviewService {
 
   constructor({ store, scanner, collector, notifier, reviewsDir, now = () => Date.now(),
     withMarketOp = fn => fn(), assertMarketAvailable = () => {}, reviewGenerator = generateDailyReviewWithAI,
-    aiFetch, newsProvider = DISABLED_NEWS_PROVIDER }) {
+    aiFetch, newsFetch, newsProvider }) {
     this.store = store;
     this.scanner = scanner;
     this.collector = collector;
@@ -440,7 +441,9 @@ export class DailyReviewService {
     this.now = now;
     this.reviewGenerator = reviewGenerator;
     this.aiFetch = aiFetch;
-    this.newsProvider = newsProvider;
+    this.newsProvider = newsProvider ?? (store
+      ? createHithinkNewsProvider(() => store.settings({ strict: false }), () => store.listWatchlist(), { now, fetchImpl: newsFetch })
+      : DISABLED_NEWS_PROVIDER);
     this.withMarketOp = withMarketOp;
     this.assertMarketAvailable = assertMarketAvailable;
     this.timer = null;
@@ -902,7 +905,9 @@ export class DailyReviewService {
 
   /** 给可选新闻提供器独立的时间预算。提供器忽略取消时复盘仍可继续。 */
   async #collectNewsContext(reviewDate, signal) {
-    const newsSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+    const htCfg = activeHithinkConfig(this.store?.settings?.({ strict: false }));
+    const budgetMs = htCfg ? Math.min(15_000, Math.max(5000, htCfg.timeoutMs)) : 5000;
+    const newsSignal = AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]);
     const stop = Promise.withResolvers();
     const onAbort = () => stop.resolve();
     newsSignal.addEventListener('abort', onAbort, { once: true });
