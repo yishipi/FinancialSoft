@@ -7,6 +7,7 @@ use finsoft_engine::{
     config::Config,
     push::{NotificationTransport, PushSettings, SmtpSettings},
 };
+use finsoft_market::{DEFAULT_HITHINK_BASE_URL, validate_hithink_base_url};
 use serde_json::{Map, Value, json};
 use std::{fs, path::Path};
 
@@ -263,6 +264,48 @@ pub(crate) fn save_settings_file(
                 "timeoutSeconds": timeout_seconds,
                 "includeExactAmounts": include_exact_amounts,
                 "autoPush": auto_push
+            }),
+        );
+    }
+    if let Some(ht) = obj.get("hithink").filter(|v| !v.is_null()) {
+        let hm = ht
+            .as_object()
+            .ok_or_else(|| SettingsError::invalid("同花顺 API 配置须为对象"))?;
+        let cur_ht = current_cfg.hithink_settings();
+        let old_base_url = cur_ht.base_url.trim().trim_end_matches('/');
+        let old_base_url = if old_base_url.is_empty() {
+            DEFAULT_HITHINK_BASE_URL
+        } else {
+            old_base_url
+        };
+        let raw_base = match hm.get("baseUrl") {
+            Some(Value::Null) | None => old_base_url.to_owned(),
+            Some(v) => opt_str(v, "同花顺 API 地址", 300)?,
+        };
+        let base_url = validate_hithink_base_url(&raw_base).map_err(SettingsError::invalid)?;
+        let api_key = restore_secret(
+            hm.get("apiKey"),
+            &cur_ht.api_key,
+            base_url != old_base_url,
+        )?;
+        if api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(SettingsError::invalid("同花顺 API Key 含无效字符"));
+        }
+        let enabled = hm
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(cur_ht.enabled);
+        let timeout_seconds = match hm.get("timeoutSeconds") {
+            Some(v) if !v.is_null() => req_int(v, "同花顺 API 超时秒数", 5, 30)? as u32,
+            _ => cur_ht.timeout_seconds,
+        };
+        dest.insert(
+            "hithink".into(),
+            json!({
+                "enabled": enabled,
+                "baseUrl": base_url,
+                "apiKey": api_key,
+                "timeoutSeconds": timeout_seconds
             }),
         );
     }

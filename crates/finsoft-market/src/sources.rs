@@ -1,11 +1,11 @@
 use crate::quote::{
-    Quote, eastmoney_quote, nonnegative, number, positive, sina_quote, tencent_quote,
+    Quote, eastmoney_quote, hithink_quote, nonnegative, number, positive, sina_quote, tencent_quote,
 };
 use crate::symbol::{Instrument, Market};
-use chrono::{Days, NaiveDate};
+use chrono::{Days, FixedOffset, NaiveDate, NaiveTime};
 use encoding_rs::GB18030;
 use finsoft_core::{
-    calendar::TradingCalendar,
+    calendar::{TradingCalendar, shanghai_time},
     exchange::{DailyBar, Kind},
 };
 use reqwest::{Client, RequestBuilder, header, redirect};
@@ -32,7 +32,55 @@ const EM_DAILY: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get";
 const EM_QUOTE: &str = "https://push2.eastmoney.com/api/qt/stock/get";
 const EM_REFERER: &str = "https://quote.eastmoney.com/";
 const SOHU_DAILY: &str = "https://q.stock.sohu.com/hisHq";
+pub const DEFAULT_HITHINK_BASE_URL: &str = "https://fuyao.aicubes.cn";
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// 同花顺金融数据开放平台运行时连接参数（仅内存持有，不在日志或错误消息中回显）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HithinkConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub timeout: Duration,
+}
+
+/// 仅允许 `https://`，或用于离线回环测试的本机 `http://127.0.0.1|localhost|[::1]`。
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+}
+
+/// 规范化并校验同花顺 API 基础地址：强制 HTTPS（或本机回环 HTTP），禁用凭据/查询串/片段与控制字符。
+pub fn validate_hithink_base_url(raw: &str) -> Result<String, &'static str> {
+    let normalized = raw.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Ok(DEFAULT_HITHINK_BASE_URL.to_owned());
+    }
+    if normalized.chars().count() > 300
+        || normalized
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("同花顺 API 地址格式无效或过长");
+    }
+    if normalized.contains('?') || normalized.contains('#') {
+        return Err("同花顺 API 地址不能包含查询参数或片段");
+    }
+    let parsed = reqwest::Url::parse(normalized).map_err(|_| "同花顺 API 地址须为有效的 HTTPS 地址")?;
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("同花顺 API 地址须为有效的 HTTPS 地址");
+    }
+    let allowed_scheme = parsed.scheme() == "https" || is_loopback_http_url(normalized);
+    if !allowed_scheme {
+        return Err("同花顺 API 地址须使用 HTTPS（仅允许本机回环 HTTP 用于测试）");
+    }
+    Ok(normalized.to_owned())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +90,7 @@ pub enum Vendor {
     Eastmoney,
     Sohu,
     Cninfo,
+    Hithink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,6 +113,12 @@ impl Vendor {
                     && instrument.kind() == Kind::Stock
             }
             Self::Cninfo => false,
+            Self::Hithink => match instrument.kind() {
+                Kind::Stock => true,
+                Kind::Index => mode == Mode::Raw,
+                // 官方文档声明 ETF 历史接口固定返回前复权口径，不可混入 Raw 序列。
+                Kind::Etf => mode == Mode::Qfq,
+            },
         }
     }
 }
@@ -141,6 +196,9 @@ impl DailyRequest {
 
 /// 可注入源的采集边界，用于在离线回放中验证选源与暂停决策。
 pub(crate) trait Sources {
+    fn is_enabled(&self, vendor: Vendor) -> bool {
+        vendor != Vendor::Hithink
+    }
     async fn quote(&self, vendor: Vendor, instrument: &Instrument) -> Result<Quote, SourceError>;
     async fn daily(
         &self,
@@ -151,26 +209,69 @@ pub(crate) trait Sources {
     ) -> Result<Window, SourceError>;
 }
 
-/// 原生 HTTP 客户端限制请求时间、响应体及东财并发，风控页和限流保留明确错误。
+struct HithinkRuntime {
+    base_url: String,
+    api_key: String,
+    http: Client,
+}
+
+/// 原生 HTTP 客户端限制请求时间、响应体及并发，风控页和限流保留明确错误。
 pub struct HttpSources {
     http: Client,
     eastmoney: Semaphore,
+    hithink_sem: Semaphore,
+    hithink: Option<HithinkRuntime>,
     throttled: Mutex<BTreeMap<Vendor, Instant>>,
     pub(crate) cninfo_catalog: Mutex<Option<(Instant, BTreeMap<String, String>)>>,
 }
 
 impl HttpSources {
     pub fn new(timeout: Duration) -> Result<Self, reqwest::Error> {
+        Self::with_hithink(timeout, None)
+    }
+
+    pub fn with_hithink(
+        timeout: Duration,
+        hithink: Option<HithinkConfig>,
+    ) -> Result<Self, reqwest::Error> {
         let http=Client::builder().https_only(true).redirect(redirect::Policy::none()).timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(4)))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
             .build()?;
+        let hithink_runtime = match hithink {
+            Some(cfg) if !cfg.api_key.trim().is_empty() => {
+                if let Ok(base_url) = validate_hithink_base_url(&cfg.base_url) {
+                    let ht_timeout = cfg.timeout.clamp(Duration::from_secs(1), Duration::from_secs(30));
+                    let ht_http = Client::builder()
+                        .https_only(!is_loopback_http_url(&base_url))
+                        .redirect(redirect::Policy::none())
+                        .timeout(ht_timeout)
+                        .connect_timeout(ht_timeout.min(Duration::from_secs(4)))
+                        .user_agent("FinancialSoft/1.0")
+                        .build()?;
+                    Some(HithinkRuntime {
+                        base_url,
+                        api_key: cfg.api_key.trim().to_owned(),
+                        http: ht_http,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         Ok(Self {
             http,
             eastmoney: Semaphore::new(3),
+            hithink_sem: Semaphore::new(4),
+            hithink: hithink_runtime,
             throttled: Mutex::new(BTreeMap::new()),
             cninfo_catalog: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn is_hithink_enabled(&self) -> bool {
+        self.hithink.is_some()
     }
 
     pub(crate) async fn get(
@@ -201,15 +302,20 @@ impl HttpSources {
         vendor: Vendor,
         builder: RequestBuilder,
     ) -> Result<Vec<u8>, SourceError> {
-        let _permit = if vendor == Vendor::Eastmoney {
-            Some(
+        let _permit = match vendor {
+            Vendor::Eastmoney => Some(
                 self.eastmoney
                     .acquire()
                     .await
                     .expect("source owns semaphore"),
-            )
-        } else {
-            None
+            ),
+            Vendor::Hithink => Some(
+                self.hithink_sem
+                    .acquire()
+                    .await
+                    .expect("source owns semaphore"),
+            ),
+            _ => None,
         };
         if self
             .throttled
@@ -330,6 +436,139 @@ impl HttpSources {
         }
         fallback.ok_or(failure)
     }
+
+    /// 统一发送同花顺 GET 请求，校验响应信封 `code == 0` 并在 `code=4001` 时触发限流退避。
+    pub(crate) async fn hithink_get(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Value, SourceError> {
+        let Some(rt) = &self.hithink else {
+            return Err(SourceError::new(Vendor::Hithink, Failure::Missing));
+        };
+        let url = format!("{}{path}", rt.base_url);
+        let builder = rt
+            .http
+            .get(&url)
+            .header("X-api-key", &rt.api_key)
+            .header(header::ACCEPT, "application/json")
+            .query(query);
+        let body = self.get(Vendor::Hithink, builder).await?;
+        let payload = json_for(&body, Vendor::Hithink)?;
+        let code = payload
+            .get("code")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| SourceError::new(Vendor::Hithink, Failure::InvalidData))?;
+        match code {
+            0 => payload
+                .get("data")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .ok_or_else(|| SourceError::new(Vendor::Hithink, Failure::Missing)),
+            4001 => {
+                self.throttled
+                    .lock()
+                    .await
+                    .insert(Vendor::Hithink, Instant::now() + Duration::from_secs(60));
+                Err(SourceError {
+                    vendor: Vendor::Hithink,
+                    kind: Failure::RateLimited,
+                    http_status: Some(429),
+                })
+            }
+            3001 | 3002 | 3004 => Err(SourceError::new(Vendor::Hithink, Failure::Missing)),
+            1001..=1003 => Err(SourceError::new(Vendor::Hithink, Failure::InvalidData)),
+            _ => Err(SourceError::new(Vendor::Hithink, Failure::Unavailable)),
+        }
+    }
+
+    async fn hithink_daily(
+        &self,
+        symbol: &Instrument,
+        request: &DailyRequest,
+        calendar: &TradingCalendar,
+    ) -> Result<Window, SourceError> {
+        let end_date = request.end();
+        let lookback_days = ((request.limit as u64).saturating_mul(2) + 60).max(120);
+        // 官方历史窗口上限：个股 10 年，指数与 ETF 5 年（留 10 天安全余量避免跨闰年边界报 1003）。
+        let max_span_days = if symbol.kind() == Kind::Stock {
+            365 * 10 - 10
+        } else {
+            365 * 5 - 10
+        };
+        let floor_date = request
+            .today
+            .checked_sub_days(Days::new(max_span_days))
+            .unwrap_or(end_date);
+        let start_date = end_date
+            .checked_sub_days(Days::new(lookback_days))
+            .unwrap_or(floor_date)
+            .max(floor_date)
+            .min(end_date);
+        let start_ms = shanghai_day_millis(start_date, false)
+            .ok_or_else(|| SourceError::new(Vendor::Hithink, Failure::InvalidData))?;
+        let end_ms = shanghai_day_millis(end_date, true)
+            .ok_or_else(|| SourceError::new(Vendor::Hithink, Failure::InvalidData))?;
+        let thscode = symbol.thscode();
+        let data = match symbol.kind() {
+            Kind::Stock => {
+                let adjust = if request.mode == Mode::Qfq {
+                    "forward"
+                } else {
+                    "none"
+                };
+                self.hithink_get(
+                    "/api/a-share/prices/historical",
+                    &[
+                        ("thscode", thscode),
+                        ("interval", "1d".into()),
+                        ("start", start_ms.to_string()),
+                        ("end", end_ms.to_string()),
+                        ("adjust", adjust.into()),
+                    ],
+                )
+                .await?
+            }
+            Kind::Index => {
+                self.hithink_get(
+                    "/api/a-share-index/prices/historical",
+                    &[
+                        ("thscode", thscode),
+                        ("interval", "1d".into()),
+                        ("start", start_ms.to_string()),
+                        ("end", end_ms.to_string()),
+                    ],
+                )
+                .await?
+            }
+            Kind::Etf => {
+                self.hithink_get(
+                    "/api/fund/market/historical",
+                    &[
+                        ("thscode", thscode),
+                        ("interval", "1d".into()),
+                        ("start", start_ms.to_string()),
+                        ("end", end_ms.to_string()),
+                    ],
+                )
+                .await?
+            }
+        };
+        hithink_window(&data, symbol, request, calendar)
+            .map_err(|kind| SourceError::new(Vendor::Hithink, kind))
+    }
+}
+
+fn shanghai_day_millis(date: NaiveDate, end_of_day: bool) -> Option<i64> {
+    let time = if end_of_day {
+        NaiveTime::from_hms_milli_opt(23, 59, 59, 999)?
+    } else {
+        NaiveTime::from_hms_opt(0, 0, 0)?
+    };
+    date.and_time(time)
+        .and_local_timezone(FixedOffset::east_opt(8 * 3600)?)
+        .single()
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn priority(kind: Failure) -> u8 {
@@ -372,6 +611,10 @@ pub(crate) fn check_response(vendor: Vendor, status: u16, body: &[u8]) -> Result
 }
 
 impl Sources for HttpSources {
+    fn is_enabled(&self, vendor: Vendor) -> bool {
+        vendor != Vendor::Hithink || self.hithink.is_some()
+    }
+
     async fn quote(&self, vendor: Vendor, instrument: &Instrument) -> Result<Quote, SourceError> {
         let malformed = |kind| SourceError::new(vendor, kind);
         match vendor {
@@ -401,6 +644,27 @@ impl Sources for HttpSources {
                 );
                 let payload = self.get(vendor, request).await?;
                 sina_quote(&GB18030.decode(&payload).0, instrument).map_err(malformed)
+            }
+            Vendor::Hithink => {
+                let thscode = instrument.thscode();
+                let data = match instrument.kind() {
+                    Kind::Stock => {
+                        self.hithink_get("/api/a-share/prices/snapshot", &[("thscodes", thscode)])
+                            .await?
+                    }
+                    Kind::Index => {
+                        self.hithink_get(
+                            "/api/a-share-index/prices/snapshot",
+                            &[("thscodes", thscode)],
+                        )
+                        .await?
+                    }
+                    Kind::Etf => {
+                        self.hithink_get("/api/fund/market/snapshot", &[("thscode", thscode)])
+                            .await?
+                    }
+                };
+                hithink_quote(&data, instrument).map_err(malformed)
             }
             _ => Err(malformed(Failure::Missing)),
         }
@@ -494,6 +758,7 @@ impl Sources for HttpSources {
                 sohu_window(payload, instrument, &request, calendar).map_err(error)
             }
             Vendor::Cninfo => Err(error(Failure::Missing)),
+            Vendor::Hithink => self.hithink_daily(instrument, &request, calendar).await,
         }
     }
 }
@@ -674,6 +939,64 @@ fn sohu_window(
     )
 }
 
+fn hithink_window(
+    data: &Value,
+    symbol: &Instrument,
+    request: &DailyRequest,
+    calendar: &TradingCalendar,
+) -> Result<Window, Failure> {
+    if let Some(code) = data.get("thscode").and_then(Value::as_str)
+        && !code.trim().eq_ignore_ascii_case(&symbol.thscode())
+    {
+        return Err(Failure::IdentityMismatch);
+    }
+    if let Some(interval) = data.get("interval").and_then(Value::as_str)
+        && interval != "1d"
+    {
+        return Err(Failure::InvalidData);
+    }
+    let items = data
+        .get("item")
+        .and_then(Value::as_array)
+        .ok_or(Failure::InvalidData)?;
+    if items.is_empty() {
+        return Err(Failure::Missing);
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    for bar in items {
+        let obj = bar.as_object().ok_or(Failure::InvalidData)?;
+        let date_ms = obj
+            .get("date_ms")
+            .and_then(Value::as_i64)
+            .ok_or(Failure::InvalidData)?;
+        let date = shanghai_time(date_ms)
+            .ok_or(Failure::InvalidData)?
+            .date_naive()
+            .to_string();
+        rows.push(Value::Array(vec![
+            Value::String(date),
+            obj.get("open_price").cloned().unwrap_or(Value::Null),
+            obj.get("close_price").cloned().unwrap_or(Value::Null),
+            obj.get("high_price").cloned().unwrap_or(Value::Null),
+            obj.get("low_price").cloned().unwrap_or(Value::Null),
+            obj.get("volume").cloned().unwrap_or(Value::Null),
+        ]));
+    }
+    let divisor = if symbol.kind() == Kind::Index {
+        1.0
+    } else {
+        100.0
+    };
+    window_from_rows(
+        Value::Array(rows),
+        request,
+        calendar,
+        divisor,
+        false,
+        request.end(),
+    )
+}
+
 /// 整窗校验后才裁剪到指定末日；坏行、重复日期和节假日都不能进入候选。
 fn window_from_rows(
     rows: Value,
@@ -849,5 +1172,254 @@ mod tests {
             ["2026-12-11", "2026-12-14"]
         );
         assert_eq!(window.bars.last().unwrap().volume, Some(12.0));
+    }
+
+    #[test]
+    fn hithink_url_validation_and_mode_support_enforce_boundaries() {
+        assert_eq!(
+            validate_hithink_base_url("").unwrap(),
+            DEFAULT_HITHINK_BASE_URL
+        );
+        assert_eq!(
+            validate_hithink_base_url("https://fuyao.aicubes.cn/").unwrap(),
+            "https://fuyao.aicubes.cn"
+        );
+        assert!(validate_hithink_base_url("http://127.0.0.1:8787").is_ok());
+        assert!(validate_hithink_base_url("http://fuyao.aicubes.cn").is_err());
+        assert!(validate_hithink_base_url("https://fuyao.aicubes.cn?api_key=1").is_err());
+        assert!(validate_hithink_base_url("https://user:pass@fuyao.aicubes.cn").is_err());
+
+        let stock: Instrument = "SH600519".parse().unwrap();
+        let etf: Instrument = "SH510300".parse().unwrap();
+        let index: Instrument = "SH000001".parse().unwrap();
+        assert!(Vendor::Hithink.supports(&stock, Mode::Raw));
+        assert!(Vendor::Hithink.supports(&stock, Mode::Qfq));
+        assert!(!Vendor::Hithink.supports(&etf, Mode::Raw));
+        assert!(Vendor::Hithink.supports(&etf, Mode::Qfq));
+        assert!(Vendor::Hithink.supports(&index, Mode::Raw));
+        assert!(!Vendor::Hithink.supports(&index, Mode::Qfq));
+    }
+
+    fn spawn_mock_http_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn hithink_loopback_handles_quotes_daily_announcements_rate_limit_and_auth() {
+        let day1 = shanghai_day_millis(parse_date("2026-12-14").unwrap(), false).unwrap();
+        let day2 = shanghai_day_millis(parse_date("2026-12-15").unwrap(), false).unwrap();
+        let snap_ts = day2 + 15 * 3600 * 1000;
+        let responses = vec![
+            // 1. Stock snapshot (600519.SH)
+            (
+                200,
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "timestamp": snap_ts,
+                        "total": 1,
+                        "item": [{
+                            "thscode": "600519.SH",
+                            "ticker": "600519",
+                            "last_price": 1500.0,
+                            "prev_price": 1480.0,
+                            "open_price": 1485.0,
+                            "high_price": 1510.0,
+                            "low_price": 1480.0,
+                            "volume": 250000,
+                            "turnover": 375000000.0
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            // 2. Stock daily Raw (volume in shares -> /100 lots)
+            (
+                200,
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "timestamp": snap_ts,
+                        "item": [
+                            {"date_ms": day1, "open_price": 1470.0, "high_price": 1490.0, "low_price": 1465.0, "close_price": 1480.0, "volume": 200000, "turnover": 296000000.0},
+                            {"date_ms": day2, "open_price": 1485.0, "high_price": 1510.0, "low_price": 1480.0, "close_price": 1500.0, "volume": 250000, "turnover": 375000000.0}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            // 3. ETF daily Qfq (with thscode identity check)
+            (
+                200,
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "timestamp": snap_ts,
+                        "thscode": "510300.SH",
+                        "interval": "1d",
+                        "adjust": null,
+                        "item": [
+                            {"date_ms": day1, "open_price": 4.100, "high_price": 4.150, "low_price": 4.080, "close_price": 4.120, "volume": 5000000, "turnover": 20600000.0},
+                            {"date_ms": day2, "open_price": 4.120, "high_price": 4.180, "low_price": 4.110, "close_price": 4.160, "volume": 6000000, "turnover": 24960000.0}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            // 4. Stock announcements
+            (
+                200,
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "items": [{
+                            "seq": "60233885",
+                            "title": "贵州茅台：年度分红公告",
+                            "date": "2026-12-15",
+                            "pc_url": "https://news.10jqka.com.cn/field/sn/20261215/60233885.shtml"
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            // 5. Invalid key code=2003 -> Failure::Unavailable
+            (
+                200,
+                json!({"code": 2003, "message": "invalid api key", "data": null}).to_string(),
+            ),
+            // 6. Rate limited code=4001 -> Failure::RateLimited + local cooldown
+            (
+                200,
+                json!({"code": 4001, "message": "rate limit exceeded", "data": null}).to_string(),
+            ),
+        ];
+
+        let (base_url, handle) = spawn_mock_http_server(responses);
+        let sources = HttpSources::with_hithink(
+            Duration::from_secs(5),
+            Some(HithinkConfig {
+                base_url,
+                api_key: "ht-test-key-xyz".into(),
+                timeout: Duration::from_secs(5),
+            }),
+        )
+        .unwrap();
+        let calendar = TradingCalendar::default();
+        let stock: Instrument = "SH600519".parse().unwrap();
+        let etf: Instrument = "SH510300".parse().unwrap();
+
+        let q = sources.quote(Vendor::Hithink, &stock).await.unwrap();
+        assert_eq!(q.vendor, Vendor::Hithink);
+        assert_eq!(q.name, None);
+        assert_eq!(q.price, 1500.0);
+        assert_eq!(q.volume, Some(2500.0)); // 250000 股 -> 2500 手
+
+        let req_raw = DailyRequest {
+            mode: Mode::Raw,
+            limit: 2,
+            today: parse_date("2026-12-15").unwrap(),
+            through: None,
+        };
+        let raw_win = sources
+            .daily(Vendor::Hithink, &stock, req_raw, &calendar)
+            .await
+            .unwrap();
+        assert_eq!(raw_win.bars.len(), 2);
+        assert_eq!(raw_win.bars[1].close, 1500.0);
+        assert_eq!(raw_win.bars[1].volume, Some(2500.0));
+
+        // ETF Mode::Raw 必须被拒绝，Mode::Qfq 正常通过
+        let etf_raw_err = sources
+            .daily(
+                Vendor::Hithink,
+                &etf,
+                DailyRequest {
+                    mode: Mode::Raw,
+                    limit: 2,
+                    today: parse_date("2026-12-15").unwrap(),
+                    through: None,
+                },
+                &calendar,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(etf_raw_err.kind, Failure::Missing);
+
+        let etf_qfq = sources
+            .daily(
+                Vendor::Hithink,
+                &etf,
+                DailyRequest {
+                    mode: Mode::Qfq,
+                    limit: 2,
+                    today: parse_date("2026-12-15").unwrap(),
+                    through: None,
+                },
+                &calendar,
+            )
+            .await
+            .unwrap();
+        assert_eq!(etf_qfq.bars.len(), 2);
+        assert_eq!(etf_qfq.bars[1].volume, Some(60_000.0));
+
+        // Announcements via Collector
+        let collector = crate::Collector::new(sources, calendar.clone());
+        let anns = collector.announcements(&stock, 5).await.unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].title, "贵州茅台：年度分红公告");
+
+        // code=2003 -> Unavailable
+        let auth_err = collector
+            .sources
+            .quote(Vendor::Hithink, &stock)
+            .await
+            .unwrap_err();
+        assert_eq!(auth_err.kind, Failure::Unavailable);
+
+        // code=4001 -> RateLimited，随后立刻再请求命中本地冷却不再发包
+        let rl_err = collector
+            .sources
+            .quote(Vendor::Hithink, &stock)
+            .await
+            .unwrap_err();
+        assert_eq!(rl_err.kind, Failure::RateLimited);
+        let cached_rl = collector
+            .sources
+            .quote(Vendor::Hithink, &stock)
+            .await
+            .unwrap_err();
+        assert_eq!(cached_rl.kind, Failure::RateLimited);
+
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(seen.iter().all(|req| req.to_ascii_lowercase().contains("x-api-key: ht-test-key-xyz")));
+        assert!(seen[1].contains("adjust=none"));
+        assert!(seen[2].contains("/api/fund/market/historical"));
+        assert!(!seen[2].contains("adjust="));
     }
 }

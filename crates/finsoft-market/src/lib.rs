@@ -10,7 +10,7 @@ mod symbol;
 
 pub use extras::{
     Announcement, SectorRank, parse_cninfo_announcements, parse_cninfo_catalog,
-    parse_eastmoney_announcements, parse_tencent_sectors,
+    parse_eastmoney_announcements, parse_hithink_announcements, parse_tencent_sectors,
 };
 pub use collector::{
     AlignedPrices, Collector, FallbackObservation, History, Observation, Pause, Phase, SourceIssue,
@@ -21,6 +21,7 @@ pub use overview::{
 };
 pub use quote::{Quote, QuoteStatus, quote_observation_current};
 pub use sources::{
-    Failure, HttpSources, Mode, SourceError, Vendor, is_tencent_verification_url,
+    DEFAULT_HITHINK_BASE_URL, Failure, HithinkConfig, HttpSources, Mode, SourceError, Vendor,
+    is_loopback_http_url, is_tencent_verification_url, validate_hithink_base_url,
 };
 pub use symbol::{Instrument, InvalidInstrument, Market};

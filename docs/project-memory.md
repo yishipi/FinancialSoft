@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与后续接入计划
 
-> **最后更新**：2026-12-16（本地 Git 基线 `0a59d60`）  
+> **最后更新**：2026-12-16（同花顺 `Financial-API` 阶段 0~3 已落地并全量通过验证）  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
 ---
@@ -12,9 +12,9 @@
    - 前端支持本机访问（`LocalHttpTransport`）与局域网/手机远程访问（`RemoteHttpTransport`）。
 2. **Rust Workspace 模块分层（[Cargo.toml](../Cargo.toml)）**
    - `crates/finsoft-core`：纯数学与交易内核（零 IO：上海时区交易日历、涨跌停与费率、除权复原、3 套日线策略、单标回测、18-ETF 轮动回测、三阶段吊灯止盈止损、短线 8 模型、大盘/个股因子），通过 `scripts/export-golden-fixtures.js --check` 全部 6 组黄金夹具逐日逐笔对拍。
-   - `crates/finsoft-market`：**独立数据源源码包**（编译合入 `finsoft-server`，无额外进程间通信开销），负责采集腾讯/新浪/东财/搜狐/巨潮公告，完成双源交叉核验、历史改价争议标记与验证入口恢复。
+   - `crates/finsoft-market`：**独立数据源源码包**（编译合入 `finsoft-server`，无额外进程间通信开销），负责采集腾讯/新浪/东财/搜狐/巨潮公告以及**可选的同花顺官方 `Vendor::Hithink` REST 适配器**，完成双源交叉核验、历史改价争议标记与验证入口恢复。
    - `crates/finsoft-storage`：SQLite 兼容层（持仓/自选/信号/送达回执/Cron 计划/评分卡/影子与切换迁移；含 `migrate_retired_watchlist_strategies` 自动补齐旧库 `legacyStrategyMigrated` 列并将 6 套已归档旧策略切换为 `auto`）。
-   - `crates/finsoft-ai`：统一 OpenAI 兼容客户端、正向白名单脱敏（`NewsContextProvider` 扩展槽已预留）、每日盘后复盘原子归档与错误日志凭据脱敏。
+   - `crates/finsoft-ai`：统一 OpenAI 兼容客户端、正向白名单脱敏（`NewsContextProvider` 已落地 `HithinkNewsProvider`，默认禁用、开启 `hithink` 后拉取持仓公告与 A 股快讯）、每日盘后复盘原子归档与错误日志凭据脱敏（含 `X-api-key` 遮罩）。
    - `crates/finsoft-engine`：扫描与简报编排、轮动雷达、评分卡、5 通道通知（SMTP/Bark/WxPusher/PushPlus/Server酱）及调度器。
    - `apps/server`：`axum` HTTP 服务、静态 `public/` 托管、`/api/session` + `AuthThrottle` 指数退避、目录锁（Windows 命名管道 `\\.\pipe\finsoft-<sha256>` / 非 Windows `fs2`）与 `backup-cutover`/`verify-dir`/`rollback-prepare` 运维 CLI。
 3. **旧版链路保留状态**
@@ -46,7 +46,7 @@
 
 1. **已完成的验证基线**
    - 全仓 178 文件 Open Code Review 完成，7 项缺陷清零并补回归测试；
-   - `cargo test --workspace --locked` 全通（仅 2 项外部联网长测为 `ignored`）、`cargo clippy --workspace --all-targets --locked` 0 errors、黄金夹具 6/6 一致、`pytest` 90 passed、`npm test` 417 passed（8 项按需浏览器测试 skipped）、`rust-chrome-e2e.mjs` 通过。
+   - 同花顺 `Financial-API` 阶段 0~3 全部完成：`cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**（2 项为显式实网长测）、黄金夹具 **6/6** 一致、`pytest` **90 passed**、`npm test` **417 passed**（8 项按需浏览器测试 skipped）、`rust-chrome-e2e.mjs` **7 视图 0 报错**、`probe-hithink-api.mjs` 语法与空 Key 守卫校验通过，Release 版 `artifacts/rust-server-windows-x64` 已同步。
 2. **尚未完成的 M11 人工/交易日门禁**
    - **连续 5 个交易日「盘中 + 收盘」并行影子验收**：目前仅完成 `2026-12-15` 收盘窗（**`0/5` 完整日**）；
    - **真实生产凭据实网送达核验**：SMTP / Bark / WxPusher / PushPlus / Server酱 与真实 AI 接口待用生产凭据实网端到端验证；
@@ -58,51 +58,43 @@
 
 1. **InstaBox 实测结论（历史测速记录）**
    - 腾讯全线（批量报价、日 K、板块榜）极快（1.4–1.9s），新浪、搜狐、巨潮可用；东财 `push2/push2his` 仅主力资金与公告可用，广度与日 K 常超时/断连。
-2. **同花顺官方 `Hithink-Tech-Org/Financial-API` 评估结论**
-   - **优势**：官方 REST API（`X-api-key` 或 OAuth 鉴权）、CLI/Python SDK/MCP；支持 `adjust=forward`（前复权）与 `adjust=none`（不复权）、A 股与场内 ETF 快照/日线、指数/涨跌盘面/板块、公司公告、财经快讯、资金与龙虎榜；官方当前对个人研究无永久总次数上限。
-   - **风险约束**：① 存在按负载动态限流并直接拒绝请求的行为，且未来免费/限流政策存在变更可能；② **禁止单源运行**——仅靠一家会丧失“双源交叉核验”，单源漏除权或盘中错价将直接穿透至持仓风控与止损判断；③ 盘中时间戳粒度、涨跌停价、量比、沪深广度家数、主力净流入需真实 Key 实测确认。
-   - **架构落位**：推荐在 `crates/finsoft-market` 中采用**「同花顺 + 腾讯」双源极简组合**（或保留腾讯+新浪主干 + 接入同花顺作为补充核验源 + `finsoft-ai` 公告/快讯新闻源），在显著减少非官方网页反爬维护成本的同时，守住双源核验与防单点断流底线。
+2. **同花顺官方 `Hithink-Tech-Org/Financial-API` 官方契约核验结论（已对照上游 `docs/api/` 核实）**
+   - **Base URL 与鉴权**：`https://fuyao.aicubes.cn`，`GET` 请求携带 `X-api-key: <API_KEY>`；统一响应信封 `{ code, message, request_id, data }`，业务错误仍可能返回 HTTP 200，必须校验 `code == 0`（限流为 HTTP 429 或 `code=4001`，鉴权失败为 `2001/2003/2004`）。
+   - **关键能力边界（已在代码层硬编码守护）**：
+     1. **快照不返回中文名 `name`**：股票/ETF 实时报价仍以腾讯/东财/新浪为主以保留 ST/退市名称核验，同花顺报价仅作为无名称校验要求的指数回退源；
+     2. **ETF 历史日线仅提供前复权口径**（`/api/fund/market/historical` 无 `adjust` 参数且固定前复权，上限 5 年）：代码中明确限制 `Vendor::Hithink` 对 ETF **仅支持 `Mode::Qfq`**，严禁混入 `Mode::Raw`；
+     3. **资金流接口为端内专用**：`/api/a-share/capital-flow/*` 无法通过公开 API Key 调用，大盘主力净流入继续保留东财；
+     4. **成交量单位**：A 股与 ETF 返回单位为**股/份**（代码内 `/ 100.0` 折算为**手**与腾讯/东财/搜狐对齐），指数按手原值保留；
+     5. **严禁单源运行**：双源定稿核验门禁不变（启用同花顺时 A 股/指数可与腾讯构成独立双源；未配置 Key、限流或失效时自动无感回退腾讯+新浪/东财/搜狐/巨潮）。
 
 ---
 
-## 五、同花顺 `Financial-API` 接入计划
+## 五、同花顺 `Financial-API` 接入进度与剩余阶段
 
-### 阶段 0：账号申请与上游契约实测（不改主业务代码）
-- **目标**：验证真实 `API Key` 在本机与 N4120 网络下的可用性、字段完整性及限流阈值。
-- **操作**：
-  1. 注册并获取同花顺 `Financial-API` 的 `X-api-key`（或 OAuth 令牌）；
-  2. 编写一次性只读探测脚本（放暂存目录，不进生产账本），在 **盘中交易时段（09:30–11:30 / 13:00–14:57）** 与 **收盘后（15:10 后）** 实测 4 类接口：
-     - 个股 / ETF 实时快照（验证现价、昨收、开高低、涨跌停、成交量、量比、主力净流入、精确到秒/分的观测时间戳）；
-     - 历史日 K（验证 `adjust=none` 与 `adjust=forward` 覆盖至少 260–660 根、含最新定稿日与前复权因子一致性，对比腾讯同日数据）；
-     - 大盘指数 + 全市场涨跌家数（沪深广度）+ 板块榜；
-     - 公司公告 & 财经快讯（验证标题、日期与证券代码准确性）；
-  3. 连续抓取 18 只 ETF 雷达池 + 4 只自选 + 5 只核心指数一轮，记录总耗时与是否触发动态限流。
-- **准出门槛**：全部核心 wind/quote 字段与 `finsoft-market::Quote` / `DailyBar` 契约零缺失，单轮 429 率可控制在退避容忍范围内。
+### ✅ 阶段 0：只读实网探测脚本（已完成代码，待用户带真实 Key 运行）
+- **交付物**：[scripts/probe-hithink-api.mjs](../scripts/probe-hithink-api.mjs)（零依赖 Node ESM，严格只读，不触碰生产账本、不打印明文 Key）。
+- **用户实测命令**（在 PowerShell 中先设置个人 API Key，推荐盘中与 15:10 收盘后各跑一次）：
+  ```powershell
+  $env:HITHINK_FINANCE_API_KEY = "你的API_KEY"
+  node scripts/probe-hithink-api.mjs
+  ```
+- **覆盖探测**：个股/ETF/指数快照、个股不复权与前复权日线、ETF 前复权日线、指数日线、个股公告、A 股快讯（`tag_id=21103`），以及与腾讯源的价格偏差与成交量股/手倍数比对。
 
-### 阶段 1：配置管理与密钥安全接入（`crates/finsoft-engine` / `apps/server` / `crates/finsoft-ai`）
-- **目标**：安全持久化同花顺 API Key，不改变现有配置兼容性与脱敏规则。
-- **改动范围**：
-  - `crates/finsoft-engine/src/config.rs` & `apps/server/src/settings_api.rs` & `state_view.rs`：新增可选 `hithink: { enabled, baseUrl, apiKey, timeoutSeconds }` 配置段，执行端点绑定占位符还原与 `SECRET_MASK` 前端脱敏（变更 `baseUrl` 绝不继承旧 `apiKey`）；
-  - `crates/finsoft-ai/src/config.rs`：`sanitize_error_message` 同步识别并遮罩同花顺 `X-api-key` / Header 凭据，防止报错日志或复盘归档泄漏密钥；
-  - `public/views/settings.js`：增加可选的同花顺数据源开关与密钥表单项（保持零配置默认不阻塞旧链路）。
+### ✅ 阶段 1：配置管理、密钥安全与设置页（已完成并验证）
+- **Rust 配置与接口**：`crates/finsoft-engine/src/config.rs`（新增 `HithinkSettings`、`ConfigView.hithink` 脱敏视图、`active_hithink_config()`，不改变 `decisionSettingsKey`）；`apps/server/src/settings_api.rs`（HTTPS 强校验、仅允许本机回环 HTTP 测试、端点绑定 `restore_secret` 更换 `baseUrl` 拒复用旧 Key）；`crates/finsoft-ai/src/config.rs`（`sanitize_error_message` 同步遮罩 `X-api-key`）。
+- **前端与 Node 回退兼容**：`public/views/settings.js` 新增“同花顺金融数据 API（可选增强数据源）”配置卡片；`src/store.js` 与 `src/main.js` 同步补齐 `hithink` 脱敏与端点绑定保存，确保回退旧版 Node 不泄密、不丢配置。
 
-### 阶段 2：在 `crates/finsoft-market` 接入同花顺适配器（仅限于独立数据源包）
-- **目标**：新增 `Vendor::Hithink`（或对应命名），严守现有双源核验与并发/限流规范。
-- **改动范围**（全部局限在 `crates/finsoft-market`）：
-  1. `sources.rs`：扩展 `Vendor` 枚举与 `Vendor::supports`，实现 `HttpSources` 对同花顺 REST 接口的 `quote` 与 `daily(Raw/Qfq)` 请求（HTTPS-only、禁止自动重定向、响应体上限保护、429 冷却退避及 `Semaphore` 并发控制）；
-  2. `collector.rs` / `overview.rs`：接入同花顺快照、指数与（若实测完整）市场广度/资金流；保持 **双源定稿核验规则不变**（`Tencent` + `Hithink` 等独立两家一致才入库），并在 `Hithink` 被限流或 Key 未配置时自动回退至既有免费源；
-  3. `extras.rs`：接入同花顺公告到 `Collector::announcements`，优先或回退替代东财/巨潮。
-- **离线确定性测试**：用 Mock `Sources` 与回放样本验证身份错配拒收、时间戳过期拒收、429 降级不阻塞腾讯主源、单源除权争议仍被双源门禁拦截。
+### ✅ 阶段 2：`crates/finsoft-market` 同花顺适配器（已完成并验证）
+- **改动范围**：`symbol.rs`（`thscode()`）、`quote.rs`（`hithink_quote`）、`sources.rs`（`Vendor::Hithink`、`HithinkConfig`、`HttpSources::with_hithink`、独立 `redirect::Policy::none()` + HTTPS-only 客户端、4 并发 `Semaphore`、`code=4001`/HTTP 429 60s 退避冷却、5 年/10 年滚动窗口安全裁剪）、`collector.rs`（支持 `Tencent + Hithink` 双源确认与 ETF 仅 `Qfq` 路由、限流/失败自动回退免费源）、`extras.rs`（公告优先同花顺失败回退东财/巨潮）、`apps/server/src/lib.rs`（贯通 `make_collector` / `spawn_scheduler` / `run_scan_once`）。
+- **离线确定性测试**：新增回环 HTTP 测试覆盖快照、日线、ETF `Qfq`-only 守卫、公告、`code=2003` 鉴权失败、`code=4001` 限流冷却，以及 `collector` 双源配对与限流回退测试。
 
-### 阶段 3：打通 `finsoft-ai` 盘后复盘新闻上下文扩展（可选增值项）
-- **目标**：激活 [crates/finsoft-ai/src/payload.rs](../crates/finsoft-ai/src/payload.rs) 中已预留的 `NewsContextProvider` 扩展槽。
-- **改动范围**：
-  - 在 `finsoft-ai` / `apps/server/src/review_api.rs` 新增同花顺公告与财经快讯实现 `NewsContextProvider`，拉取自选持仓与大盘当日重要快讯；
-  - 所有文本严格经 `sanitize_news_context` 清洗（去 HTML、URL、控制字符与字节预算裁剪），并在 `includeExactAmounts=false` 时仍保持纯行情/新闻摘要边界不泄持仓敏感信息。
+### ✅ 阶段 3：`crates/finsoft-ai` 盘后复盘新闻上下文扩展（已完成并验证）
+- **改动范围**：新增 [crates/finsoft-ai/src/hithink_news.rs](../crates/finsoft-ai/src/hithink_news.rs) 实现 `HithinkNewsProvider`（优先拉取持仓 A 股近 3 日公告并转为 `CN.<MKT>.<CODE>` 标签，再补充 A 股快讯，所有文本经 `sanitize_news_context` 剥离 HTML/URL/Markdown 并控制在 20 条/2998 字以内；任意异常仅降级 `unavailable` 绝不阻断复盘），并接入 `apps/server/src/review_api.rs`。
+- **端到端验证**：`apps/server/tests/console.rs` 新增 `hithink_settings_secret_binding_and_daily_review_news_context` 覆盖设置保存脱敏、换端点拒复用旧 Key、禁止远程明文 HTTP 及复盘出站脱敏验证。
 
-### 阶段 4：精简冗余源与 N4120 上线验收（可逆切换）
-- **目标**：在影子副本验证稳定后决定是否裁剪东财/搜狐/巨潮，降低长期维护成本。
+### ⏳ 阶段 4：实网 3–5 日影子对比、精简冗余源与 N4120 上线验收（待实网 Key 验证后执行）
+- **目标**：在影子副本用真实 API Key 跑通 Stage 0 探测并稳定运行 **3–5 个交易日** 后，再决定是否精简东财/搜狐/巨潮冗余爬虫。
 - **执行步骤**：
-  1. 先保留全部源并跑 **至少 3–5 个交易日**「同花顺 + 腾讯」影子对比，确认无日 K 缺失、广度缺口或限流中断；
-  2. 若表现稳定，通过配置开关停用或按需移除东财/搜狐/巨潮中已冗余的网页爬虫（保留腾讯免 Key 源作为双源核验另一半与断网保底）；
-  3. 补满 M11 连续 5 个交易日盘中 + 收盘双窗口验收与真实通道送达核验后，部署至 N4120 小主机正式切库运行。
+  1. 用真实 `HITHINK_FINANCE_API_KEY` 执行 `node scripts/probe-hithink-api.mjs` 核验盘中/盘后字段与成交量倍数；
+  2. 在影子目录（`artifacts/rust-server-windows-x64/data-shadow`）的设置页启用同花顺 API，连续跑 **3–5 个交易日**「同花顺 + 腾讯」影子对比（同步推进 M11 的 5/5 交易日盘中+收盘双窗门禁）；
+  3. 表现稳定后再按需精简冗余源，完成实网推送凭据送达核验后部署至 N4120 正式切库运行。

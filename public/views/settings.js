@@ -5,6 +5,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   const s = state.data.settings;
   const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
   const dr = s.dailyReview || {};
+  const ht = s.hithink || {};
   state.settingsDirty = false;
   workspace.innerHTML = `
     <div class="page-heading sticky-heading">
@@ -199,6 +200,27 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       <section class="section col-span-all">
         <div class="section-header">
           <div>
+            <h2>同花顺金融数据 API（可选增强数据源）</h2>
+            <p>未启用或未填写 API Key 时自动沿用现有免费双源；启用后参与日线双源交叉核验、个股公告采集，并为每日 AI 盘后复盘提供脱敏快讯与持仓公告上下文</p>
+          </div>
+        </div>
+        <div class="section-body field-grid">
+          <label class="check full"><input name="hithink.enabled" type="checkbox" ${ht.enabled ? 'checked' : ''}> 启用同花顺官方 Financial-API（<code>fuyao.aicubes.cn</code>）</label>
+          <label class="full">API Base URL（强制 HTTPS）
+            <input name="hithink.baseUrl" value="${esc(ht.baseUrl || 'https://fuyao.aicubes.cn')}" placeholder="https://fuyao.aicubes.cn">
+          </label>
+          <label>API Key（通过 X-api-key 请求头发送，更换地址须重填）
+            <input name="hithink.apiKey" type="password" value="${esc(ht.apiKey || '')}" placeholder="在同花顺开放平台申请的 API Key">
+          </label>
+          <label>超时（秒，5~30）
+            <input name="hithink.timeoutSeconds" type="number" min="5" max="30" value="${ht.timeoutSeconds ?? 10}">
+          </label>
+        </div>
+      </section>
+
+      <section class="section col-span-all">
+        <div class="section-header">
+          <div>
             <h2>AI 盘后复盘（本地归档）</h2>
             <p>使用上方的 OpenAI 兼容接口生成复盘。报告保存在本机。</p>
           </div>
@@ -306,6 +328,12 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       timeoutSeconds: Number(form.elements['dailyReview.timeoutSeconds'].value),
       includeExactAmounts: !form.elements['dailyReview.hideExactAmounts'].checked,
       autoPush: form.elements['dailyReview.autoPush'].checked
+    },
+    hithink: {
+      enabled: form.elements['hithink.enabled'].checked,
+      baseUrl: form.elements['hithink.baseUrl'].value.trim(),
+      apiKey: form.elements['hithink.apiKey'].value.trim(),
+      timeoutSeconds: Number(form.elements['hithink.timeoutSeconds'].value)
     }
   });
 

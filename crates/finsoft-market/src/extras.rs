@@ -63,7 +63,7 @@ impl Collector {
         parse_tencent_sectors(&json_for(&body, vendor)?).map_err(|kind| SourceError::new(vendor, kind))
     }
 
-    /// 采集个股近期公告：优先东方财富，失败且为沪深个股时回退巨潮官方公告。
+    /// 采集个股近期公告：启用同花顺时优先官方公告接口，失败回退东方财富与巨潮官方公告。
     pub async fn announcements(
         &self,
         symbol: &Instrument,
@@ -73,6 +73,11 @@ impl Collector {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 20);
+        if self.sources.is_hithink_enabled()
+            && let Ok(items) = self.hithink_announcements(symbol, limit).await
+        {
+            return Ok(items);
+        }
         match self.eastmoney_announcements(symbol, limit).await {
             Ok(items) => Ok(items),
             Err(primary_err) if matches!(symbol.market(), Market::SH | Market::SZ) => {
@@ -82,6 +87,27 @@ impl Collector {
             }
             Err(primary_err) => Err(primary_err),
         }
+    }
+
+    async fn hithink_announcements(
+        &self,
+        symbol: &Instrument,
+        limit: usize,
+    ) -> Result<Vec<Announcement>, SourceError> {
+        let data = self
+            .sources
+            .hithink_get(
+                "/api/news/notice/list",
+                &[
+                    ("thscode", symbol.thscode()),
+                    ("ctime", "0".into()),
+                    ("limit", limit.to_string()),
+                    ("classify", "all".into()),
+                ],
+            )
+            .await?;
+        parse_hithink_announcements(&data, limit)
+            .map_err(|kind| SourceError::new(Vendor::Hithink, kind))
     }
 
     async fn eastmoney_announcements(
@@ -264,6 +290,54 @@ pub fn parse_eastmoney_announcements(
                 symbol.code()
             )
         };
+        items.push(Announcement {
+            date,
+            title: title.to_owned(),
+            url,
+        });
+    }
+    Ok(items)
+}
+
+/// 解析同花顺个股公告列表响应（已解包的 `data` 对象）。
+pub fn parse_hithink_announcements(
+    data: &Value,
+    limit: usize,
+) -> Result<Vec<Announcement>, Failure> {
+    let list = data
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(Failure::InvalidData)?;
+    let mut items = Vec::new();
+    for entry in list.iter().take(limit) {
+        let Some(obj) = entry.as_object() else {
+            return Err(Failure::InvalidData);
+        };
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let Some(raw_date) = obj
+            .get("date")
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(..10))
+        else {
+            continue;
+        };
+        let date = raw_date
+            .parse::<NaiveDate>()
+            .map_err(|_| Failure::InvalidData)?;
+        let url = obj
+            .get("pc_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .unwrap_or("")
+            .to_owned();
         items.push(Announcement {
             date,
             title: title.to_owned(),

@@ -19,8 +19,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HISTORY_SOURCES: [Vendor; 4] = [
+const HISTORY_SOURCES: [Vendor; 5] = [
     Vendor::Tencent,
+    Vendor::Hithink,
     Vendor::Sina,
     Vendor::Eastmoney,
     Vendor::Sohu,
@@ -325,24 +326,67 @@ async fn observe_with(
         {
             fetch_quote(sources, Vendor::Sina, &symbol, &mut quotes, &mut issues).await;
         }
+        // 同花顺快照不含中文简称，仅在无名称校验要求的指数标的作为报价回退源。
+        if symbol.kind() == Kind::Index
+            && sources.is_enabled(Vendor::Hithink)
+            && !quotes
+                .iter()
+                .any(|quote| quote.status(now(), calendar) == QuoteStatus::Current)
+        {
+            fetch_quote(sources, Vendor::Hithink, &symbol, &mut quotes, &mut issues).await;
+        }
     }
     let (mut raw, mut adjusted) = (Vec::new(), Vec::new());
     for vendor in HISTORY_SOURCES {
+        if !sources.is_enabled(vendor) {
+            continue;
+        }
         let needed = symbol.kind() != Kind::Index;
-        let load_raw = fetch_window(
-            sources,
-            calendar,
-            vendor,
-            &symbol,
-            Mode::Raw,
-            today,
-            through,
-            limit,
-        );
-        if needed && vendor.supports(&symbol, Mode::Qfq) {
-            let (r, q) = tokio::join!(
-                load_raw,
-                fetch_window(
+        let supports_raw = vendor.supports(&symbol, Mode::Raw);
+        let supports_qfq = needed && vendor.supports(&symbol, Mode::Qfq);
+        match (supports_raw, supports_qfq) {
+            (true, true) => {
+                let (r, q) = tokio::join!(
+                    fetch_window(
+                        sources,
+                        calendar,
+                        vendor,
+                        &symbol,
+                        Mode::Raw,
+                        today,
+                        through,
+                        limit,
+                    ),
+                    fetch_window(
+                        sources,
+                        calendar,
+                        vendor,
+                        &symbol,
+                        Mode::Qfq,
+                        today,
+                        through,
+                        limit,
+                    )
+                );
+                record_window(r, vendor, &mut raw, &mut issues, "daily_raw");
+                record_window(q, vendor, &mut adjusted, &mut issues, "daily_qfq");
+            }
+            (true, false) => {
+                let r = fetch_window(
+                    sources,
+                    calendar,
+                    vendor,
+                    &symbol,
+                    Mode::Raw,
+                    today,
+                    through,
+                    limit,
+                )
+                .await;
+                record_window(r, vendor, &mut raw, &mut issues, "daily_raw");
+            }
+            (false, true) => {
+                let q = fetch_window(
                     sources,
                     calendar,
                     vendor,
@@ -350,13 +394,12 @@ async fn observe_with(
                     Mode::Qfq,
                     today,
                     through,
-                    limit
+                    limit,
                 )
-            );
-            record_window(r, vendor, &mut raw, &mut issues, "daily_raw");
-            record_window(q, vendor, &mut adjusted, &mut issues, "daily_qfq");
-        } else if vendor.supports(&symbol, Mode::Raw) {
-            record_window(load_raw.await, vendor, &mut raw, &mut issues, "daily_raw");
+                .await;
+                record_window(q, vendor, &mut adjusted, &mut issues, "daily_qfq");
+            }
+            (false, false) => {}
         }
         if pair_history(
             &raw,
@@ -408,8 +451,10 @@ async fn observe_with(
             )
         })
     {
-        for vendor in [Vendor::Eastmoney, Vendor::Sina] {
+        for vendor in [Vendor::Eastmoney, Vendor::Sina, Vendor::Hithink] {
             if (vendor == Vendor::Sina && symbol.market() == crate::Market::BJ)
+                || (vendor == Vendor::Hithink
+                    && (symbol.kind() != Kind::Index || !sources.is_enabled(Vendor::Hithink)))
                 || quotes.iter().any(|q| q.vendor == vendor)
                 || issues
                     .iter()
@@ -1089,10 +1134,19 @@ mod tests {
     struct Replay<'a> {
         quotes: BTreeMap<Vendor, Result<Quote, Failure>>,
         bars: BTreeMap<(Vendor, bool), Vec<DailyBar>>,
+        bar_errors: BTreeMap<(Vendor, bool), Failure>,
         advance: Option<(&'a Cell<i64>, i64)>,
     }
 
     impl Sources for Replay<'_> {
+        fn is_enabled(&self, vendor: Vendor) -> bool {
+            vendor != Vendor::Hithink
+                || self.quotes.contains_key(&Vendor::Hithink)
+                || self.bars.contains_key(&(Vendor::Hithink, false))
+                || self.bars.contains_key(&(Vendor::Hithink, true))
+                || self.bar_errors.contains_key(&(Vendor::Hithink, false))
+                || self.bar_errors.contains_key(&(Vendor::Hithink, true))
+        }
         async fn quote(&self, vendor: Vendor, _: &Instrument) -> Result<Quote, SourceError> {
             self.quotes
                 .get(&vendor)
@@ -1109,6 +1163,9 @@ mod tests {
         ) -> Result<Window, SourceError> {
             if let Some((clock, later)) = self.advance {
                 clock.set(later);
+            }
+            if let Some(&err) = self.bar_errors.get(&(vendor, request.mode == Mode::Qfq)) {
+                return Err(SourceError::new(vendor, err));
             }
             let bars = self
                 .bars
@@ -1454,5 +1511,77 @@ mod tests {
             .unwrap();
         assert!(!rejected.archive_limited);
         assert!(rejected.observation.history.is_none());
+    }
+
+    #[tokio::test]
+    async fn hithink_pairs_with_tencent_and_degrades_gracefully_on_rate_limit() {
+        let rows = vec![daily("2026-12-14", 10.0), daily("2026-12-15", 10.2)];
+        let now = || at("2026-12-15", "15:10:00");
+        let calendar = TradingCalendar::default();
+
+        // 1. 腾讯 + 同花顺双源独立确认（无需新浪/东财）
+        let mut replay = Replay::default();
+        with_history(&mut replay, rows.clone(), Vendor::Tencent);
+        with_history(&mut replay, rows.clone(), Vendor::Hithink);
+        replay.quotes.insert(
+            Vendor::Tencent,
+            Ok(quote(Vendor::Tencent, "15:00:00", 10.2, 10.0)),
+        );
+        let ok = observe_with(&replay, &calendar, stock(), 2, now, None)
+            .await
+            .unwrap();
+        assert_eq!(ok.pause, None);
+        assert_eq!(
+            ok.history.as_ref().unwrap().final_proof,
+            [Vendor::Tencent, Vendor::Hithink]
+        );
+
+        // 2. 同花顺限流时自动回退腾讯 + 新浪，不阻断扫盘
+        let mut fallback = Replay::default();
+        with_history(&mut fallback, rows.clone(), Vendor::Tencent);
+        fallback
+            .bar_errors
+            .insert((Vendor::Hithink, false), Failure::RateLimited);
+        fallback
+            .bar_errors
+            .insert((Vendor::Hithink, true), Failure::RateLimited);
+        fallback.bars.insert((Vendor::Sina, false), rows);
+        fallback.quotes.insert(
+            Vendor::Tencent,
+            Ok(quote(Vendor::Tencent, "15:00:00", 10.2, 10.0)),
+        );
+        let recovered = observe_with(&fallback, &calendar, stock(), 2, now, None)
+            .await
+            .unwrap();
+        assert_eq!(recovered.pause, None);
+        assert_eq!(
+            recovered.history.as_ref().unwrap().final_proof,
+            [Vendor::Tencent, Vendor::Sina]
+        );
+
+        // 3. ETF 仅使用同花顺 Qfq（不污染 Raw），仍需腾讯 + 新浪双源确认 Raw
+        let etf: Instrument = "SH510300".parse().unwrap();
+        let etf_rows = vec![daily("2026-12-14", 4.10), daily("2026-12-15", 4.12)];
+        let mut etf_quote = quote(Vendor::Tencent, "15:00:00", 4.12, 4.10);
+        etf_quote.instrument = etf.clone();
+        etf_quote.name = Some("沪深300ETF".into());
+        let mut etf_replay = Replay::default();
+        etf_replay
+            .bars
+            .insert((Vendor::Tencent, false), etf_rows.clone());
+        etf_replay
+            .bars
+            .insert((Vendor::Hithink, true), etf_rows.clone());
+        etf_replay
+            .bars
+            .insert((Vendor::Sina, false), etf_rows);
+        etf_replay.quotes.insert(Vendor::Tencent, Ok(etf_quote));
+        let etf_obs = observe_with(&etf_replay, &calendar, etf, 2, now, None)
+            .await
+            .unwrap();
+        assert_eq!(etf_obs.pause, None);
+        let etf_hist = etf_obs.history.unwrap();
+        assert_eq!(etf_hist.final_proof, [Vendor::Tencent, Vendor::Sina]);
+        assert_eq!(etf_hist.adjusted_vendor, Vendor::Hithink);
     }
 }

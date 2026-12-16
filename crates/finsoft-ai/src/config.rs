@@ -184,9 +184,54 @@ pub fn sanitize_error_message(message: &str, api_key: &str) -> String {
         message.to_owned()
     };
     text = redact_bearer(&text);
+    text = redact_header_secrets(&text);
     text = redact_query_secrets(&text);
     text = redact_prefixed_keys(&text);
     text
+}
+
+fn redact_header_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if boundary
+            && i + 10 <= bytes.len()
+            && bytes[i..i + 9].eq_ignore_ascii_case(b"x-api-key")
+            && matches!(bytes[i + 9], b':' | b'=')
+        {
+            out.push_str(&input[i..i + 10]);
+            i += 10;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'"' | b'\'' | b',' | b';')
+                {
+                    i += 1;
+                }
+            }
+            out.push_str("[REDACTED]");
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn redact_bearer(input: &str) -> String {
@@ -341,9 +386,10 @@ mod tests {
 
     #[test]
     fn sanitize_error_redacts_bearer_query_and_known_key_formats() {
-        let raw = "HTTP 401 Authorization: Bearer sk-abc123456789 failed at https://api.example.com?key=AIzaSyA1234567890&token=secret99 with raw=my-custom-key";
+        let raw = "HTTP 401 Authorization: Bearer sk-abc123456789 X-api-key: ht-secret-token-99 failed at https://api.example.com?key=AIzaSyA1234567890&token=secret99 with raw=my-custom-key";
         let cleaned = sanitize_error_message(raw, "my-custom-key");
         assert!(!cleaned.contains("sk-abc123456789"));
+        assert!(!cleaned.contains("ht-secret-token-99"));
         assert!(!cleaned.contains("AIzaSyA1234567890"));
         assert!(!cleaned.contains("secret99"));
         assert!(!cleaned.contains("my-custom-key"));

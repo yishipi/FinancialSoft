@@ -1563,3 +1563,263 @@ async fn ocr_fixes_enforce_session_exchange_persist_review_push_and_summary_cont
     bark_task.abort();
     app.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn hithink_settings_secret_binding_and_daily_review_news_context() {
+    use chrono::DateTime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("node-source");
+    let _ = node("seed", &source);
+    let shadow = temp.path().join("shadow");
+    prepare_shadow(&source, &shadow).unwrap();
+
+    let app = ShadowConsole::start(&shadow, 0).await.unwrap();
+    let origin = app.origin().to_owned();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let tok = launch_token(&app);
+    let session = post(
+        &client,
+        &origin,
+        "/api/session",
+        None,
+        &json!({"token": tok}).to_string(),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Mock Hithink 新闻与公告服务 + Mock OpenAI 复盘服务
+    let flash_ts = DateTime::parse_from_rfc3339("2026-12-15T14:30:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let ht_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ht_addr = ht_listener.local_addr().unwrap();
+    let ht_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ht_seen_bg = ht_seen.clone();
+    let ht_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = ht_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if req.contains("/api/news/notice/list") {
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "items": [{
+                            "seq": "60233885",
+                            "title": "平安银行：季度经营情况公告 https://evil.example/a",
+                            "date": "2026-12-15",
+                            "pc_url": "https://news.10jqka.com.cn/field/sn/20261215/60233885.shtml"
+                        }]
+                    }
+                })
+                .to_string()
+            } else {
+                json!({
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "items": [{
+                            "id": "5833519",
+                            "seq": "682579071",
+                            "title": "A股盘后流动性观察",
+                            "summary": "两市成交平稳 <b>无标签残留</b>",
+                            "create_time_ms": flash_ts
+                        }]
+                    }
+                })
+                .to_string()
+            };
+            ht_seen_bg.lock().unwrap().push(req);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    let ai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = ai_listener.local_addr().unwrap();
+    let ai_task = tokio::spawn(async move {
+        let (mut stream, _) = ai_listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if expected_total.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&raw[..pos]);
+                let cl = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + cl);
+            }
+            if expected_total.is_some_and(|total| raw.len() >= total) {
+                break;
+            }
+        }
+        let captured = String::from_utf8_lossy(&raw).into_owned();
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({
+                        "title": "含同花顺新闻上下文盘后复盘",
+                        "brief": "结合同花顺公告与快讯完成复盘。",
+                        "markdown": "# 含同花顺新闻上下文盘后复盘\n\n已完成归档。"
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        captured
+    });
+
+    // 2. 拒绝非回环明文 http://
+    let bad_http = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "hithink": {
+                "enabled": true,
+                "baseUrl": "http://fuyao.aicubes.cn",
+                "apiKey": "ht-real-secret-999"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(bad_http.status(), 400);
+
+    // 3. 保存有效同花顺配置 + 回环 LLM 配置，检查响应脱敏
+    let saved_res = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "hithink": {
+                "enabled": true,
+                "baseUrl": format!("http://{ht_addr}/"),
+                "apiKey": "ht-real-secret-999",
+                "timeoutSeconds": 8
+            },
+            "llm": {
+                "enabled": true,
+                "baseUrl": format!("http://{ai_addr}/v1"),
+                "apiKey": "sk-mock-review-key",
+                "model": "mock-model"
+            },
+            "dailyReview": {
+                "enabled": true,
+                "includeExactAmounts": false,
+                "autoPush": false
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(saved_res.status(), 200);
+    let saved_json: Value = saved_res.json().await.unwrap();
+    assert_eq!(saved_json["hithink"]["enabled"], true);
+    assert_eq!(saved_json["hithink"]["apiKey"], "********");
+    assert_eq!(saved_json["hithink"]["hasKey"], true);
+    assert_eq!(saved_json["hithink"]["timeoutSeconds"], 8);
+
+    // 4. 端点绑定密钥校验：同地址带掩码允许保存，更换地址带掩码必须拒绝
+    let same_endpoint = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "hithink": {
+                "enabled": true,
+                "baseUrl": format!("http://{ht_addr}"),
+                "apiKey": "********",
+                "timeoutSeconds": 9
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(same_endpoint.status(), 200);
+
+    let changed_endpoint = post(
+        &client,
+        &origin,
+        "/api/settings/save",
+        Some(&session),
+        &json!({
+            "hithink": {
+                "enabled": true,
+                "baseUrl": "https://evil.example.com",
+                "apiKey": "********"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(changed_endpoint.status(), 400);
+
+    // 5. 触发每日盘后复盘，验证同花顺持仓公告 + A 股快讯脱敏进入出站载荷，且不泄露 Key/URL/HTML
+    let run_res = post(
+        &client,
+        &origin,
+        "/api/review/daily/run",
+        Some(&session),
+        r#"{"date":"2026-12-15","force":true,"push":false}"#,
+    )
+    .await;
+    assert_eq!(run_res.status(), 200);
+
+    let ai_req = ai_task.await.unwrap();
+    ht_task.abort();
+    let ht_reqs = ht_seen.lock().unwrap().clone();
+    assert!(!ht_reqs.is_empty());
+    assert!(
+        ht_reqs
+            .iter()
+            .all(|r| r.to_ascii_lowercase().contains("x-api-key: ht-real-secret-999"))
+    );
+    assert!(ai_req.contains("hithink"));
+    assert!(ai_req.contains("A股盘后流动性观察"));
+    assert!(!ai_req.contains("ht-real-secret-999"));
+    assert!(!ai_req.contains("https://evil.example"));
+    assert!(!ai_req.contains("<b>"));
+
+    app.close().await.unwrap();
+}

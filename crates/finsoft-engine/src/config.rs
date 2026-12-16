@@ -10,9 +10,31 @@ use finsoft_ai::{
     DailyReviewSettings, LlmSettings, SECRET_MASK, is_daily_review_ai_configured,
 };
 use finsoft_core::{calendar::TradingCalendar, costs::TradingCosts};
-use serde::Serialize;
+use finsoft_market::{DEFAULT_HITHINK_BASE_URL, HithinkConfig, validate_hithink_base_url};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt, path::Path};
+use std::{fmt, path::Path, time::Duration};
+
+/// 同花顺金融数据开放平台（可选增强数据源）配置，默认禁用。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HithinkSettings {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub timeout_seconds: u32,
+}
+
+impl Default for HithinkSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: DEFAULT_HITHINK_BASE_URL.into(),
+            api_key: String::new(),
+            timeout_seconds: 10,
+        }
+    }
+}
 
 /// 兼容现有 config.json，保留交易配置与推送凭据的读取边界。
 #[derive(Clone)]
@@ -26,6 +48,7 @@ pub struct Config {
     push: PushSettings,
     llm: LlmSettings,
     daily_review: DailyReviewSettings,
+    hithink: HithinkSettings,
     exit_alerts: ExitAlertPolicy,
 }
 
@@ -48,6 +71,7 @@ pub struct ConfigView {
     enabled_channels: Vec<&'static str>,
     llm: Value,
     daily_review: Value,
+    hithink: Value,
 }
 
 #[derive(Debug)]
@@ -163,6 +187,7 @@ impl Config {
         };
         let llm = read_llm(&raw["llm"])?;
         let daily_review = read_daily_review(&raw["dailyReview"])?;
+        let hithink = read_hithink(&raw["hithink"])?;
         let ai_configured = is_daily_review_ai_configured(&llm, &daily_review);
         let llm_view = json!({
             "enabled": llm.enabled,
@@ -182,6 +207,13 @@ impl Config {
             "autoPush": daily_review.auto_push,
             "aiConfigured": ai_configured,
         });
+        let hithink_view = json!({
+            "enabled": hithink.enabled,
+            "baseUrl": hithink.base_url,
+            "apiKey": if hithink.api_key.is_empty() { "" } else { SECRET_MASK },
+            "hasKey": !hithink.api_key.is_empty(),
+            "timeoutSeconds": hithink.timeout_seconds,
+        });
         let view = ConfigView {
             market_mode: effective,
             configured_market_mode: configured,
@@ -198,6 +230,7 @@ impl Config {
             enabled_channels,
             llm: llm_view,
             daily_review: daily_review_view,
+            hithink: hithink_view,
         };
         Ok(Self {
             view,
@@ -209,6 +242,7 @@ impl Config {
             push,
             llm,
             daily_review,
+            hithink,
             exit_alerts,
         })
     }
@@ -249,6 +283,23 @@ impl Config {
 
     pub fn daily_review_settings(&self) -> &DailyReviewSettings {
         &self.daily_review
+    }
+
+    pub fn hithink_settings(&self) -> &HithinkSettings {
+        &self.hithink
+    }
+
+    /// 仅在显式启用、非空 Key 且通过 HTTPS/回环地址校验时返回运行时同花顺配置。
+    pub fn active_hithink_config(&self) -> Option<HithinkConfig> {
+        if !self.hithink.enabled || self.hithink.api_key.trim().is_empty() {
+            return None;
+        }
+        let base_url = validate_hithink_base_url(&self.hithink.base_url).ok()?;
+        Some(HithinkConfig {
+            base_url,
+            api_key: self.hithink.api_key.clone(),
+            timeout: Duration::from_secs(u64::from(self.hithink.timeout_seconds.clamp(5, 30))),
+        })
     }
 
     pub fn smtp_settings(&self) -> &SmtpSettings {
@@ -395,6 +446,29 @@ fn read_daily_review(raw: &Value) -> Result<DailyReviewSettings, InvalidConfig> 
     }
     if let Some(v) = obj.get("autoPush") {
         out.auto_push = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    Ok(out)
+}
+
+fn read_hithink(raw: &Value) -> Result<HithinkSettings, InvalidConfig> {
+    let mut out = HithinkSettings::default();
+    let Some(obj) = raw.as_object() else {
+        return Ok(out);
+    };
+    if let Some(v) = obj.get("enabled") {
+        out.enabled = v.as_bool().ok_or(InvalidConfig)?;
+    }
+    if let Some(v) = obj.get("baseUrl").and_then(Value::as_str) {
+        let trimmed = v.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            out.base_url = trimmed.to_owned();
+        }
+    }
+    if let Some(v) = obj.get("apiKey").and_then(Value::as_str) {
+        out.api_key = v.trim().to_owned();
+    }
+    if let Some(v) = obj.get("timeoutSeconds") {
+        out.timeout_seconds = optional_count(v, out.timeout_seconds).clamp(5, 30);
     }
     Ok(out)
 }

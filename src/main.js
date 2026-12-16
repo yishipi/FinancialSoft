@@ -18,7 +18,7 @@ import { MarketGatewayManager } from './market/gatewayManager.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
 import { prepareDailyReplay } from './market/replay.js';
 import { SandboxMarketCollector } from './marketData.js';
-import { httpEndpoint, NOTIFICATION_CHANNELS, restoreNotificationConfig, restoreNotificationSecret } from './notificationChannels.js';
+import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret, SECRET_MASK } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
 import { MarketScanner } from './scanner.js';
@@ -997,6 +997,27 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
           timeoutSeconds: readInteger(dr.timeoutSeconds ?? current.dailyReview.timeoutSeconds, '复盘超时秒数', 30, 300),
           includeExactAmounts: (dr.includeExactAmounts ?? current.dailyReview.includeExactAmounts) === true,
           autoPush: (dr.autoPush ?? current.dailyReview.autoPush) !== false
+        };
+      }
+
+      if (input.hithink != null) {
+        const ht = record(input.hithink, '同花顺 API 配置');
+        const oldBase = (current.hithink?.baseUrl || 'https://fuyao.aicubes.cn').trim().replace(/\/+$/, '');
+        const rawBase = text(ht.baseUrl ?? oldBase, '同花顺 API 地址', { optional: true, max: 300 }).replace(/\/+$/, '') || 'https://fuyao.aicubes.cn';
+        const parsedBase = URL.parse(httpEndpoint(rawBase, '同花顺 API 地址'));
+        const loopback = parsedBase && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(parsedBase.hostname);
+        if (!parsedBase || parsedBase.search || parsedBase.hash || (parsedBase.protocol !== 'https:' && !loopback)) {
+          throw new AppError('同花顺 API 地址须为 HTTPS 地址且不能包含查询参数或片段');
+        }
+        const rawKey = Object.hasOwn(ht, 'apiKey')
+          ? text(ht.apiKey ?? '', '同花顺 API Key', { optional: true, max: 200 })
+          : (current.hithink?.apiKey && rawBase === oldBase ? SECRET_MASK : '');
+        const apiKey = restoreBoundSecret(rawKey, { baseUrl: oldBase, apiKey: current.hithink?.apiKey || '' }, { baseUrl: rawBase }, 'apiKey', ['baseUrl']);
+        patch.hithink = {
+          enabled: Boolean(ht.enabled ?? current.hithink?.enabled),
+          baseUrl: rawBase,
+          apiKey,
+          timeoutSeconds: readInteger(ht.timeoutSeconds ?? current.hithink?.timeoutSeconds ?? 10, '同花顺 API 超时秒数', 5, 30)
         };
       }
 

@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod client;
 pub mod config;
+pub mod hithink_news;
 pub mod payload;
 
 pub use archive::{
@@ -19,6 +20,7 @@ pub use config::{
     is_daily_review_ai_configured, resolve_ai_endpoint_config, review_schedule_minutes,
     sanitize_error_message,
 };
+pub use hithink_news::HithinkNewsProvider;
 pub use payload::{
     DisabledNewsProvider, NewsContext, NewsContextItem, NewsContextProvider,
     build_outbound_review_payload, sanitize_news_context,

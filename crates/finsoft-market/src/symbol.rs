@@ -122,6 +122,9 @@ impl Instrument {
     pub fn secid(&self) -> String {
         format!("{}.{}", self.market.eastmoney_id(), self.code)
     }
+    pub fn thscode(&self) -> String {
+        format!("{}.{}", self.code, self.market.name())
+    }
 
     /// 自选交易资格允许沪深北股票与沪深 ETF，并以最新简称排除 ST 及退市股票。
     pub fn tradable_as(&self, kind: Kind, name: &str) -> bool {

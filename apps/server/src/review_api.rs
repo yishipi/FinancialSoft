@@ -3,10 +3,10 @@
 use crate::session::token;
 use chrono::{DateTime, SecondsFormat};
 use finsoft_ai::{
-    AiClient, DisabledNewsProvider, NewsContextProvider, is_daily_review_ai_configured,
-    list_review_dates, publish_review_atomic, read_review_record, resolve_ai_endpoint_config,
-    sanitize_error_message, should_trigger_scheduled_review, update_review_meta_atomic,
-    write_attempt_atomic,
+    AiClient, DisabledNewsProvider, HithinkNewsProvider, NewsContextProvider,
+    is_daily_review_ai_configured, list_review_dates, publish_review_atomic, read_review_record,
+    resolve_ai_endpoint_config, sanitize_error_message, should_trigger_scheduled_review,
+    update_review_meta_atomic, write_attempt_atomic,
 };
 use finsoft_core::calendar::shanghai_time;
 use finsoft_engine::{config::Config, push::DailyReviewPushOutcome};
@@ -147,7 +147,7 @@ pub(crate) async fn run_daily_review(
         }));
     }
 
-    let snapshot = build_snapshot_from_ledger(ledger_path, &review_date, now_ms)
+    let snapshot = build_snapshot_from_ledger(ledger_path, cfg, &review_date, now_ms)
         .await
         .map_err(|msg| (500, "internal", msg))?;
     let previous_md = if dr.include_exact_amounts {
@@ -411,6 +411,7 @@ fn persist_push_meta(
 
 async fn build_snapshot_from_ledger(
     ledger_path: &Path,
+    cfg: &Config,
     review_date: &str,
     now_ms: i64,
 ) -> Result<Value, String> {
@@ -419,18 +420,48 @@ async fn build_snapshot_from_ledger(
         .await
         .map_err(|_| "无法读取复盘账本".to_string())?
         .map_err(|e| format!("无法读取复盘账本：{e}"))?;
-    let news_provider = DisabledNewsProvider;
     let date = review_date
         .parse()
         .unwrap_or_else(|_| chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
-    let news = news_provider
-        .fetch_news_context(date)
-        .await
-        .unwrap_or_else(|_| finsoft_ai::NewsContext {
-            status: "unavailable".into(),
-            provider: news_provider.id().into(),
-            items: Vec::new(),
-        });
+    let holding_stock_thscodes: Vec<String> = state
+        .watchlist
+        .iter()
+        .filter(|item| {
+            item["positionStatus"].as_str() == Some("holding")
+                && item["kind"].as_str() == Some("stock")
+        })
+        .filter_map(|item| {
+            let code = item["code"].as_str()?.trim();
+            let market = item["market"].as_str()?.trim().to_ascii_uppercase();
+            if code.len() == 6 && matches!(market.as_str(), "SH" | "SZ" | "BJ") {
+                Some(format!("{code}.{market}"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let news = if let Some(ht) = cfg.active_hithink_config() {
+        let provider =
+            HithinkNewsProvider::new(ht.base_url, ht.api_key, ht.timeout, holding_stock_thscodes);
+        provider
+            .fetch_news_context(date)
+            .await
+            .unwrap_or_else(|_| finsoft_ai::NewsContext {
+                status: "unavailable".into(),
+                provider: provider.id().into(),
+                items: Vec::new(),
+            })
+    } else {
+        let provider = DisabledNewsProvider;
+        provider
+            .fetch_news_context(date)
+            .await
+            .unwrap_or_else(|_| finsoft_ai::NewsContext {
+                status: "unavailable".into(),
+                provider: provider.id().into(),
+                items: Vec::new(),
+            })
+    };
 
     let market_payload: Option<Value> = state
         .market_snapshot

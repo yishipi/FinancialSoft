@@ -314,6 +314,12 @@ export const DEFAULT_SETTINGS = {
     includeExactAmounts: false,
     timeoutSeconds: 120,
     autoPush: true
+  },
+  hithink: {
+    enabled: false,
+    baseUrl: 'https://fuyao.aicubes.cn',
+    apiKey: '',
+    timeoutSeconds: 10
   }
 };
 
@@ -578,7 +584,8 @@ export class FinancialStore {
         serverchan: { ...current.push.serverchan, ...(patch.push?.serverchan || {}) }
       },
       llm: { ...current.llm, ...(patch.llm || {}) },
-      dailyReview: { ...current.dailyReview, ...(patch.dailyReview || {}) }
+      dailyReview: { ...current.dailyReview, ...(patch.dailyReview || {}) },
+      hithink: { ...current.hithink, ...(patch.hithink || {}) }
     });
     if (!decisionSettingsKey(next)) throw new AppError('决策配置无效', { status: 400, code: 'invalid_request' });
     const feeChanged = Math.abs((current.tradingCosts?.commissionRate ?? DEFAULT_COMMISSION_RATE) - next.tradingCosts.commissionRate) > 1e-12 ||
@@ -626,7 +633,8 @@ export class FinancialStore {
       smtp: publicNotificationConfig('smtp', cfg.smtp),
       push: Object.fromEntries(NOTIFICATION_CHANNELS.filter(channel => channel !== 'smtp')
         .map(channel => [channel, publicNotificationConfig(channel, cfg.push[channel])])),
-      llm: { ...cfg.llm, apiKey: cfg.llm.apiKey ? SECRET_MASK : '', hasApiKey: Boolean(cfg.llm.apiKey) }
+      llm: { ...cfg.llm, apiKey: cfg.llm.apiKey ? SECRET_MASK : '', hasApiKey: Boolean(cfg.llm.apiKey) },
+      hithink: { ...cfg.hithink, apiKey: cfg.hithink.apiKey ? SECRET_MASK : '', hasKey: Boolean(cfg.hithink.apiKey) }
     };
   }
 
@@ -1950,6 +1958,13 @@ function mergeSettings(raw) {
       includeExactAmounts: src.dailyReview?.includeExactAmounts === true,
       timeoutSeconds: Math.trunc(validNum(src.dailyReview?.timeoutSeconds, 30, 300, DEFAULT_SETTINGS.dailyReview.timeoutSeconds)),
       autoPush: src.dailyReview?.autoPush !== false
+    },
+    hithink: {
+      enabled: src.hithink?.enabled === true,
+      baseUrl: typeof src.hithink?.baseUrl === 'string' && src.hithink.baseUrl.trim()
+        ? src.hithink.baseUrl.trim().replace(/\/+$/, '') : DEFAULT_SETTINGS.hithink.baseUrl,
+      apiKey: typeof src.hithink?.apiKey === 'string' ? src.hithink.apiKey.trim() : '',
+      timeoutSeconds: Math.trunc(validNum(src.hithink?.timeoutSeconds, 5, 30, DEFAULT_SETTINGS.hithink.timeoutSeconds))
     }
   };
 }

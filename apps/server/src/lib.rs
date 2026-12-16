@@ -336,7 +336,7 @@ pub async fn run_scan_once(root: &Path) -> Result<Value, StartupError> {
     let mut ledger = open_ledger(&root, allow_prod)?;
     let scan_settings = cfg.scan_settings(SHADOW_HISTORY_DOMAIN);
     let collector = Collector::new(
-        HttpSources::new(Duration::from_secs(6))?,
+        build_http_sources(&cfg)?,
         scan_settings.inputs.calendar.clone(),
     );
     let mut jobs = NativeMarketJobs::new(collector, format!("once-{}", millis()));
@@ -412,7 +412,7 @@ fn spawn_scheduler(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> Joi
                     let calendar = scan_settings.inputs.calendar.clone();
                     let enabled_channels = enabled_channel_names(&cfg);
                     if let (Ok(http), Ok(mut transport)) = (
-                        HttpSources::new(Duration::from_secs(6)),
+                        build_http_sources(&cfg),
                         NotificationTransport::new(cfg.push_settings().clone(), cfg.smtp_settings().clone()),
                     ) {
                         let collector = Collector::new(http, calendar);
@@ -1428,9 +1428,13 @@ async fn handle_post(state: &Arc<AppState>, path: &str, body: Value) -> Result<V
     }
 }
 
+fn build_http_sources(cfg: &Config) -> Result<HttpSources, StartupError> {
+    HttpSources::with_hithink(Duration::from_secs(6), cfg.active_hithink_config()).map_err(Into::into)
+}
+
 fn make_collector(cfg: &Config) -> Result<Collector, ApiError> {
     let calendar = cfg.scan_settings(SHADOW_HISTORY_DOMAIN).inputs.calendar.clone();
-    let http = HttpSources::new(Duration::from_secs(6))
+    let http = build_http_sources(cfg)
         .map_err(|_| ApiError::failed("无法初始化行情客户端"))?;
     Ok(Collector::new(http, calendar))
 }

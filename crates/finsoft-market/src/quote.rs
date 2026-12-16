@@ -379,6 +379,61 @@ pub(crate) fn sina_quote(contents: &str, symbol: &Instrument) -> Result<Quote, F
     .checked()
 }
 
+/// 解析同花顺官方快照响应（`data` 对象）：强制核对 `thscode`、保留空 `timestamp`（不伪造 0）与股/手单位换算。
+/// 官方快照接口不返回中文简称 `name`，因此 `name` 恒为 `None`。
+pub(crate) fn hithink_quote(data: &Value, symbol: &Instrument) -> Result<Quote, Failure> {
+    let items = data
+        .get("item")
+        .and_then(Value::as_array)
+        .ok_or(Failure::InvalidData)?;
+    if items.is_empty() {
+        return Err(Failure::Missing);
+    }
+    let expected = symbol.thscode();
+    let mut matched = items.iter().filter(|entry| {
+        entry
+            .get("thscode")
+            .and_then(Value::as_str)
+            .is_some_and(|code| code.trim().eq_ignore_ascii_case(&expected))
+    });
+    let item = matched.next().ok_or(Failure::IdentityMismatch)?;
+    if matched.next().is_some() {
+        return Err(Failure::InvalidData);
+    }
+    let observed_at = match data.get("timestamp") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let stamp = v.as_i64().ok_or(Failure::InvalidData)?;
+            shanghai_time(stamp).map(|_| stamp)
+        }
+    };
+    let volume_divisor = if symbol.kind() == Kind::Index {
+        1.0
+    } else {
+        100.0
+    };
+    Quote {
+        instrument: symbol.clone(),
+        vendor: Vendor::Hithink,
+        name: None,
+        observed_at,
+        quote_date: observed_at
+            .and_then(shanghai_time)
+            .map(|time| time.date_naive()),
+        price: positive(number(&item["last_price"])?)?.ok_or(Failure::Missing)?,
+        prev_close: positive(number(&item["prev_price"])?)?.ok_or(Failure::InvalidData)?,
+        open: positive(number(&item["open_price"])?)?,
+        high: positive(number(&item["high_price"])?)?,
+        low: positive(number(&item["low_price"])?)?,
+        limit_up: None,
+        limit_down: None,
+        volume: nonnegative(number(&item["volume"])?)?.map(|value| value / volume_divisor),
+        volume_ratio: None,
+        amount: nonnegative(number(&item["turnover"])?)?,
+    }
+    .checked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

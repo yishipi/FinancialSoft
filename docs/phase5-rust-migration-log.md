@@ -112,6 +112,14 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 
 ## 六、分批执行流水记录（按时间倒序追加）
 
+### 2026-12-16 · 接入同花顺官方 `Financial-API`（阶段 0~3 全量落地，Agent: Antigravity）
+- **核心交付**：
+  - **阶段 0**：新增只读探测脚本 [scripts/probe-hithink-api.mjs](../scripts/probe-hithink-api.mjs)（通过 `$env:HITHINK_FINANCE_API_KEY` 探测快照/不复权与前复权日线/公告/A 股快讯并比对腾讯源价格与股/手倍数，零账本写入）。
+  - **阶段 1**：在 `crates/finsoft-engine/src/config.rs`、`apps/server/src/settings_api.rs`、`public/views/settings.js` 及旧版 Node 回退路径（`src/store.js`、`src/main.js`）接入可选 `hithink` 配置，实施强制 HTTPS（仅允许本机回环 HTTP 测试）、端点绑定密钥还原与 `X-api-key` 错误脱敏（`crates/finsoft-ai/src/config.rs`），不改变 `decisionSettingsKey`。
+  - **阶段 2**：在 `crates/finsoft-market` 新增 `Vendor::Hithink`、`HithinkConfig`、`HttpSources::with_hithink` 与 `parse_hithink_announcements`；遵守官方契约边界（股票 `Raw/Qfq`、指数 `Raw` 与报价回退、ETF 严格仅 `Qfq`、股/手折算、`code=4001`/HTTP 429 60s 限流冷却、0-Key/故障无感回退既有免费双源），并接入 `apps/server/src/lib.rs`。
+  - **阶段 3**：在 `crates/finsoft-ai/src/hithink_news.rs` 实现 `HithinkNewsProvider`（优先持仓 A 股近 3 日公告 + A 股快讯，经 `sanitize_news_context` 白名单清洗，异常仅降级 `unavailable`）并接入 `apps/server/src/review_api.rs`。
+- **全量回归结果**：`cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**；黄金夹具 **6/6** 一致；Python `pytest` **90 passed**；Node `npm test` **417 passed / 0 failed / 8 skipped**；真实 Chrome 7 视图 E2E（`rust-chrome-e2e.mjs`）**0 报错**；Release 版 `artifacts/rust-server-windows-x64/{finsoft-server.exe, public/}` 已同步。
+
 ### 2026-12-16 · 移除独立桌面窗口与托盘壳，收口为 `finsoft-server` + 浏览器 UI（Agent: Antigravity）
 - **决策原因**：用户明确决定不再维护 `finsoft-tauri-app.exe` 独立桌面窗口与系统托盘逻辑，统一以轻量 `finsoft-server`（24.5 MB 待机）+ 本机/远程浏览器查看完整 `public/` 控制台 UI（尤其适合 N4120 8G 小主机常驻）。
 - **清理内容**：
