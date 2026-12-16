@@ -340,7 +340,10 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       else if (quote.peDynamic < 0) { riskValueScore -= 10; risks.push(`动态市盈率为负(${quote.peDynamic})，注意基本面亏损风险`); }
       else if (quote.peDynamic > 100) { riskValueScore -= 8; risks.push(`动态估值偏高（PE=${quote.peDynamic}）`); }
     }
-    for (const ann of announcements.filter(item => isBarDate(item?.date) && typeof item.title === 'string').slice(0, 5)) {
+    const capturedAt = Date.parse(bundle.capturedAt);
+    const maxAnnDate = isBarDate(quote.quoteDate) ? quote.quoteDate
+      : getShanghaiTime(Number.isFinite(capturedAt) ? capturedAt : Date.now()).dateStr;
+    for (const ann of announcements.filter(item => isBarDate(item?.date) && item.date <= maxAnnDate && typeof item.title === 'string').slice(0, 5)) {
       const hitNeg = NEGATIVE_ANN_KEYWORDS.find(k => ann.title.includes(k));
       if (hitNeg) {
         riskValueScore -= 16;

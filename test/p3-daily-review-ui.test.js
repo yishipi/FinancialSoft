@@ -1,3 +1,4 @@
+import { finalizedTestHistory } from './fixtures/published-daily.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -54,8 +55,8 @@ const at = (date, time) => Date.parse(`${date}T${time}:00+08:00`);
 function publishClose(store, code, date, close, prevClose = close) {
   const symbol = normalizeSymbol(code);
   const bar = { date, open: close, high: close, low: close, close, volume: 100, referencePrevClose: prevClose };
-  store.publishMarketHistory(symbol, { kind: symbol.kind, raw: [bar], adjusted: [bar], priceRevision: 0,
-    revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] });
+  store.publishMarketHistory(symbol, finalizedTestHistory({ kind: symbol.kind, raw: [bar], adjusted: [bar], priceRevision: 0,
+    revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] }));
 }
 
 function saveReviewMarket(store, date, { observedTime = '15:00', capturedTime = '15:10', marketHistoryRevision = 0 } = {}) {
@@ -533,10 +534,10 @@ test('复盘保留正常收盘追加前的信号，剔除被历史价格更正�
   const dir = tempDir();
   const store = openReviewStore(dir);
   const priorDate = '2026-12-01';
-  const history = (symbol, raw, priceRevision) => store.publishMarketHistory(symbol, {
+  const history = (symbol, raw, priceRevision) => store.publishMarketHistory(symbol, finalizedTestHistory({
     kind: symbol.kind, raw, adjusted: raw, priceRevision,
     revisionDates: priceRevision > 0 ? [priorDate] : [], calendarRevisionDates: [], highRevisionDates: []
-  });
+  }));
   const bar = (date, close) => ({ date, open: close, high: close, low: close, close, volume: 100, referencePrevClose: close });
   try {
     publishClose(store, 'sh000001', reviewDate, 3300);
@@ -610,15 +611,15 @@ test('同日旧基准不验证除权后的账本，确认已知除权后恢复�
     assert.ok(store.updateWatchPosition(item.id, { ...reset, holdingShares: 100, costPrice: 10 }).positionBasisAt);
     t.mock.timers.setTime(at(reviewDate, '15:10'));
     const raw = [{ date: reviewDate, open: 5, high: 5, low: 5, close: 5, referencePrevClose: 5, volume: 100 }];
-    store.publishMarketHistory(stock, { kind: 'stock', raw, adjusted: raw, priceRevision: 1, stockRebaseDate: reviewDate,
-      lastStockRebaseDate: reviewDate, revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] });
+    store.publishMarketHistory(stock, finalizedTestHistory({ kind: 'stock', raw, adjusted: raw, priceRevision: 1, stockRebaseDate: reviewDate,
+      lastStockRebaseDate: reviewDate, revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] }));
     const etf = normalizeSymbol('510300');
     const bars = expectedTradingDates('2026-11-02', reviewDate).map((date, index) => {
       const price = 2 + index * 0.01;
       return { date, open: price, high: price, low: price, close: price, volume: 100 };
     });
-    store.publishMarketHistory(etf, { kind: 'etf', raw: bars, adjusted: bars, priceRevision: 1,
-      revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] });
+    store.publishMarketHistory(etf, finalizedTestHistory({ kind: 'etf', raw: bars, adjusted: bars, priceRevision: 1,
+      revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] }));
     const result = buildDailyReviewSnapshot(store, { reviewDate, nowMs: at(reviewDate, '15:30') });
     assert.equal(result.portfolio.holdings[0].close, 5);
     assert.equal(result.portfolio.holdings[0].shares, null);
@@ -627,9 +628,9 @@ test('同日旧基准不验证除权后的账本，确认已知除权后恢复�
     const radar = result.etfRadar.find(row => row.code === etf.code);
     assert.ok(radar.ret20d > 0 && radar.vsMa20Pct > 0);
     store.syncMarketMode('gateway');
-    store.publishMarketHistory(stock, { kind: 'stock', raw, adjusted: raw, priceRevision: 2,
+    store.publishMarketHistory(stock, finalizedTestHistory({ kind: 'stock', raw, adjusted: raw, priceRevision: 2,
       finalizedDate: reviewDate, finalizedVendors: ['tencent', 'sina'], revisionDates: [], calendarRevisionDates: [], highRevisionDates: []
-    }, { sourceDomain: 'gateway' });
+    }), { sourceDomain: 'gateway' });
     const switched = buildDailyReviewSnapshot(store, { reviewDate, nowMs: at(reviewDate, '15:30') });
     assert.equal(switched.portfolio.holdings[0].close, 5);
     assert.equal(switched.portfolio.totalMarketValue, null);
@@ -913,7 +914,7 @@ test('手动复核允许同版本追加日 K，日 K 更正前后的复核均核
   publishClose(store, target.tencentCode, priorDate, 10);
   const before = store.readMarketHistory(target.tencentCode);
   const next = { ...before.raw[0], date: reviewDate };
-  store.publishMarketHistory(target, { ...before, raw: [...before.raw, next], adjusted: [...before.adjusted, next] });
+  store.publishMarketHistory(target, finalizedTestHistory({ ...before, raw: [...before.raw, next], adjusted: [...before.adjusted, next] }));
   const signal = store.recordSignal({
     targetKey: target.secid, targetName: '复核标的', targetKind: target.kind, price: 10, pctChange: 0, score: 42,
     action: 'hold', actionLabel: '观望', confidence: 70, dimensions: [], reasons: [], risks: [],
@@ -933,9 +934,9 @@ test('手动复核允许同版本追加日 K，日 K 更正前后的复核均核
   const pending = scanner.reviewSignalNow(signal.id);
   assert.deepEqual(reviewedPrices, [10]);
   const corrected = { ...before.raw[0], open: 10.5, high: 10.5, low: 10.5, close: 10.5 };
-  store.publishMarketHistory(target, {
+  store.publishMarketHistory(target, finalizedTestHistory({
     ...before, raw: [corrected, next], adjusted: [corrected, next], priceRevision: 1, revisionDates: [priorDate]
-  });
+  }));
   const rejected = { status: 409, code: 'signal_review_unavailable' };
   reply.resolve({ verdict: '观望', summary: '在途复核结果' });
   await assert.rejects(pending, rejected);
@@ -980,9 +981,9 @@ test('行情切域后状态接口、持仓界面与复盘请求同时撤下旧�
     assert.equal(buildOutboundReviewPayload(snapshot()).portfolio.holdings[0].stopEffectivePrice, 9);
 
     store.syncMarketMode('gateway');
-    const publishGateway = symbol => store.publishMarketHistory(symbol, {
+    const publishGateway = symbol => store.publishMarketHistory(symbol, finalizedTestHistory({
       ...store.readMarketHistory(symbol.tencentCode), finalizedDate: reviewDate, finalizedVendors: ['one', 'two']
-    }, { sourceDomain: 'gateway' });
+    }), { sourceDomain: 'gateway' });
     const market = publishGateway(index);
     saveReviewMarket(store, reviewDate, { marketHistoryRevision: market.priceRevision });
     assert.equal(store.watchItem(item.id).stopEffectivePrice, 9);
@@ -1078,8 +1079,8 @@ test('当天复盘与通道切换双向互斥，日 K 中途更正时保留原�
     assert.equal(store.settings().marketMode, 'sandbox');
     const history = store.readMarketHistory(index.tencentCode);
     const corrected = { ...history.raw[0], open: 3315, high: 3315, low: 3315, close: 3315 };
-    store.publishMarketHistory(index, { ...history, raw: [corrected], adjusted: [corrected],
-      priceRevision: 1, revisionDates: [reviewDate] });
+    store.publishMarketHistory(index, finalizedTestHistory({ ...history, raw: [corrected], adjusted: [corrected],
+      priceRevision: 1, revisionDates: [reviewDate] }));
     modelReply.resolve();
     const changed = { code: 'review_market_changed', status: 409 };
     await assert.rejects(pending, changed);

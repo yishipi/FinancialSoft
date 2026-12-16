@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { publishTestHistory, testHistoryLevels } from '../test-support/publishedHistory.js';
+import { publishTestHistory, testHistoryLevels } from './fixtures/published-daily.mjs';
 import test from 'node:test';
 import { analyzeTarget } from '../src/analyzer.js';
 import { affordableBuyShares, compareAllStrategies, evaluateStrategySignal, isLimitUpPrice, runBacktest } from '../src/backtester.js';
@@ -40,11 +40,12 @@ function transform(bar, factor, offset = 0) {
 function seedVerifiedSummary(store) {
   const date = '2025-03-03';
   const close = Date.parse(date + 'T15:00:00+08:00');
-  store.saveMarketSnapshot({ capturedAt: new Date(close).toISOString(), sessionPhase: 'closed', score: 50, action: 'hold',
+  const capturedAt = new Date(Date.parse(date + 'T15:10:00+08:00')).toISOString();
+  store.saveMarketSnapshot({ capturedAt, sessionPhase: 'closed', score: 50, action: 'hold',
     summary: '大盘', payload: { marketDate: date, signal: { targetKey: 'MARKET', price: 3000, levels: { quoteDate: date, quoteObservedAt: close,
       decisionSettingsKey: decisionSettingsKey(store.settings()),
       marketHistoryRevision: publishTestHistory(store, 'sh000001', date), marketHistoryLastDate: date } } } });
-  return close;
+  return Date.parse(capturedAt);
 }
 
 function verifiedPlanCollector(store, now, onlyCode = '') {

@@ -15,6 +15,17 @@ const DAY_MS = 86_400_000;
 const BATCH_CHUNK_SIZE = 10;
 const BATCH_CACHE_TTL_MS = 60_000;
 const BATCH_CACHE_MAX_ENTRIES = 120;
+const DAILY_BATCH_PATHS = {
+  stock: '/api/a-share/prices/historical-batch',
+  etf: '/api/fund/market/historical-batch',
+  index: '/api/a-share-index/prices/historical-batch'
+};
+
+export const HITHINK_CONFIG_CHANGED = 'hithink_config_changed';
+
+export function hithinkConfigChanged() {
+  return new AppError('同花顺配置在采集期间已变更，请重试', { code: HITHINK_CONFIG_CHANGED, status: 409 });
+}
 
 /** 仅允许 HTTPS，或用于离线回环测试的本机 HTTP（127.0.0.1 / localhost / [::1]）。 */
 export function isLoopbackHttpUrl(url) {
@@ -151,6 +162,7 @@ export class HithinkClient {
   #dailyCache = new Map();
   #lastBaseUrl = '';
   #lastApiKey = '';
+  #epoch = 0;
 
   constructor({ now = Date.now, fetchImpl = globalThis.fetch } = {}) {
     this.now = now;
@@ -161,13 +173,35 @@ export class HithinkClient {
     return this.#throttledUntil;
   }
 
+  get epoch() {
+    return this.#epoch;
+  }
+
+  assertEpoch(epoch) {
+    if (epoch !== this.#epoch) throw hithinkConfigChanged();
+  }
+
+  /** 在读取缓存前绑定当前配置，旧端点的缓存不可成为新端点的结果。 */
+  bindConfig(cfg) {
+    if ((this.#lastBaseUrl && this.#lastBaseUrl !== cfg.baseUrl) || (this.#lastApiKey && this.#lastApiKey !== cfg.apiKey)) {
+      this.reset();
+    }
+    this.#lastBaseUrl = cfg.baseUrl;
+    this.#lastApiKey = cfg.apiKey;
+    return this.#epoch;
+  }
+
   /** 清空日线缓存并解除限流冷却（配置切换地址/密钥或禁用时调用）。 */
   reset() {
+    this.#epoch++;
+    this.#lastBaseUrl = '';
+    this.#lastApiKey = '';
     this.#dailyCache.clear();
     this.#throttledUntil = 0;
   }
 
-  getCachedDaily(thscode, mode, endDate, limit) {
+  getCachedDaily(thscode, mode, endDate, limit, epoch = this.#epoch) {
+    this.assertEpoch(epoch);
     const key = `${thscode}:${mode}:${endDate}`;
     const entry = this.#dailyCache.get(key);
     if (!entry) return null;
@@ -179,7 +213,8 @@ export class HithinkClient {
     return entry.bars.slice(-limit);
   }
 
-  setCachedDaily(thscode, mode, endDate, requestedLimit, bars) {
+  setCachedDaily(thscode, mode, endDate, requestedLimit, bars, epoch = this.#epoch) {
+    this.assertEpoch(epoch);
     if (!Array.isArray(bars) || !bars.length) return;
     const key = `${thscode}:${mode}:${endDate}`;
     this.#dailyCache.delete(key);
@@ -201,32 +236,32 @@ export class HithinkClient {
       return;
     }
     await new Promise(resolve => this.#queue.push(resolve));
-    this.#inFlight++;
   }
 
   #release() {
-    this.#inFlight = Math.max(0, this.#inFlight - 1);
     const next = this.#queue.shift();
     if (next) next();
+    else this.#inFlight--;
   }
 
-  async getData(cfg, path, params = {}, { signal, maxBytes = MAX_BODY_BYTES } = {}) {
+  async getData(cfg, path, params = {}, { signal, maxBytes = MAX_BODY_BYTES, epoch } = {}) {
     if (!cfg?.apiKey || !cfg?.baseUrl) {
       throw new AppError('同花顺 API 未配置', { code: 'hithink_missing', status: 400 });
     }
-    if ((this.#lastBaseUrl && this.#lastBaseUrl !== cfg.baseUrl) || (this.#lastApiKey && this.#lastApiKey !== cfg.apiKey)) {
-      this.reset();
-    }
-    this.#lastBaseUrl = cfg.baseUrl;
-    this.#lastApiKey = cfg.apiKey;
-    if (this.now() < this.#throttledUntil) {
-      throw new AppError('同花顺 API 限流冷却中', { code: 'hithink_rate_limited', status: 429 });
-    }
-    await this.#acquire();
-    try {
+    epoch ??= this.bindConfig(cfg);
+    this.assertEpoch(epoch);
+    const checkRequest = () => {
+      this.assertEpoch(epoch);
+      signal?.throwIfAborted();
       if (this.now() < this.#throttledUntil) {
         throw new AppError('同花顺 API 限流冷却中', { code: 'hithink_rate_limited', status: 429 });
       }
+    };
+
+    checkRequest();
+    await this.#acquire();
+    try {
+      checkRequest();
       const url = new URL(path, `${cfg.baseUrl}/`);
       for (const [key, value] of Object.entries(params)) {
         if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
@@ -246,6 +281,7 @@ export class HithinkClient {
           signal: reqSignal
         });
       } catch (error) {
+        this.assertEpoch(epoch);
         if (signal?.aborted) throw error;
         throw new AppError(
           `同花顺 API 请求失败：${sanitizeErrorMessage(error?.message || error, cfg.apiKey)}`,
@@ -253,6 +289,10 @@ export class HithinkClient {
         );
       }
 
+      if (epoch !== this.#epoch) {
+        await response.body?.cancel().catch(() => {});
+        this.assertEpoch(epoch);
+      }
       const status = response.status;
       if (status >= 300 && status < 400) {
         throw new AppError('同花顺 API 响应异常重定向，已拒绝跟随', { code: 'hithink_unavailable', status: 502 });
@@ -269,7 +309,11 @@ export class HithinkClient {
         throw new AppError(`同花顺 API 返回 HTTP ${status}`, { code: 'hithink_unavailable', status: 502 });
       }
 
-      const body = await readBoundedBody(response, maxBytes, cfg.apiKey);
+      const body = await readBoundedBody(response, maxBytes, cfg.apiKey).catch(error => {
+        this.assertEpoch(epoch);
+        throw error;
+      });
+      this.assertEpoch(epoch);
       let payload;
       try {
         payload = JSON.parse(body);
@@ -294,6 +338,9 @@ export class HithinkClient {
         throw new AppError('同花顺 API 返回空数据', { code: 'hithink_missing', status: 502 });
       }
       return payload.data;
+    } catch (error) {
+      this.assertEpoch(epoch);
+      throw error;
     } finally {
       this.#release();
     }
@@ -373,19 +420,18 @@ export async function fetchHithinkQuote(symbol, settings, { client, now = Date.n
 }
 
 /** 解析同花顺历史日线响应为标准 DailyBar 列表（整窗校验 OHLC/成交量/日期去重）。 */
-export function parseHithinkDaily(data, symbol, { limit, endDate }) {
-  if (typeof data?.thscode === 'string' && data.thscode.trim().toUpperCase() !== toThscode(symbol)) {
-    return [];
-  }
-  if (typeof data?.interval === 'string' && data.interval !== '1d') {
-    return [];
-  }
+export function parseHithinkDaily(data, symbol, { limit, endDate, mode }) {
+  if (!hithinkSupportsDaily(symbol, mode)) return [];
+  const expected = toThscode(symbol);
+  if (Object.hasOwn(data ?? {}, 'thscode') && data.thscode !== expected) return [];
+  if (Object.hasOwn(data ?? {}, 'interval') && data.interval !== '1d') return [];
+  if (Object.hasOwn(data ?? {}, 'adjust') && data.adjust !== dailyAdjustment(symbol.kind, mode)) return [];
   const items = data?.item;
   if (!Array.isArray(items) || !items.length) return [];
   const bars = [];
   const seenDates = new Set();
   for (const row of items) {
-    if (!row || typeof row !== 'object' || !Number.isInteger(row.date_ms)) return [];
+    if (!row || typeof row !== 'object' || !Number.isInteger(row.date_ms) || !Number.isFinite(new Date(row.date_ms).getTime())) return [];
     const date = getShanghaiTime(row.date_ms).dateStr;
     if (!isBarDate(date) || seenDates.has(date)) return [];
     seenDates.add(date);
@@ -403,6 +449,31 @@ export function parseHithinkDaily(data, symbol, { limit, endDate }) {
   bars.sort((a, b) => a.date.localeCompare(b.date));
   const filtered = endDate ? bars.filter(b => b.date <= endDate) : bars;
   return filtered.slice(-limit);
+}
+
+function dailyAdjustment(kind, mode) {
+  return kind !== 'stock' ? null : mode === 'qfq' ? 'forward' : 'none';
+}
+
+/** 批量端点每组必须回显身份，股票复权与指数、ETF 的固定口径分别校验。 */
+function parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode }) {
+  if (data?.interval !== '1d' || data.adjust !== dailyAdjustment(kind, mode) || !Array.isArray(data.item)) return new Map();
+  const groups = new Map();
+  for (const entry of data.item) {
+    const code = entry?.thscode;
+    if (!byCode.has(code) || groups.has(code) || !Array.isArray(entry.item)) return new Map();
+    groups.set(code, parseHithinkDaily({
+      thscode: code, interval: data.interval, adjust: data.adjust, item: entry.item
+    }, byCode.get(code), { limit, endDate, mode }));
+  }
+  return groups;
+}
+
+function batchDailyParams(kind, codes, mode, start, end) {
+  return {
+    thscodes: codes.join(','), interval: '1d', start, end,
+    ...(kind === 'stock' ? { adjust: dailyAdjustment(kind, mode) } : {})
+  };
 }
 
 function computeHistoricalRange(kind, { limit, day, through = '', now = Date.now }) {
@@ -423,7 +494,7 @@ function computeHistoricalRange(kind, { limit, day, through = '', now = Date.now
 
 /**
  * 使用官方 `historical-batch` 接口按品种每 10 只一批并行预取日线并写入 60s 内存缓存。
- * 任意失败均吞错降级，单标采集会自动回退单标接口或其他数据源。
+ * 批量预取失败时，单标采集可重试单只标的的批量请求或改用其他数据源。
  */
 export async function prefetchHithinkDailyBatch(
   symbols,
@@ -433,6 +504,7 @@ export async function prefetchHithinkDailyBatch(
   const cfg = activeHithinkConfig(settings);
   if (!cfg || !Array.isArray(symbols) || !symbols.length) return 0;
   const cli = client ?? new HithinkClient({ now, fetchImpl });
+  const epoch = cli.bindConfig(cfg);
   const normalized = [];
   const seen = new Set();
   for (const raw of symbols) {
@@ -455,41 +527,21 @@ export async function prefetchHithinkDailyBatch(
     if (!group.length) continue;
     const { endDate, startMs, endMs } = computeHistoricalRange(kind, { limit, day, through, now });
     if (startMs == null || endMs == null) continue;
-    const path = kind === 'stock'
-      ? '/api/a-share/prices/historical-batch'
-      : kind === 'etf'
-        ? '/api/fund/market/historical-batch'
-        : '/api/a-share-index/prices/historical-batch';
     for (const mode of modes) {
       if (!hithinkSupportsDaily({ kind }, mode)) continue;
-      const missing = group.filter(entry => !cli.getCachedDaily(entry.thscode, mode, endDate, limit));
+      const missing = group.filter(entry => !cli.getCachedDaily(entry.thscode, mode, endDate, limit, epoch));
       for (let i = 0; i < missing.length; i += BATCH_CHUNK_SIZE) {
         const chunk = missing.slice(i, i + BATCH_CHUNK_SIZE);
         const byCode = new Map(chunk.map(entry => [entry.thscode, entry.sym]));
-        const params = {
-          thscodes: chunk.map(entry => entry.thscode).join(','),
-          interval: '1d',
-          start: startMs,
-          end: endMs,
-          ...(kind === 'stock' ? { adjust: mode === 'qfq' ? 'forward' : 'none' } : {})
-        };
+        const params = batchDailyParams(kind, [...byCode.keys()], mode, startMs, endMs);
         jobs.push((async () => {
-          const data = await cli.getData(cfg, path, params, { signal });
-          const groups = Array.isArray(data?.item) ? data.item : [];
+          const data = await cli.getData(cfg, DAILY_BATCH_PATHS[kind], params, { signal, epoch });
+          const groups = parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode });
           let cached = 0;
-          for (const itemGroup of groups) {
-            const code = typeof itemGroup?.thscode === 'string' ? itemGroup.thscode.trim().toUpperCase() : '';
-            const sym = byCode.get(code);
-            if (!sym) continue;
-            const bars = parseHithinkDaily(
-              { thscode: code, interval: data?.interval ?? '1d', item: itemGroup.item },
-              sym,
-              { limit, endDate }
-            );
-            if (bars.length) {
-              cli.setCachedDaily(code, mode, endDate, limit, bars);
-              cached++;
-            }
+          for (const [code, bars] of groups) {
+            if (!bars.length) continue;
+            cli.setCachedDaily(code, mode, endDate, limit, bars, epoch);
+            cached++;
           }
           return cached;
         })());
@@ -497,6 +549,7 @@ export async function prefetchHithinkDailyBatch(
     }
   }
   const results = await Promise.allSettled(jobs);
+  cli.assertEpoch(epoch);
   return results.reduce((sum, r) => sum + (r.status === 'fulfilled' ? r.value : 0), 0);
 }
 
@@ -506,7 +559,7 @@ export function createHithinkDailySource(getSettings, { client, now = Date.now, 
   return {
     id: 'hithink',
     supportsHistoricalThrough: true,
-    async bars(_context, symbol, { mode, limit, day, through = '' }) {
+    async bars(_context, symbol, { mode, limit, day, through = '', force = false }) {
       const cfg = activeHithinkConfig(getSettings());
       if (!cfg) return [];
       const sym = symbol?.code && symbol?.market && symbol?.kind ? symbol : normalizeSymbol(symbol?.tencentCode || symbol);
@@ -514,41 +567,36 @@ export function createHithinkDailySource(getSettings, { client, now = Date.now, 
       const { endDate, startMs, endMs } = computeHistoricalRange(sym.kind, { limit, day, through, now });
       if (startMs == null || endMs == null) return [];
       const thscode = toThscode(sym);
-      const cached = cli.getCachedDaily(thscode, mode, endDate, limit);
-      if (cached) {
-        return !through || cached.at(-1)?.date === through ? cached : [];
-      }
-      const [path, params] = sym.kind === 'stock'
-        ? ['/api/a-share/prices/historical', {
-            thscode, interval: '1d', start: startMs, end: endMs,
-            adjust: mode === 'qfq' ? 'forward' : 'none'
-          }]
-        : sym.kind === 'index'
-          ? ['/api/a-share-index/prices/historical', { thscode, interval: '1d', start: startMs, end: endMs }]
-          : ['/api/fund/market/historical', { thscode, interval: '1d', start: startMs, end: endMs }];
-      const data = await cli.getData(cfg, path, params);
-      const bars = parseHithinkDaily(data, sym, { limit, endDate });
-      if (bars.length) cli.setCachedDaily(thscode, mode, endDate, limit, bars);
+      const epoch = cli.bindConfig(cfg);
+      const cached = !force && cli.getCachedDaily(thscode, mode, endDate, limit, epoch);
+      if (cached && (!through || cached.at(-1)?.date === through)) return cached;
+
+      const { kind } = sym;
+      const params = batchDailyParams(kind, [thscode], mode, startMs, endMs);
+      const data = await cli.getData(cfg, DAILY_BATCH_PATHS[kind], params, { epoch });
+      const bars = parseHithinkDailyBatch(data, new Map([[thscode, sym]]), { kind, limit, endDate, mode }).get(thscode) ?? [];
+      cli.setCachedDaily(thscode, mode, endDate, limit, bars, epoch);
       return !through || bars.at(-1)?.date === through ? bars : [];
     }
   };
 }
 
 /** 解析同花顺个股公告列表。 */
-export function parseHithinkAnnouncements(data, limit = 6) {
+export function parseHithinkAnnouncements(data, limit = 6, { maxDate = getShanghaiTime().dateStr } = {}) {
   const list = data?.items;
   if (!Array.isArray(list)) {
     throw new AppError('同花顺公告响应格式无效', { code: 'hithink_invalid_data', status: 502 });
   }
   const out = [];
-  for (const entry of list.slice(0, limit)) {
+  for (const entry of list) {
+    if (out.length >= limit) break;
     if (!entry || typeof entry !== 'object') {
       throw new AppError('同花顺公告条目格式无效', { code: 'hithink_invalid_data', status: 502 });
     }
     const title = String(entry.title ?? '').trim();
     if (!title) continue;
     const date = typeof entry.date === 'string' ? entry.date.slice(0, 10) : '';
-    if (!isBarDate(date)) continue;
+    if (!isBarDate(date) || date > maxDate) continue;
     out.push({ title, date });
   }
   return out;
@@ -567,7 +615,7 @@ export async function fetchHithinkAnnouncements(symbol, settings, { limit = 6, c
     limit: Math.min(20, Math.max(1, Math.trunc(limit))),
     classify: 'all'
   }, { signal });
-  return parseHithinkAnnouncements(data, limit);
+  return parseHithinkAnnouncements(data, limit, { maxDate: getShanghaiTime(now()).dateStr });
 }
 
 /**
@@ -595,6 +643,7 @@ export function createHithinkNewsProvider(getSettings, getWatchlist, { client, n
         }
       }
 
+      const epoch = cli.bindConfig(cfg);
       const noticeFloor = shiftDate(reviewDate, -3);
       const flashFloor = shiftDate(reviewDate, -1);
       let anyOk = false;
@@ -602,7 +651,7 @@ export function createHithinkNewsProvider(getSettings, getWatchlist, { client, n
       const noticeResults = await Promise.allSettled(holdingThscodes.map(async thscode => {
         const data = await cli.getData(cfg, '/api/news/notice/list', {
           thscode, ctime: '0', limit: 5, classify: 'all'
-        }, { signal, maxBytes: MAX_NEWS_BODY_BYTES });
+        }, { signal, epoch, maxBytes: MAX_NEWS_BODY_BYTES });
         const rows = Array.isArray(data?.items) ? data.items : [];
         const tag = thscodeToSymbolTag(thscode);
         const items = [];
@@ -621,11 +670,13 @@ export function createHithinkNewsProvider(getSettings, getWatchlist, { client, n
         return items;
       }));
 
+      cli.assertEpoch(epoch);
       const flashResult = await cli.getData(cfg, '/api/news/flash/list', {
         tag_id: 21103, seq: '0'
-      }, { signal, maxBytes: MAX_NEWS_BODY_BYTES })
+      }, { signal, epoch, maxBytes: MAX_NEWS_BODY_BYTES })
         .then(data => ({ status: 'fulfilled', value: data }))
         .catch(reason => ({ status: 'rejected', reason }));
+      cli.assertEpoch(epoch);
 
       const items = [];
       for (const res of noticeResults) {

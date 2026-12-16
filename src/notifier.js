@@ -1,7 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { AppError } from './input.js';
 import { esc as escapeHtml } from './mailer.js';
-import { enabledNotificationChannels, notificationConfig, notificationErrorMessage } from './notificationChannels.js';
+import { enabledNotificationChannels, httpEndpoint, notificationConfig, notificationErrorMessage } from './notificationChannels.js';
 import { isChandelierExitSignal } from './signalActions.js';
 
 /** Bark 正文按 UTF-8 字节计数，路径可完整放下时才附加。 */
@@ -207,6 +207,7 @@ export class NotificationService {
     const timer = setTimeout(() => controller.abort(), 12_000);
     let recipient = channel;
     const parseJsonStrictly = async (res) => {
+      if (res.status >= 300 && res.status < 400) throw new Error('推送接口返回重定向，已拒绝发送到其它地址');
       try {
         const parsed = await res.json();
         if (!parsed || typeof parsed !== 'object') throw new Error('响应非 JSON 对象');
@@ -218,10 +219,11 @@ export class NotificationService {
     try {
       if (channel === 'bark') {
         if (!cfg?.deviceKey) throw new Error('未填写 Bark Device Key');
-        const base = (cfg.serverUrl || 'https://api.day.app').replace(/\/+$/, '');
+        const base = httpEndpoint(cfg.serverUrl || 'https://api.day.app', 'Bark 服务地址').replace(/\/+$/, '');
         recipient = 'Bark';
         const res = await this.fetchImpl(`${base}/push`, {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
           body: JSON.stringify({
             device_key: cfg.deviceKey,
@@ -244,6 +246,7 @@ export class NotificationService {
         recipient = `WxPusher(${uids.length}人)`;
         const res = await this.fetchImpl('https://wxpusher.zjiecode.com/api/send/message', {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
           body: JSON.stringify({
             appToken: cfg.appToken,
@@ -263,6 +266,7 @@ export class NotificationService {
         recipient = 'PushPlus(微信)';
         const res = await this.fetchImpl('https://www.pushplus.plus/send', {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
           body: JSON.stringify({
             token: cfg.token,
@@ -283,6 +287,7 @@ export class NotificationService {
         const url = `https://sctapi.ftqq.com/${encodeURIComponent(cfg.sendKey)}.send`;
         const res = await this.fetchImpl(url, {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
           body: JSON.stringify({ title, desp: body }),
           signal: controller.signal

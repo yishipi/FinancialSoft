@@ -108,27 +108,27 @@ test('HithinkClient 覆盖快照、股票/ETF 日线、公告、重定向拒收�
         }
       });
     }
-    if (u.pathname === '/api/a-share/prices/historical') {
+    if (u.pathname === '/api/a-share/prices/historical-batch') {
       return sendJson(res, 200, {
         code: 0, message: 'success',
         data: {
-          timestamp: snapTs,
-          item: [
+          interval: '1d', adjust: u.searchParams.get('adjust'),
+          item: [{ thscode: u.searchParams.get('thscodes'), timestamp: snapTs, item: [
             { date_ms: day1, open_price: 1470, high_price: 1490, low_price: 1465, close_price: 1480, volume: 200000 },
             { date_ms: day2, open_price: 1485, high_price: 1510, low_price: 1480, close_price: 1500, volume: 250000 }
-          ]
+          ] }]
         }
       });
     }
-    if (u.pathname === '/api/fund/market/historical') {
+    if (u.pathname === '/api/fund/market/historical-batch') {
       return sendJson(res, 200, {
         code: 0, message: 'success',
         data: {
-          timestamp: snapTs, thscode: '510300.SH', interval: '1d', adjust: null,
-          item: [
+          interval: '1d', adjust: null,
+          item: [{ thscode: u.searchParams.get('thscodes'), timestamp: snapTs, item: [
             { date_ms: day1, open_price: 4.10, high_price: 4.15, low_price: 4.08, close_price: 4.12, volume: 5000000 },
             { date_ms: day2, open_price: 4.12, high_price: 4.18, low_price: 4.11, close_price: 4.16, volume: 6000000 }
-          ]
+          ] }]
         }
       });
     }
@@ -219,15 +219,15 @@ test('MarketHistory 与 SandboxMarketCollector 支持腾讯 + 同花顺双源定
   let failNotice = false;
   const mock = await startMockServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
-    if (u.pathname === '/api/a-share/prices/historical') {
+    if (u.pathname === '/api/a-share/prices/historical-batch') {
       return sendJson(res, 200, {
         code: 0, message: 'success',
         data: {
-          timestamp: day2,
-          item: [
+          interval: '1d', adjust: u.searchParams.get('adjust'),
+          item: [{ thscode: u.searchParams.get('thscodes'), timestamp: day2, item: [
             { date_ms: day1, open_price: 10.0, high_price: 10.2, low_price: 9.9, close_price: 10.0, volume: 100000 },
             { date_ms: day2, open_price: 10.1, high_price: 10.3, low_price: 10.0, close_price: 10.2, volume: 120000 }
-          ]
+          ] }]
         }
       });
     }
@@ -564,7 +564,8 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
     };
     const lazySnap = await lazyHistory.read(null, mt, 3, { requireCurrent: true, quote: quoteMt });
     assert.equal(lazySnap.valid, true);
-    assert.equal(qqCalls, 0); // 正常交易日惰性模式仅查主源即放行，不浪费第二源请求
+    assert.ok(qqCalls > 0); // 盘口来源未核验，必须拉取第二家独立原价日 K。
+    assert.deepEqual(lazySnap.finalizedVendors, ['hithink', 'tencent']);
 
     // 强制双源核验时，同花顺 1470.074 与腾讯 1470.0 的 0.005% 尾差不触发误报价格争议
     const dualSnap = await lazyHistory.read(null, mt, 3, { requireCurrent: true, requireDualSource: true, force: true, quote: quoteMt });
@@ -573,7 +574,9 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
     assert.deepEqual(store.marketPriceConflicts('sh600519', 'direct'), []);
 
     // OCR 回归 1：同花顺临时失败回退至腾讯时，原价一致且前复权尾差在 0.05% 内绝不能误报除权换口径（stockRebaseDate）
-    const qqOnlyHistory = new MarketHistory(store, now, [qqStock], { sourceDomain: 'direct' });
+    const qqOnlyHistory = new MarketHistory(store, now, [qqStock, {
+      id: 'sina', bars: async (context, instrument, options) => options.mode === 'raw' ? qqStock.bars(context, instrument, options) : []
+    }], { sourceDomain: 'direct' });
     const fallbackSnap = await qqOnlyHistory.read(null, mt, 3, { requireCurrent: true, force: true, quote: quoteMt });
     assert.equal(fallbackSnap.valid, true);
     assert.deepEqual(fallbackSnap.sources, ['tencent', 'tencent']);

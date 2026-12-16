@@ -187,7 +187,7 @@ function closeChange(close, prevClose) {
 
 /** 固定报告所用日 K 的数据域、价格版本、已核验覆盖和长窗缺口。 */
 function reportHistoryVersion(history) {
-  const version = marketHistoryVersion(history, '', { requireDualSource: history?.sourceDomain === 'gateway' });
+  const version = marketHistoryVersion(history);
   return version && JSON.stringify([history.sourceDomain, version, history.archiveUnavailableThrough ?? null,
     new Set(history.finalizedVendors).size >= 2]);
 }

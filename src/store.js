@@ -10,6 +10,7 @@ import { currentStyleBenchmark, normalizeBenchmarkCode } from './market/styleBen
 import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION, DEFAULT_SLIPPAGE_RATE } from './tradingCosts.js';
 import { NOTIFICATION_CHANNELS, publicNotificationConfig, SECRET_MASK } from './notificationChannels.js';
 import { DEFAULT_REVIEW_TIME, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { historyCalendarKey } from './market/history.js';
 import { marketSnapshotDependencies, quoteDependenciesCurrent } from './market/snapshot.js';
 import { ACTION_RANK, decisionSettingsKey, isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot } from './sectorRadar.js';
@@ -1702,21 +1703,23 @@ export class FinancialStore {
     return current?.effectiveStyleBenchmarkCode === styleCode;
   }
 
-  acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { requireDualSource = false, allowAdvancedLastDate = false } = {}) {
+  acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { allowAdvancedLastDate = false } = {}) {
     if (!symbol || !Number.isInteger(revision) || !lastDate) return false;
     const history = this.db.prepare(`SELECT valid, sourceDomain, json_extract(snapshot, '$.priceRevision') AS revision,
       json_extract(snapshot, '$.finalizedDate') AS finalizedDate,
-      (SELECT COUNT(DISTINCT value) FROM json_each(snapshot, '$.finalizedVendors') WHERE type='text') AS proofCount,
+      json_extract(snapshot, '$.proofCalendar') AS proofCalendar,
+      json_type(snapshot, '$.finalizedVendors') AS proofType,
+      (SELECT COUNT(DISTINCT value) FROM json_each(snapshot, '$.finalizedVendors') WHERE type='text' AND value <> '') AS proofCount,
       json_extract(snapshot, '$.raw[#-1].date') AS lastDate
       FROM market_daily_history WHERE symbol=?`).get(symbol);
     const requiredDate = latestCompletedTradingDate(now, holidays);
-    const requiresFinalProof = history?.sourceDomain === 'gateway' || requireDualSource;
     // 盘后回顾以生成时间为准，日线正常追加后仍允许回顾同一价格版本的旧信号。
     const dateMatches = allowAdvancedLastDate ? history?.lastDate >= lastDate : history?.lastDate === lastDate;
     const closeMatches = allowAdvancedLastDate ? history?.lastDate >= requiredDate : history?.lastDate === requiredDate;
     return Boolean(history?.valid && (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
       history.revision === revision && dateMatches && lastDate >= requiredDate &&
-      (!requiresFinalProof || (closeMatches && (history.finalizedDate ?? history.lastDate) === history.lastDate && history.proofCount >= 2)));
+      closeMatches && history.finalizedDate === history.lastDate && history.proofType === 'array' &&
+      history.proofCalendar === historyCalendarKey(holidays) && history.proofCount >= 2);
   }
 
   recentSignals({ targetKey = '', action = '', limit = 80 } = {}) {

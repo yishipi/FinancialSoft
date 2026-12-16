@@ -8,7 +8,7 @@ import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
 import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
 import { hasBreadthCounts, marketCoverage, quoteDependency } from './market/snapshot.js';
 import { createGatewayDailySources, normalizeGatewayQuote } from './market/gatewaySources.js';
-import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HithinkClient, prefetchHithinkDailyBatch } from './market/hithink.js';
+import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HITHINK_CONFIG_CHANGED, HithinkClient, prefetchHithinkDailyBatch } from './market/hithink.js';
 import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuote, isTencentMarketUrl, matchesEastmoneySecurity, readApiResponse, toNum } from './market/sources.js';
 
 const BENCHMARK = { code: '000001', market: 'SH', secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
@@ -50,6 +50,7 @@ export class SandboxMarketCollector {
     this.hithinkDailySource = createHithinkDailySource(() => this.store.settings({ strict: false }), { client: this.hithinkClient, now });
     this.history = new MarketHistory(store, now, this.#directDailySources(), {
       onArchiveVerification: error => this.#recordVerification(error),
+      configEpoch: () => this.hithinkClient.epoch,
       sourceDomain: 'sandbox'
     });
     this.setMarketMode({ marketMode, gatewayClient, gatewayAvailable });
@@ -66,6 +67,7 @@ export class SandboxMarketCollector {
   /** 配置修改地址/密钥或禁用同花顺时，立即清理日线预取缓存并解除旧密钥触发的限流冷却。 */
   resetHithinkClient() {
     this.hithinkClient.reset();
+    this.annCache.clear();
   }
 
   /** 按品种批量预取同花顺历史日 K（单轮 18-ETF / 5 指数 / 自选可在 1 秒内完成）。 */
@@ -424,7 +426,7 @@ export class SandboxMarketCollector {
     } catch (error) {
       if (!['data_unavailable', MARKET_VERIFICATION_REQUIRED].includes(error.code)) throw error;
       let verification = error.code === MARKET_VERIFICATION_REQUIRED ? error : null;
-      const fields = ['quoteDate', 'quoteObservedAt', 'price', 'prevClose', 'open', 'high', 'low', 'limitDown', 'limitUp'];
+      const fields = ['upstreamVendor', 'source', 'quoteDate', 'quoteObservedAt', 'price', 'prevClose', 'open', 'high', 'low', 'limitDown', 'limitUp'];
       const tried = [first];
       const tryQuotes = async candidates => {
         for (const quote of candidates) {
@@ -484,12 +486,12 @@ export class SandboxMarketCollector {
   async #readStyleBenchmark(context, symbol, rawBenchmarkConfig = 'auto', limit = 360, shSnapshot = null, { recent = false } = {}) {
     const { benchmarkConfig, requestedCode, spec, fallbackSpec } = resolveStyleBenchmarkSpec(symbol, rawBenchmarkConfig);
     const holidays = parseHolidays(this.store.settings().holidays);
-    const versionOf = snapshot => marketHistoryVersion(snapshot, latestCompletedTradingDate(this.now(), holidays), { requireDualSource: true });
+    const versionOf = snapshot => marketHistoryVersion(snapshot, latestCompletedTradingDate(this.now(), holidays));
     let verificationRequired = false;
     for (const candidate of [spec, fallbackSpec].filter(Boolean)) {
       const reusable = candidate.tencentCode === BENCHMARK.tencentCode && versionOf(shSnapshot);
       const snapshot = reusable ? shSnapshot : await this.history.read(context, candidate, limit, {
-        requireCurrent: true, requireDualSource: true, recent, fallbackLimit: recent ? 0 : LIVE_HISTORY_BARS
+        requireCurrent: true, recent, fallbackLimit: recent ? 0 : LIVE_HISTORY_BARS
       }).catch(error => {
         if (this.#recordVerification(error)) verificationRequired = true;
         return null;
@@ -958,17 +960,21 @@ export class SandboxMarketCollector {
   async fetchAnnouncementsCached(context, code, ttlMs, tencentCode = '') {
     const symbol = normalizeSymbol(tencentCode || code);
     const key = symbol.tencentCode;
+    const epoch = this.hithinkClient.epoch;
     const cached = this.annCache.get(key);
-    if (cached && this.now() - cached.fetchedAt < ttlMs) return cached.items;
+    if (cached?.epoch === epoch && this.now() - cached.fetchedAt < ttlMs) return cached.items;
+    const cacheAnnouncements = items => {
+      this.hithinkClient.assertEpoch(epoch);
+      this.annCache.set(key, { epoch, fetchedAt: this.now(), items });
+      return items;
+    };
     const settings = this.store.settings({ strict: false });
     if (symbol.kind === 'stock' && activeHithinkConfig(settings)) {
       try {
-        const items = await fetchHithinkAnnouncements(symbol, settings, { limit: 6, client: this.hithinkClient });
-        if (Array.isArray(items)) {
-          this.annCache.set(key, { fetchedAt: this.now(), items });
-          return items;
-        }
-      } catch {
+        const items = await fetchHithinkAnnouncements(symbol, settings, { limit: 6, client: this.hithinkClient, now: this.now });
+        if (Array.isArray(items)) return cacheAnnouncements(items);
+      } catch (error) {
+        if (error.code === HITHINK_CONFIG_CHANGED) throw error;
         // 同花顺公告接口异常或限流时无感回退网关 / 东财
       }
     }
@@ -976,11 +982,10 @@ export class SandboxMarketCollector {
       try {
         const res = await this.gatewayClient.announcements(key, { limit: 6 });
         if (res.tencentCode === key && Array.isArray(res.items)) {
-          const items = checkedAnnouncements(res.items, 'date');
-          this.annCache.set(key, { fetchedAt: this.now(), items });
-          return items;
+          return cacheAnnouncements(checkedAnnouncements(res.items, 'date'));
         }
-      } catch {
+      } catch (error) {
+        if (error.code === HITHINK_CONFIG_CHANGED) throw error;
         // 网关公告接口异常时回退现有直连源
       }
     }
@@ -991,9 +996,7 @@ export class SandboxMarketCollector {
         !item.codes.some(member => eastmoneySecurityId(member?.market_code, member?.stock_code) === symbol.secid))) {
       throw new AppError('东财公告返回的证券身份缺失或不匹配', { status: 502, code: 'data_unavailable' });
     }
-    const items = checkedAnnouncements(list, 'notice_date');
-    this.annCache.set(key, { fetchedAt: this.now(), items });
-    return items;
+    return cacheAnnouncements(checkedAnnouncements(list, 'notice_date'));
   }
 
   async emGet(context, url, { bypassCooldown = false } = {}) {

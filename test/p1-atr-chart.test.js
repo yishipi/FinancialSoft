@@ -1,3 +1,4 @@
+import { finalizedTestHistory } from './fixtures/published-daily.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -212,7 +213,7 @@ test('M1-3: 风格基准映射、版本防碰撞与沪指系统性放量暴跌�
   assert.equal(resolveStyleBenchmarkSpec({ code: '688981', kind: 'stock' }, 'auto').fallbackSpec.tencentCode, 'sh000852');
 
   // sh000688 与 sh000852 同修订号、同首末日期下版本串绝不碰撞
-  const sameSnap = { valid: true, kind: 'index', priceRevision: 1, raw: [{ date: '2026-01-05' }, { date: '2026-06-30' }] };
+  const sameSnap = finalizedTestHistory({ valid: true, kind: 'index', priceRevision: 1, raw: [{ date: '2026-01-05' }, { date: '2026-06-30' }] });
   const rawVer = marketHistoryVersion(sameSnap);
   const v688 = styleHistoryVersionKey('base-v1', { benchmarkConfig: 'auto', effectiveStyleBenchmarkCode: 'sh000688', styleBenchmarkVersion: rawVer });
   const v852 = styleHistoryVersionKey('base-v1', { benchmarkConfig: 'auto', effectiveStyleBenchmarkCode: 'sh000852', styleBenchmarkVersion: rawVer });
@@ -651,10 +652,10 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
     autoSchedule: false,
     collectorFactory: (_sandbox, store) => {
       const seedHist = (code, kind, raw, priceRevision = 1) => {
-        store.publishMarketHistory({ secid: code === 'sh000001' ? '1.000001' : code === 'sh000300' ? '1.000300' : code === 'sh000852' ? '1.000852' : '1.600519', tencentCode: code }, {
+        store.publishMarketHistory({ secid: code === 'sh000001' ? '1.000001' : code === 'sh000300' ? '1.000300' : code === 'sh000852' ? '1.000852' : '1.600519', tencentCode: code }, finalizedTestHistory({
           kind, priceRevision, raw, adjusted: raw, revisionDates: [], highRevisionDates: [], calendarRevisionDates: [],
           finalizedDate: raw.at(-1).date, finalizedVendors: ['tencent', 'sina']
-        });
+        }));
       };
       seedHist('sh600519', 'stock', stockBars, 1);
       seedHist('sh000001', 'index', shBars, 1);
@@ -746,11 +747,11 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
     assert.ok(origRow?.bindingToken);
 
     // 3) 仅更新风格基准 sh000300 的日 K 修订号（不改动个股和 sh000001）
-    app.store.publishMarketHistory({ secid: '1.000300', tencentCode: 'sh000300' }, {
+    app.store.publishMarketHistory({ secid: '1.000300', tencentCode: 'sh000300' }, finalizedTestHistory({
       kind: 'index', priceRevision: 2, raw: hs300Bars, adjusted: hs300Bars,
       finalizedDate: lastDate, finalizedVendors: ['tencent', 'sina'],
       revisionDates: [dates[80]], highRevisionDates: [], calendarRevisionDates: []
-    });
+    }));
 
     // 版本轮询：顶层 historyVersion 不变，仅 styleHistoryVersion 变化
     const ver = await get('/api/backtest/version?timeframe=day&code=SH600519');

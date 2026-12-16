@@ -1,3 +1,5 @@
+import { AppError, record } from './input.js';
+
 const CREDENTIAL_FIELDS = {
   smtp: ['pass', 'hasPass'],
   bark: ['deviceKey', 'hasKey'],
@@ -67,10 +69,9 @@ export function restoreBoundSecret(value, current, override, field, endpointFiel
 
 export function httpEndpoint(value, label) {
   const parsed = typeof value === 'string' ? URL.parse(value) : null;
-  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-    throw new AppError(`${label}须为 HTTP 或 HTTPS 地址`);
+  const loopback = parsed?.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname);
+  if (!parsed || (parsed.protocol !== 'https:' && !loopback) || parsed.username || parsed.password || /[?#]/.test(value)) {
+    throw new AppError(`${label}须为 HTTPS 或本机回环 HTTP 地址，且不得包含凭据、查询参数或片段`);
   }
   return value;
 }
-import { AppError, record } from './input.js';
-

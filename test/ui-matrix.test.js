@@ -1,3 +1,4 @@
+import { finalizedTestHistory } from './fixtures/published-daily.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -363,8 +364,8 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       },
       rebuildTargetKlines: async symbol => {
         const history = store.readMarketHistory(symbol.tencentCode);
-        store.publishMarketHistory(symbol, { ...history, priceRevision: history.priceRevision + 1,
-          revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] });
+        store.publishMarketHistory(symbol, finalizedTestHistory({ ...history, priceRevision: history.priceRevision + 1,
+          revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] }));
         return { symbol, dailyQfqCount: history.adjusted.length };
       },
       collectBacktestHistory: async symbol => {
@@ -373,20 +374,20 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
           await delayedHistory.release.promise;
         }
         const series = symbol.tencentCode === 'sh512880' ? etfBars : stockBars;
-        store.publishMarketHistory({ tencentCode: 'sh000001', kind: 'index' }, {
+        store.publishMarketHistory({ tencentCode: 'sh000001', kind: 'index' }, finalizedTestHistory({
           raw: marketBars, adjusted: marketBars, priceRevision: 1, kind: 'index',
           revisionDates: [], highRevisionDates: [], calendarRevisionDates: []
-        });
-        store.publishMarketHistory(symbol, {
+        }));
+        store.publishMarketHistory(symbol, finalizedTestHistory({
           raw: series, adjusted: series, priceRevision: 1, kind: symbol.kind,
           revisionDates: [], highRevisionDates: [], calendarRevisionDates: []
-        });
+        }));
         const withStyle = includeStyle && symbol.tencentCode === 'sh512880';
-        if (withStyle) store.publishMarketHistory(styleIndex, {
+        if (withStyle) store.publishMarketHistory(styleIndex, finalizedTestHistory({
           raw: marketBars, adjusted: marketBars, priceRevision: 1, kind: 'index',
           finalizedDate: lastDate, finalizedVendors: ['tencent', 'sina'],
           revisionDates: [], highRevisionDates: [], calendarRevisionDates: []
-        });
+        }));
         return {
           symbol,
           name: symbol.tencentCode === 'sh512880' ? '证券ETF' : '测试银行',

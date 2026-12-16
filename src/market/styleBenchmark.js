@@ -61,7 +61,7 @@ export function currentStyleBenchmark(symbol, config, requiredDate, readHistory)
   const { benchmarkConfig, spec, fallbackSpec } = resolveStyleBenchmarkSpec(symbol, config);
   for (const candidate of [spec, fallbackSpec].filter(Boolean)) {
     const code = candidate.tencentCode;
-    const version = marketHistoryVersion(readHistory(code), requiredDate, { requireDualSource: true });
+    const version = marketHistoryVersion(readHistory(code), requiredDate);
     if (version) return { benchmarkConfig, effectiveStyleBenchmarkCode: code, styleBenchmarkVersion: version };
   }
   return null;

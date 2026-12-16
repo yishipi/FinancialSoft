@@ -7,6 +7,7 @@ import { detectVerifiedExRightEvent } from './exRight.js';
 import { hasPossibleDailyPriceRange } from './exchangeRules.js';
 import { dailySources } from './sources.js';
 import { quotePricesConsistent, withFinalBarPrices } from './quote.js';
+import { HITHINK_CONFIG_CHANGED, hithinkConfigChanged } from './hithink.js';
 
 const PRICE_FIELDS = ['open', 'close', 'high', 'low'];
 export const MAX_DAILY_BARS = 660;
@@ -16,6 +17,7 @@ const NO_SOURCE_ROWS = Symbol('noSourceRows');
 const ONLY_CACHED_ROWS = Symbol('onlyCachedRows');
 const OUTSIDE_RECENT_WINDOW = Symbol('outsideRecentWindow');
 const ARCHIVE_VERIFICATION = Symbol('archiveVerification');
+const HISTORY_CONFIG_EPOCH = Symbol('historyConfigEpoch');
 const unavailable = () => new AppError('日 K 缺失或与已核验行情不符，已暂停依赖该标的行情的功能', { code: 'data_unavailable', status: 502 });
 const differsFromReference = (price, reference, kind) => Math.abs(price - reference) > priceTick(kind) / 2 + 1e-8;
 
@@ -270,7 +272,8 @@ function calculateRevisions(previous, next) {
 
 /** 管理持久化日 K 窗口，每个上海日期首次访问整段对账，成功后各调用方共享一个版本。 */
 export class MarketHistory {
-  constructor(store, now, sources = dailySources, { onArchiveVerification, sourceDomain = 'sandbox' } = {}) {
+  constructor(store, now, sources = dailySources, { onArchiveVerification, sourceDomain = 'sandbox', configEpoch } = {}) {
+    this.configEpoch = configEpoch;
     this.store = store;
     this.now = now;
     this.sources = sources;
@@ -298,6 +301,11 @@ export class MarketHistory {
     }
   }
 
+  /** 拒绝配置变更期间得到的行情证据，包含备用源仍在途的窗口。 */
+  #assertConfigEpoch(expected) {
+    if (expected !== this.configEpoch?.()) throw hithinkConfigChanged();
+  }
+
   async read(context, symbol, limit, { useSnapshot, ...options } = {}) {
     return await this.withSymbolWrite(symbol, async () => {
       const snapshot = await this.#read(context, symbol, limit, options);
@@ -319,7 +327,9 @@ export class MarketHistory {
       if (previous?.requestedCount >= limit && previous.raw.at(-1)?.date === required &&
           now < previous.retryCoverageAt) return previous;
 
-      const next = await this.#stageWindow(context, symbol, limit, { previous, rotationReplay: true });
+      const configEpoch = this.configEpoch?.();
+      const next = await this.#stageWindow(context, symbol, limit, { previous, rotationReplay: true, configEpoch });
+      this.#assertConfigEpoch(configEpoch);
       if (domain !== this.sourceDomain || calendarKey !== settingsKey()) {
         throw new AppError('轮动采集期间行情通道或交易日历已变更，请重试', { code: 'backtest_history_changed', status: 409 });
       }
@@ -335,8 +345,7 @@ export class MarketHistory {
   }
 
   /** 长窗失败时，只能通过独立验过的近窗继续发布，当前收盘或报价冲突仍走原门禁。 */
-  async #read(context, symbol, limit, { quote: observedQuote, force = false, requireCurrent = false,
-      requireDualSource = false, volumeFrom, recent = false, fallbackLimit = 0, deferArchiveRetry = false } = {}) {
+  async #read(context, symbol, limit, { quote: observedQuote, force = false, volumeFrom, recent = false, fallbackLimit = 0, deferArchiveRetry = false } = {}) {
     const now = this.now();
     const time = getShanghaiTime(now);
     const day = time.dateStr;
@@ -344,9 +353,10 @@ export class MarketHistory {
     const calendar = tradingDateEvidence([], holidays);
     const verifiedQuote = verifiedHistoryQuote(observedQuote, symbol, now, holidays);
     const quote = eligibleReferenceQuote(verifiedQuote);
-    const requiresFinalProof = this.sourceDomain === 'gateway' || requireDualSource;
     const latestCompleted = latestCompletedTradingDate(now, holidays);
-    const requiredThrough = requireCurrent || requiresFinalProof ? latestCompleted : '';
+    const requiredThrough = latestCompleted;
+    const proofCalendar = historyCalendarKey(holidays);
+    const configEpoch = this.configEpoch?.();
     const volumeStart = symbol.kind === 'index' ? '' : volumeFrom || latestCompleted;
     const afterClose = time.weekday >= 1 && time.weekday <= 5 && time.minutesOfDay >= 905;
     const marketKey = symbol.tencentCode;
@@ -354,11 +364,12 @@ export class MarketHistory {
     const invalidPrevious = previous?.valid && (snapshotBars(previous).some(bar => tradingDateState(bar.date, calendar) === 'closed') ||
       !finalizedPricesConsistent(previous, null, symbol));
     const latest = previous?.adjusted.at(-1)?.date;
-    if (previous?.valid && (invalidPrevious || latest < requiredThrough)) this.store.invalidateMarketHistory(marketKey);
+    if (previous?.valid && (invalidPrevious || latest < requiredThrough || previous.proofCalendar !== proofCalendar)) this.store.invalidateMarketHistory(marketKey);
     const ref = this.#quoteReference(symbol, quote, previous);
     const quoteRequiresRefresh = quote?.quoteDate >= latest && (
       !quoteMatchesClose(previous.adjusted, quote, priceTick(symbol.kind)) ||
-      (quote.quoteDate === latest && !quotePricesConsistent(withFinalBarPrices(quote, previous.raw.at(-1)), symbol)) ||
+      (quote.quoteDate === latest && (!matchesFinalQuote(quote, previous.raw.at(-1), priceTick(symbol.kind)) ||
+        !quotePricesConsistent(withFinalBarPrices(quote, previous.raw.at(-1)), symbol))) ||
       (quote.quoteDate > latest && filterCompletedDailyBars([{ date: quote.quoteDate }], now).length > 0));
     const expectsClose = afterClose && symbol.kind === 'index' && tradingDateState(day, calendar) !== 'closed';
     const closeChecked = !afterClose || (previous?.checkedAfterClose &&
@@ -384,7 +395,7 @@ export class MarketHistory {
         previous.kind === symbol.kind && previous.checkedDate === day &&
         (previous.raw.length >= limit || reuseRecent ||
           (!incompleteArchive && previous.requestedCount >= limit && now < previous.retryCoverageAt)) &&
-        closeChecked && (!requiresFinalProof || hasFinalizedProof(previous, requiredThrough))) {
+        closeChecked && previous.proofCalendar === proofCalendar && hasFinalizedProof(previous, requiredThrough)) {
       const latestBar = previous.raw.at(-1);
       const volume = latestBar.volume == null && !latestBar.volumeConflict && observedVolume?.volume > 0 ? observedVolume.volume : null;
       const gaps = missingDailyVolumeCount(previous.raw, volumeStart);
@@ -394,8 +405,9 @@ export class MarketHistory {
       }
       volumeRetry = true;
     }
-    const stageOptions = { quote: verifiedQuote, requireCurrent, requireDualSource, force, volumeFrom, recent, fallbackLimit };
+    const stageOptions = { quote: verifiedQuote, force, volumeFrom, recent, fallbackLimit, configEpoch };
     const next = await this.stage(context, symbol, limit, stageOptions).then(result => {
+      this.#assertConfigEpoch(configEpoch);
       const { [ARCHIVE_VERIFICATION]: verification, ...snapshot } = result;
       if (!verification) return snapshot;
       if (retryRecent && snapshot.raw.length < fallbackLimit) {
@@ -406,6 +418,8 @@ export class MarketHistory {
       this.onArchiveVerification?.(verification.verificationError);
       return snapshot;
     }).catch(async error => {
+      this.#assertConfigEpoch(configEpoch);
+      if (error.code === HITHINK_CONFIG_CHANGED) throw error;
       const noNewLongRows = error[NO_SOURCE_ROWS] || error[ONLY_CACHED_ROWS];
       const fallback = error[OUTSIDE_RECENT_WINDOW];
       if (retryRecent && (noNewLongRows || fallback)) {
@@ -421,7 +435,7 @@ export class MarketHistory {
       const cachedRecent = retryRecent && (noNewLongRows || remoteOnly) && noNewRecentRows &&
         !ref?.conflict && !quoteRequiresRefresh && !newVolumeConflict && !invalidPrevious && closeChecked &&
         previous?.kind === symbol.kind && previous.checkedDate === day && previous.raw.length >= fallbackLimit &&
-        latest >= requiredThrough && (!requiresFinalProof || hasFinalizedProof(previous, requiredThrough));
+        latest >= requiredThrough && previous.proofCalendar === proofCalendar && hasFinalizedProof(previous, requiredThrough);
       if (cachedRecent || (volumeRetry && error[NO_SOURCE_ROWS] && (noNewLongRows || remoteOnly))) {
         const finishedAt = this.now();
         const calendarNow = parseHolidays(this.store.settings().holidays);
@@ -440,9 +454,11 @@ export class MarketHistory {
             retryCoverageAt: finishedAt + HISTORY_RETRY_MS };
         }
       }
-      if (previous && (!requireDualSource || this.sourceDomain === 'gateway')) this.store.invalidateMarketHistory(marketKey);
+      this.#assertConfigEpoch(configEpoch);
+      if (previous) this.store.invalidateMarketHistory(marketKey);
       throw noNewRecentRows && fallback?.verificationError ? fallback.verificationError : error;
     });
+    this.#assertConfigEpoch(configEpoch);
     this.publish(symbol, next);
     return next;
   }
@@ -514,17 +530,20 @@ export class MarketHistory {
 
   /** 回测、重建和实时采集共用定稿校验，跨越收盘定稿界线时重新读取窗口。 */
   async stage(context, symbol, limit, options = {}) {
+    options = { configEpoch: this.configEpoch?.(), ...options };
     if (!options.force) return this.#stageCurrent(context, symbol, limit, options);
     const { previous } = this.#previousWindow(symbol, options.previous);
     const requestedCount = dailyWindowSize(Math.max(limit, previous?.archiveRequestedCount ?? 0), previous, options.recent);
     try {
       return await this.#stageCurrent(context, symbol, requestedCount, options);
     } catch (error) {
+      if (error.code === HITHINK_CONFIG_CHANGED) throw error;
       const fallback = error[OUTSIDE_RECENT_WINDOW];
       try {
         if (!fallback?.date) throw error;
         return await this.#stageRecent(context, symbol, options, fallback, requestedCount, previous);
       } catch (recentError) {
+        if (recentError.code === HITHINK_CONFIG_CHANGED) throw recentError;
         if (previous?.valid && !this.#isStageCurrent(previous, options)) {
           this.store.invalidateMarketHistory(symbol.tencentCode);
         }
@@ -535,8 +554,10 @@ export class MarketHistory {
 
   async #stageCurrent(context, symbol, limit, options) {
     let next = await this.#stageWindow(context, symbol, limit, options);
+    this.#assertConfigEpoch(options.configEpoch);
     if (!this.#isStageCurrent(next, options)) {
       next = await this.#stageWindow(context, symbol, limit, options);
+      this.#assertConfigEpoch(options.configEpoch);
       if (!this.#isStageCurrent(next, options)) throw unavailable();
     }
     if (!next.archiveLimited) {
@@ -557,8 +578,7 @@ export class MarketHistory {
     let staged;
     try {
       staged = await this.#stageCurrent(context, symbol, fallbackLimit, {
-        ...options, recent: true, fallbackLimit: 0, requireDualSource: force || options.requireDualSource,
-        requireFreshFinalProof: force, priorObservations: fallback?.observations
+        ...options, recent: true, fallbackLimit: 0, requireSettledRecentVolume: force, priorObservations: fallback?.observations
       });
     } catch (error) {
       if (!force && error[NO_SOURCE_ROWS] && fallback?.candidate && this.#isStageCurrent(fallback.candidate, options)) {
@@ -581,15 +601,14 @@ export class MarketHistory {
       priceRevision: Math.max(staged.priceRevision, (previous?.priceRevision ?? 0) + 1) };
   }
 
-  #isStageCurrent(snapshot, { requireCurrent, requireDualSource }) {
+  #isStageCurrent(snapshot) {
     const now = this.now();
     const holidays = parseHolidays(this.store.settings().holidays);
     const requiredDate = latestCompletedTradingDate(now, holidays);
-    const requiresFinalProof = this.sourceDomain === 'gateway' || requireDualSource;
     const calendar = tradingDateEvidence([], holidays);
-    return snapshotBars(snapshot).every(bar => tradingDateState(bar.date, calendar) !== 'closed') &&
-      (!(requireCurrent || requiresFinalProof) || snapshot.raw.at(-1).date >= requiredDate) &&
-      (!requiresFinalProof || hasFinalizedProof(snapshot, requiredDate));
+    return snapshot.proofCalendar === historyCalendarKey(holidays) &&
+      snapshotBars(snapshot).every(bar => tradingDateState(bar.date, calendar) !== 'closed') &&
+      hasFinalizedProof(snapshot, requiredDate);
   }
 
   /** 较短的补查结果只在覆盖一致且无未决争议时沿用更完整的候选。 */
@@ -608,8 +627,8 @@ export class MarketHistory {
 
   /** 试同源原始/前复权配对，再用已验证过身份和日期的独立原始来源对照。 */
   async #stageWindow(context, symbol, limit, { quote, previous: suppliedPrevious,
-      requireCurrent = false, requireDualSource = false, force = false, rotationReplay = false, volumeFrom,
-      recent = false, fallbackLimit = 0, requireFreshFinalProof = false, priorObservations = [] } = {}) {
+      force = false, rotationReplay = false, volumeFrom, configEpoch,
+      recent = false, fallbackLimit = 0, requireSettledRecentVolume = false, priorObservations = [] } = {}) {
     const { previous, initialRevision, knownStockRebaseDate, knownPriceBasisBreak } = this.#previousWindow(symbol, suppliedPrevious);
     const observedAt = this.now();
     const time = getShanghaiTime(observedAt);
@@ -620,8 +639,9 @@ export class MarketHistory {
     const calendar = tradingDateEvidence([], holidays);
     const latestCompleted = latestCompletedTradingDate(observedAt, holidays);
     const volumeStart = rotationReplay || symbol.kind === 'index' ? '' : volumeFrom || latestCompleted;
-    const requiresFinalProof = !rotationReplay && (this.sourceDomain === 'gateway' || requireDualSource);
-    const requiredThrough = requireCurrent || requiresFinalProof ? latestCompleted : '';
+    const requiresFinalProof = !rotationReplay;
+    const requiredThrough = requiresFinalProof ? latestCompleted : '';
+    const proofCalendar = historyCalendarKey(holidays);
     const openDate = bar => tradingDateState(bar.date, calendar) !== 'closed';
     const expectsClose = time.minutesOfDay >= 905 && symbol.kind === 'index' && tradingDateState(checkedDate, calendar) !== 'closed';
     const requestedCount = dailyWindowSize(limit, previous, recent);
@@ -727,6 +747,7 @@ export class MarketHistory {
     }));
     const rawVolumeSources = [];
     const sourceFailed = (error, through) => {
+      if (error?.code === HITHINK_CONFIG_CHANGED) throw error;
       if (error?.code === MARKET_VERIFICATION_REQUIRED) {
         if (through) historicalVerification.set(through, error);
         else verificationError ??= error;
@@ -734,7 +755,8 @@ export class MarketHistory {
       return [];
     };
     const read = async (source, mode, received) => {
-      const bars = await source.bars(context, symbol, { mode, limit: fetchCount, day: checkedDate, adjustedDates }).catch(sourceFailed);
+      const bars = await source.bars(context, symbol, { mode, limit: fetchCount, day: checkedDate, adjustedDates, force }).catch(sourceFailed);
+      this.#assertConfigEpoch(configEpoch);
       if (!bars.length) return [];
       if (bars.at(-1).date > checkedDate || !bars.every(openDate)) {
         sawSourceRows = true;
@@ -829,12 +851,9 @@ export class MarketHistory {
         return confirmed.every(({ bar }) => equalPrices(bar, anchor, tolerance)) ? anchor : null;
       }
       if (force || pending.has(finalRawKey)) return null;
-      const cached = previous?.valid && hasFinalizedProof(previous, latestCompleted) ? previous.raw.at(-1) : null;
+      const cached = previous?.valid && previous.proofCalendar === proofCalendar && hasFinalizedProof(previous, latestCompleted) ? previous.raw.at(-1) : null;
       if (cached && rawVotes.every(({ bar }) => equalPrices(bar, cached, tolerance))) return cached;
-      if (requiresFinalProof) return null;
-      // 无分歧且允许单源时保留同源快路径。
-      const first = rawVotes[0]?.bar;
-      return first && deferredAdjustedReports.every(({ lastBar }) => equalPrices(lastBar, first, tolerance)) ? first : null;
+      return null;
     };
     const releaseAdjustedReports = (anchor, exhausted = false) => {
       if (!anchor && !exhausted) return;
@@ -1096,7 +1115,7 @@ export class MarketHistory {
         const supportsFinal = id => {
           const report = finalizedReports.get(id);
           if (!report?.accepted || !equalPrices(report.bar, final, tolerance)) return false;
-          if (!requireFreshFinalProof) return true;
+          if (!force) return true;
           const tail = {
             ...report.bar,
             referencePrevClose: report.bar.referencePrevClose ?? final.referencePrevClose,
@@ -1105,11 +1124,20 @@ export class MarketHistory {
           };
           return report.fresh && finalizedBarPricesConsistent(tail, candidate.raw.at(-2), quote, symbol);
         };
-        const candidateVendors = requireFreshFinalProof ? [...finalizedReports.keys()]
-          : rawCandidates.filter(({ bars }) => bars.at(-1).date === latestCompleted).map(({ id }) => id);
-        const vendors = new Set(candidateVendors.filter(supportsFinal));
+        const vendors = new Set([...finalizedReports.keys()].filter(supportsFinal));
+        const closingVendor = quoteVendor(quote);
+        if (closingVendor && quote.quoteDate === final.date &&
+            getShanghaiTime(quote.quoteObservedAt).minutesOfDay >= 900 &&
+            [quote.open, quote.high, quote.low, quote.price].every(price => price > 0) &&
+            matchesFinalQuote(quote, final, tick) && !volumesDisagree(quote.volume, final.volume) &&
+            !finalizedReports.has(closingVendor)) {
+          vendors.add(closingVendor);
+        }
         // 已核验的同一收盘柱跨日仍保有独立证据，改价时重新取得双源确认。
-        if (!requireFreshFinalProof && previous?.valid && hasFinalizedProof(previous, final.date) &&
+        if (!force && previous?.valid && previous.proofCalendar === proofCalendar &&
+            hasFinalizedProof(previous, final.date) && !pending.has(finalRawKey) &&
+            !previous.raw.at(-1).volumeConflict && !final.volumeConflict &&
+            !volumesDisagree(previous.raw.at(-1).volume, final.volume) &&
             equalPrices(previous.raw.at(-1), final, tick / 2)) {
           for (const vendor of previous.finalizedVendors) {
             if (!finalizedReports.has(vendor) || supportsFinal(vendor)) vendors.add(vendor);
@@ -1118,6 +1146,7 @@ export class MarketHistory {
         if (vendors.size < 2) return false;
         candidate.finalizedDate = final.date;
         candidate.finalizedVendors = [...vendors];
+        candidate.proofCalendar = proofCalendar;
       }
       if (rotationReplay) {
         const bars = snapshotBars(candidate);
@@ -1163,7 +1192,7 @@ export class MarketHistory {
         best = candidate;
         bestVolumeGaps = volumeGaps;
       }
-      return bestVolumeGaps === 0 && (!requireFreshFinalProof || !snapshotBars(best).some(bar => bar.volumeConflict)) &&
+      return bestVolumeGaps === 0 && (!requireSettledRecentVolume || !snapshotBars(best).some(bar => bar.volumeConflict)) &&
         (!sawCorrection || best.correctedReferences.length) && best.raw.length >= requestedCount &&
         (!expectsClose || best.raw.at(-1).date === checkedDate);
     };
@@ -1198,6 +1227,7 @@ export class MarketHistory {
       const received = {};
       const rawRequest = read(source, 'raw', received);
       const [raw, adjusted] = await Promise.all([rawRequest, symbol.kind === 'index' ? rawRequest : read(source, 'qfq', received)]);
+      this.#assertConfigEpoch(configEpoch);
       const accepted = observeSource(source.id, received);
       const byDate = new Map(accepted.raw.map(bar => [bar.date, bar]));
       // 即使整窗不足，通过校验的单柱仍可核验成交。配对继续要求窗口覆盖。
@@ -1209,12 +1239,12 @@ export class MarketHistory {
       else if (candidate) adjustedCandidates.push(candidate);
       if (!waitForAllSources && deferredAdjustedReports.length) releaseAdjustedReports(finalAdjustedAnchor());
       if (!waitForAllSources && (raw.length || adjusted.length || byDate.size || pending.size) && evaluatePairs() && !recheckSettledVolume) {
-        return withRotationBoundaries(best);
+        return withRotationBoundaries({ ...best, [HISTORY_CONFIG_EPOCH]: configEpoch });
       }
     }
     if (waitForAllSources || deferredAdjustedReports.length) {
       releaseAdjustedReports(finalAdjustedAnchor(), true);
-      if (evaluatePairs() && !recheckSettledVolume) return withRotationBoundaries(best);
+      if (evaluatePairs() && !recheckSettledVolume) return withRotationBoundaries({ ...best, [HISTORY_CONFIG_EPOCH]: configEpoch });
     }
     if (!best && needsHistoricalEvidence) {
       // 长窗备用请求可能不可用，已标记的除权日可用只含相邻两日的数据另行核对。
@@ -1231,8 +1261,9 @@ export class MarketHistory {
           recoveredModes.set(source.id, recovered);
           const adjacent = async mode => {
             if (recovered.has(mode)) return [];
-            const bars = await source.bars(context, symbol, { mode, day: checkedDate, through, limit: 2, adjustedDates })
+            const bars = await source.bars(context, symbol, { mode, day: checkedDate, through, limit: 2, adjustedDates, force })
               .catch(error => sourceFailed(error, through));
+            this.#assertConfigEpoch(configEpoch);
             return bars.at(-1)?.date === through && bars.every(openDate) ? bars : [];
           };
           const [raw, qfq] = await Promise.all([adjacent('raw'), adjacent('qfq')]);
@@ -1289,7 +1320,7 @@ export class MarketHistory {
     const pendingCorrection = [...corrections.values()].filter(proof => proof.raw.size < 2)
       .flatMap(proof => proof.dates).sort().at(-1);
     const incomplete = best && best.raw.length < requestedCount;
-    const nearVolumeConflict = requireFreshFinalProof && snapshotBars(best).some(bar => bar.volumeConflict);
+    const nearVolumeConflict = requireSettledRecentVolume && snapshotBars(best).some(bar => bar.volumeConflict);
     if (force && ((contradictsPrevious && (!best || incomplete)) || nearVolumeConflict)) {
       this.store.invalidateMarketHistory(marketKey);
     }
@@ -1351,6 +1382,7 @@ export class MarketHistory {
       }
       throw archiveVerificationError ?? error;
     }
+    best[HISTORY_CONFIG_EPOCH] = configEpoch;
     if (!rotationReplay && best.raw.length < requestedCount) {
       if (!force && archiveVerificationError) {
         return { ...best, archiveLimited: true, archiveRequestedCount: requestedCount, archiveVerificationRequired: true,
@@ -1364,6 +1396,7 @@ export class MarketHistory {
 
   /** 提交日线并将落库的行情版本同步到快照。 */
   publish(symbol, snapshot) {
+    if (HISTORY_CONFIG_EPOCH in snapshot) this.#assertConfigEpoch(snapshot[HISTORY_CONFIG_EPOCH]);
     const result = this.store.publishMarketHistory(symbol, snapshot, { sourceDomain: this.sourceDomain });
     snapshot.priceRevision = result.priceRevision;
     return result;
@@ -1371,9 +1404,19 @@ export class MarketHistory {
 }
 
 /** 双源证明只随已经核验的最后一根收盘柱有效。 */
-function hasFinalizedProof(snapshot, date) {
-  return snapshot?.raw.at(-1)?.date === date && (snapshot.finalizedDate ?? date) === date &&
-    new Set(snapshot.finalizedVendors).size >= 2;
+export function hasFinalizedProof(snapshot, date) {
+  return Boolean(date) && snapshot?.raw?.at(-1)?.date === date && snapshot.finalizedDate === date &&
+    Array.isArray(snapshot.finalizedVendors) &&
+    new Set(snapshot.finalizedVendors.filter(vendor => typeof vendor === 'string' && vendor)).size >= 2;
+}
+
+export function historyCalendarKey(holidays) {
+  return JSON.stringify([...new Set(holidays)].sort());
+}
+
+function quoteVendor(quote) {
+  const vendor = quote?.upstreamVendor || quote?.source?.replace(/^gateway-|-(sandbox|batch)$/g, '');
+  return ['tencent', 'sina', 'eastmoney'].includes(vendor) ? vendor : null;
 }
 
 /** 同一日期缺量不构成新证据；成交性质、除权或限价变化都要重新核验。 */
@@ -1426,7 +1469,7 @@ function closingVolumeEvidence(bar, quote, tick) {
   if (quote?.quoteDate !== bar.date ||
       !Number.isFinite(quote.volume) || getShanghaiTime(quote.quoteObservedAt).minutesOfDay < 900 ||
       !matchesFinalQuote(quote, bar, tick)) return null;
-  const vendor = quote.upstreamVendor || quote.source?.replace(/^gateway-|-(sandbox|batch)$/g, '') || '';
+  const vendor = quoteVendor(quote) ?? '';
   return { volume: quote.volume, vendor };
 }
 
@@ -1589,9 +1632,9 @@ export function extractSegmentedHistory(snapshot, { listedDate = null, requireDa
 }
 
 /** 回测绑定校验成交输入版本，也识别历史窗口追加和失效。 */
-export function marketHistoryVersion(snapshot, requiredThrough = '', { requireDualSource = false } = {}) {
-  if (!snapshot?.valid || !snapshot.raw.length || snapshot.raw.at(-1).date < requiredThrough) return null;
-  if (requireDualSource && !hasFinalizedProof(snapshot, requiredThrough || snapshot.raw.at(-1).date)) return null;
+export function marketHistoryVersion(snapshot, requiredThrough = '') {
+  if (!snapshot?.valid || !snapshot.raw?.length || (requiredThrough && snapshot.raw.at(-1).date !== requiredThrough)) return null;
+  if (!hasFinalizedProof(snapshot, snapshot.raw.at(-1).date)) return null;
   return JSON.stringify([snapshot.kind, snapshot.priceRevision, snapshot.raw[0].date, snapshot.raw.at(-1).date, snapshot.coverageRevision ?? 0]);
 }
 

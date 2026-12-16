@@ -1,7 +1,7 @@
 import { prepareExecutionFixture } from '../test-support/backtestFixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { publishTestHistory, testHistoryLevels, testSignalLevels } from '../test-support/publishedHistory.js';
+import { publishTestHistory, testHistoryLevels, testSignalLevels } from './fixtures/published-daily.mjs';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

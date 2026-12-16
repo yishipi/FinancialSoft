@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createLegacyMinuteArchive, seedLegacyMinuteBar, countLegacyMinuteBars } from '../test-support/legacyMinuteArchive.js';
-import { publishTestHistory, testHistoryLevels, testSignalLevels } from '../test-support/publishedHistory.js';
+import { withFixtureWitness, finalizedTestHistory, publishTestHistory, testHistoryLevels, testSignalLevels } from './fixtures/published-daily.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,8 +40,10 @@ test('行情网关随包交易规则与 Node 使用的规则一致', async () =>
   for (const kind of ['stock', 'etf', 'index']) assert.equal(rules.ticks[kind], priceTick(kind));
 });
 
-function collector(store, get, now) {
-  return new SandboxMarketCollector({ withResident: (_sandbox, run) => run({ context: { request: { get } } }) }, store, { now });
+function collector(store, get, now, { fixtureWitness = false } = {}) {
+  const market = new SandboxMarketCollector({ withResident: (_sandbox, run) => run({ context: { request: { get } } }) }, store, { now });
+  if (fixtureWitness) market.history.configure({ sources: withFixtureWitness(market.history.sources) });
+  return market;
 }
 
 function tradingDays(count) {
@@ -74,8 +76,9 @@ test('风格基准双源核验不能复用已有单源缓存，并与信号校�
       { id: 'tencent', bars: async () => raw },
       { id: 'sina', bars: async () => backupReady ? raw : [] }
     ]);
-    const unproved = await history.read({}, index, 5);
-    assert.equal(marketHistoryVersion(unproved, dates.at(-1), { requireDualSource: true }), null);
+    await assert.rejects(() => history.read({}, index, 5), { code: 'data_unavailable' });
+    store.publishMarketHistory(index, { kind: 'index', raw, adjusted: raw, priceRevision: 0, revisionDates: [] });
+    assert.equal(marketHistoryVersion(store.readMarketHistory(index.tencentCode), dates.at(-1)), null);
     await assert.rejects(() => history.read({}, index, 5, { requireDualSource: true }), { code: 'data_unavailable' });
     backupReady = true;
     const proved = await history.read({}, index, 5, { requireDualSource: true });
@@ -108,7 +111,7 @@ test('每日首次读取核对 SQLite 日线，重启后保留新版本并撤销
     adjustments.add(params[5]);
     requests++;
     return tencent(rows);
-  }, () => Date.parse(checkDate + 'T12:00:00+08:00'));
+  }, () => Date.parse(checkDate + 'T12:00:00+08:00'), { fixtureWitness: true });
   try {
     const item = store.saveWatchItem({ ...symbol, name: '对账测试' });
     const signal = record(store, item, first);
@@ -147,7 +150,7 @@ test('除权日停用旧日 K，核验新复权后重建窗口且只清理该股
   const market = collector(store, async url => {
     if (url.includes('fqkline') && url.includes('sh600000')) return tencent(original, adjusted);
     return offline;
-  }, () => clock);
+  }, () => clock, { fixtureWitness: true });
   market.fetchTencentQuote = async () => {
     const { dateStr } = getShanghaiTime(clock);
     return { name: '复权测试', price: prevClose, open: prevClose, high: prevClose, low: prevClose, prevClose, volume: 200,
@@ -216,7 +219,7 @@ test('除权日参考前收防止旧源回滚，并在重启后关联到迟到�
   let store = new FinancialStore(file);
   const source = { id: 'fixture', bars: async (_context, _symbol, { mode }) =>
     (mode === 'qfq' && postRebase ? adjusted : raw).slice(0, catchup ? 5 : 3) };
-  const create = () => new MarketHistory(store, () => now, [source]);
+  const create = () => new MarketHistory(store, () => now, withFixtureWitness([source]));
   const quote = (quoteDate, time) => ({ quoteDate, quoteObservedAt: at(quoteDate, time), prevClose: 9.99, price: 9.99 });
   try {
     let history = create();
@@ -269,7 +272,7 @@ test('未核验的历史盘口不会在次日进入日 K 或制造除权断点',
   let now = at(earlier);
   let rows = [first];
   const history = new MarketHistory(store, () => now,
-    [{ id: 'fixture', bars: async () => rows.map(date => asBar(day(date))) }]);
+    withFixtureWitness([{ id: 'fixture', bars: async () => rows.map(date => asBar(day(date))) }]));
   const quote = (date, prevClose) => ({ quoteDate: date, quoteObservedAt: at(date), price: 10, prevClose });
   try {
     await history.read({}, symbol, 1, { quote: quote(earlier, 10), requireCurrent: true });
@@ -299,13 +302,14 @@ test('日 K 不把零成交写成锚点，也不接受仅由异常复权差异�
   let now = Date.parse(`${stopped}T10:00:00+08:00`);
   let raw = [asBar(day(first)), asBar(day(second)), asBar(day(last))];
   const adjusted = raw.slice();
-  const history = new MarketHistory(store, () => now, [{
+  const history = new MarketHistory(store, () => now, withFixtureWitness([{
     id: 'fixture', bars: async (_context, _symbol, { mode }) => mode === 'raw' ? raw : adjusted
-  }]);
+  }]));
   await history.read({}, symbol, 3, { quote: { price: 10, prevClose: 10, quoteDate: stopped, quoteObservedAt: now, volume: 0 } });
   assert.deepEqual(store.marketReferences(symbol.tencentCode, stopped), []);
   now = Date.parse(`${stopped}T15:10:00+08:00`);
-  assert.equal((await history.read({}, symbol, 3)).raw.at(-1).date, last);
+  await assert.rejects(history.read({}, symbol, 3), { code: 'data_unavailable' });
+  assert.deepEqual(store.marketReferences(symbol.tencentCode, stopped), []);
   raw = raw.with(1, { ...raw[1], high: 30 });
   await assert.rejects(history.read({}, symbol, 3, { force: true }), { code: 'data_unavailable' });
   assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
@@ -342,7 +346,7 @@ test('窗口额外首柱的修订不影响窗口内更正的双源确认', async
   const store = new FinancialStore(':memory:');
   t.after(() => store.close());
   const [outside, changed, middle, last, today] = tradingDays(5);
-  const now = Date.parse(`${today}T16:00:00+08:00`);
+  const now = Date.parse(`${today}T10:00:00+08:00`);
   const raw = [asBar(day(outside, 10.1)), asBar(day(changed, 10.1)), asBar(day(middle)), asBar(day(last))];
   store.saveMarketReference(symbol.tencentCode, outside, { referencePrevClose: 10, closePrice: 10 }, true);
   store.saveMarketReference(symbol.tencentCode, changed, { referencePrevClose: 10, closePrice: 10 }, true);
@@ -409,6 +413,7 @@ test('腾讯日 K 权益明细或除权标记修订会更新 SQLite 行情版本
   const context = { request: { get: async () => tencent(raw, dates.map(date =>
     date === exDate && event ? [...day(date, 9.5), event] : day(date, 9.5))) } };
   const history = new MarketHistory(store, () => Date.parse(`${dates.at(-1)}T16:00:00+08:00`));
+  history.configure({ sources: withFixtureWitness(history.sources) });
   const refresh = () => history.read(context, symbol, dates.length, { force: true });
   const first = await refresh();
   assert.equal(first.adjusted[exIndex].exRightDistribution, '10派5元');
@@ -461,6 +466,7 @@ test('多次除权后缺少旧原始前收时，仅保留双源证实断点后�
   const history = new MarketHistory(store, () => now, [
     { id: 'primary', bars: async (_, __, { mode }) => (mode === 'raw' ? raw : qfq).slice(lateOnly ? 2 : 0) },
     { id: 'backup', supportsHistoricalThrough: true, bars: async (_, __, { mode, through }) => {
+      if (!through && mode === 'raw') return raw.slice(-1);
       if (!independent || through !== olderExDate) return [];
       lookedUp.push(mode);
       return mode === 'raw' ? raw.slice(0, 2) : qfq.with(1, asBar(day(olderExDate, 9.6))).slice(0, 2);
@@ -520,7 +526,7 @@ test('网关可用新浪历史原始日 K 与东财前复权共同核验旧除�
       let bars = [];
       if (provider === 'tencent') bars = (mode === 'raw' ? raw : adjusted).slice(0, through === olderExDate ? 2 : undefined);
       if (through === olderExDate && provider === 'eastmoney' && mode === 'qfq') bars = historicalAdjusted;
-      if (through === olderExDate && provider === 'sina' && mode === 'raw') bars = raw.slice(0, 2);
+      if (provider === 'sina' && mode === 'raw') bars = through === olderExDate ? raw.slice(0, 2) : raw.slice(-1);
       return { tencentCode, mode, upstreamVendor: provider, bars };
     }
   };
@@ -538,9 +544,9 @@ test('在交易日历删除日期与重新发布上证日 K 时，个股旧评�
   const benchmark = normalizeSymbol('SH000001');
   let now = Date.parse(`${last}T15:10:00+08:00`);
   let rows = [first, removed, last];
-  const history = new MarketHistory(store, () => now, [{
+  const history = new MarketHistory(store, () => now, withFixtureWitness([{
     id: 'fixture', bars: async () => rows.map(date => asBar(day(date)))
-  }]);
+  }]));
   await history.read({}, benchmark, 3);
   const item = store.saveWatchItem({ ...symbol, name: '休市日期复验' });
   const signal = record(store, item, first);
@@ -565,7 +571,7 @@ test('除权后的前复权回写迟到时，按真实断点清理该股票分�
   const adjusted = dates.map(date => asBar(day(date, 9.5)));
   let after = false;
   const history = new MarketHistory(store, () => Date.parse(`${dates[after ? 3 : 2]}T16:00:00+08:00`),
-    [{ id: 'fixture', bars: async (_context, _sym, { mode }) => after ? (mode === 'qfq' ? adjusted : raw) : raw.slice(0, 3) }]);
+    withFixtureWitness([{ id: 'fixture', bars: async (_context, _sym, { mode }) => after ? (mode === 'qfq' ? adjusted : raw) : raw.slice(0, 3) }]));
   try {
     await history.read({}, symbol, 3, { requireCurrent: true });
     const anotherSymbol = '1.601398';
@@ -584,11 +590,13 @@ test('回测缺少预期最新收盘日时暂停，数据补齐后恢复', async
   const [before, today] = tradingDays(2);
   const store = new FinancialStore(':memory:');
   let rows = [day(before)];
+  let time = Date.parse(`${today}T10:00:00+08:00`);
   const market = collector(store, async url => url.includes('fqkline') ? tencent(rows) : offline,
-    () => Date.parse(`${today}T16:00:00+08:00`));
+    () => time, { fixtureWitness: true });
   market.fetchQuoteWithFallback = async () => ({ name: '回测标的' });
   try {
     await market.collectDailyHistory(symbol);
+    time = Date.parse(`${today}T16:00:00+08:00`);
     await assert.rejects(market.collectBacktestHistory(symbol), { code: 'data_unavailable' });
     assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
     rows.push(day(today));
@@ -607,10 +615,10 @@ test('同一收盘日缩为近窗再补回长窗，不能重用原长窗的回�
   let revisedClose = 10;
   const store = new FinancialStore(':memory:');
   try {
-    const history = new MarketHistory(store, () => now, [{
+    const history = new MarketHistory(store, () => now, withFixtureWitness([{
       id: 'fixture', bars: async (_context, _symbol, { limit }) =>
         dates.slice(-limit).map(date => asBar(day(date, date === revisedDate ? revisedClose : 10)))
-    }]);
+    }]));
     const original = await history.read({}, symbol, 360, { requireCurrent: true });
     const item = store.saveWatchItem({ ...symbol, name: '旧收益重验' });
     const signalDate = dates.at(-331);
@@ -821,8 +829,8 @@ test('旧大盘信号的评分和交易日历共用已补回的上证长窗', as
   const store = new FinancialStore(':memory:');
   t.after(() => store.close());
   const benchmark = normalizeSymbol('SH000001', 'index');
-  const history = new MarketHistory(store, () => now, [{ id: 'fixture', bars: async (_context, _symbol, { limit }) =>
-    dates.slice(-limit).map(dayDate => asBar(day(dayDate, dayDate === endDate ? 10.1 : 10))) }]);
+  const history = new MarketHistory(store, () => now, withFixtureWitness([{ id: 'fixture', bars: async (_context, _symbol, { limit }) =>
+    dates.slice(-limit).map(dayDate => asBar(day(dayDate, dayDate === endDate ? 10.1 : 10))) }]));
   await history.read({}, benchmark, 360, { requireCurrent: true });
   const signal = store.recordSignal({ targetKey: 'MARKET', targetName: '大盘', targetKind: 'market',
     action: 'buy', actionLabel: '买入', price: 10, score: 75, confidence: 80, dimensions: [], reasons: [], risks: [],
@@ -894,9 +902,9 @@ test('首次复盘近窗外的旧信号时同步扩大标的和上证日历覆�
     const store = new FinancialStore(':memory:');
     t.after(() => store.close());
     const market = collector(store, async () => offline, () => now);
-    market.history.configure({ sources: [{ id: 'fixture', async bars(_context, _symbol, { limit }) {
+    market.history.configure({ sources: withFixtureWitness([{ id: 'fixture', async bars(_context, _symbol, { limit }) {
       return dates.slice(-limit).map(date => asBar(day(date, date === dates.at(-319) ? 10.1 : 10)));
-    } }] });
+    } }]) });
     await market.collectDailyHistory(symbol, 260, { requireCurrent: true });
     await market.collectBenchmarkHistory(260, { requireCurrent: true });
     const item = store.saveWatchItem({ ...symbol, name: '复盘旧信号' });
@@ -1041,10 +1049,13 @@ test('已拒收的尾柱不提供轮动证明或成交量证据', async t => {
     .some(segment => segment.raw.some(bar => bar.date === latest)));
 
   backup = backup.with(-1, { ...rows.at(-1), volume: 0 });
+  history.configure({ sources: [...history.sources, { id: 'spare', bars: async (_context, _symbol, { mode }) =>
+    mode === 'raw' ? rows.slice(-1) : [] }] });
   const daily = await history.read({}, etf, rows.length, { force: true, requireCurrent: true });
   assert.equal(daily.raw.at(-1).volume, 200);
   assert.equal(Boolean(daily.raw.at(-1).volumeConflict), false);
 
+  history.configure({ sources: history.sources.filter(source => source.id !== 'spare') });
   now = rechecked.retryCoverageAt;
   backup = rows;
   const restored = await readRotation();
@@ -1068,7 +1079,7 @@ test('窗口不足的来源仍可提供有效末日成交反证', async t => {
     let hasOpposition = false;
     const primary = { id: 'primary', async bars(_context, _symbol, { limit }) { return bars.slice(-Math.min(260, limit)); } };
     const backup = { id: 'backup', async bars(_context, _symbol, { mode }) {
-      return hasOpposition && mode === 'raw' ? [{ ...bars.at(-1), volume: 0 }] : [];
+      return mode === 'raw' ? [{ ...bars.at(-1), volume: hasOpposition ? 0 : 200 }] : [];
     } };
     const history = new MarketHistory(store, now, force ? [backup, primary] : [primary, backup]);
     const previous = await history.read({}, symbol, 260, { requireCurrent: true });
@@ -1173,7 +1184,9 @@ test('单源提出的历史收盘更正按影响日期隔离，近窗内仍阻�
     const source = id => ({ id, async bars(_context, _instrument, { limit }) {
       return dates.slice(-limit).map(date => asBar(day(date, corrected && date === correctedDate ? 10.1 : 10)));
     } });
-    const history = new MarketHistory(store, now, [source('primary')]);
+    const history = new MarketHistory(store, now, [source('primary'), {
+      id: 'final-witness', bars: async (_context, _symbol, { mode }) => mode === 'raw' ? [asBar(day(latest))] : []
+    }]);
     const load = limit => history.read({}, symbol, limit, { requireCurrent: true, fallbackLimit: 260 });
     const previous = await load(360);
     corrected = true;
@@ -1295,7 +1308,7 @@ test('与已核验收盘锚点冲突的仅前复权窗口不参与争议', async
   const now = () => Date.parse(`${date}T16:00:00+08:00`);
   const rows = dates.map(date => asBar(day(date)));
   const staleAdjusted = dates.map(date => asBar(day(date, 9.8)));
-  const quote = { ...rows.at(-1), price: 10, prevClose: 10, quoteDate: date,
+  const quote = { ...rows.at(-1), source: 'sina-sandbox', price: 10, prevClose: 10, quoteDate: date,
     quoteObservedAt: Date.parse(`${date}T15:00:00+08:00`) };
   for (const useQuote of [true, false]) await t.test(useQuote ? '当日收盘报价' : '双源定稿原价', async t => {
     const store = new FinancialStore(':memory:');
@@ -1325,7 +1338,7 @@ test('前复权末日收盘相同但前收冲突时先拒绝该窗口', async t 
     { id: 'adjusted-only', bars: async (_context, _symbol, { mode }) => mode === 'qfq' ? wrongPrior : [] },
     { id: 'healthy', bars: async () => rows }
   ]);
-  const quote = { ...rows.at(-1), price: 10, prevClose: 10, quoteDate: date,
+  const quote = { ...rows.at(-1), source: 'sina-sandbox', price: 10, prevClose: 10, quoteDate: date,
     quoteObservedAt: Date.parse(`${date}T15:00:00+08:00`) };
   const result = await history.read({}, symbol, 5, { quote, requireCurrent: true });
   assert.deepEqual(result.sources, ['healthy', 'healthy']);
@@ -1447,6 +1460,7 @@ test('除权两日补查的原价冲突进入统一登记，双源一致后才�
   const history = new MarketHistory(store, () => Date.parse(`${last}T16:00:00+08:00`), [
     { id: 'primary', async bars(_context, _symbol, { mode }) { return mode === 'raw' ? raw : adjusted; } },
     { id: 'backup', supportsHistoricalThrough: true, async bars(_context, _symbol, { mode, through }) {
+      if (!through && mode === 'raw') return raw.slice(-1);
       if (through !== exDate) return [];
       return mode === 'raw' ? [raw[0], asBar(day(exDate, backupClose))] : adjusted.slice(0, 2);
     } }
@@ -1486,7 +1500,8 @@ test('两次除权后两日补查与长窗的前复权按各自截止日核验',
           if (mode === 'raw') return raw.slice(0, 2);
           return disagree && id === 'backup' ? adjacentAdjusted.with(0, asBar(day(before, 9.8))) : adjacentAdjusted;
         }
-        if (through || id !== 'primary') return [];
+        if (through) return [];
+        if (id !== 'primary') return mode === 'raw' ? raw.slice(-1) : [];
         return mode === 'raw' ? raw : adjusted;
       } })));
     const load = () => history.read({}, symbol, dates.length, { requireCurrent: true });
@@ -1522,6 +1537,7 @@ test('除权两日补查能把验证地址传到实盘，其他来源核验成�
       return [];
     } },
     { id: 'backup', supportsHistoricalThrough: true, async bars(_context, _symbol, { mode, through }) {
+      if (!through && mode === 'raw') return raw.slice(-1);
       return backupReady && through === exDate ? (mode === 'raw' ? raw : qfq).slice(0, 2) : [];
     } }
   ] });
@@ -1566,9 +1582,9 @@ test('远端除权补查需要验证时回测继续使用已核验近窗并保�
             return mode === 'qfq' && d === exDate ? { ...bar, exRightPreviousDate: before } : bar;
           });
         } },
-        { id: 'challenge', supportsHistoricalThrough: true, async bars(_context, _symbol, { through }) {
+        { id: 'challenge', supportsHistoricalThrough: true, async bars(_context, _symbol, { mode, through }) {
           if (through === exDate) throw challenge;
-          return [];
+          return !through && mode === 'raw' ? [asBar(day(last))] : [];
         } }
       ] });
       return market;
@@ -1769,11 +1785,14 @@ test('备用源首次返回短窗时保留验证提示，并补查更完整的�
       collectorFactory: (_sandbox, store) => {
         const market = collector(store, async () => offline, () => Date.parse(`${latest}T16:00:00+08:00`));
         market.fetchQuoteWithFallback = async () => ({ name: '备用短窗验证' });
-        market.history.configure({ sources: ['primary', 'backup'].map(id => ({ id, async bars(_context, instrument, { limit }) {
+        market.history.configure({ sources: ['primary', 'backup', 'witness'].map(id => ({ id, async bars(_context, instrument, { mode, limit }) {
           if (instrument.kind === 'index') return dates.slice(-limit).map(date => asBar(day(date)));
           requested.push(limit);
           if (verificationComplete) return dates.slice(-limit).map(date => asBar(day(date)));
           const short = limit <= 262;
+          if (id === 'witness') {
+            return mode !== 'raw' || (short && ['empty', 'conflict'].includes(nearMode)) ? [] : [asBar(day(latest, short && nearMode === 'corrected' ? 10.1 : 10))];
+          }
           if (id === 'primary' && (!short || ['empty', 'smaller', 'corrected'].includes(nearMode))) throw challenge;
           if (short && nearMode === 'empty') return [];
           let count = id === 'backup' ? Math.min(available, limit) : limit;
@@ -1833,7 +1852,8 @@ test('网关长窗需要验证后，近窗仍必须重新取得两家原价证�
   const history = new MarketHistory(store, () => Date.parse(`${latest}T16:00:00+08:00`),
     ['primary', 'backup'].map(id => ({ id, async bars(_context, _instrument, { limit }) {
       if (challenged && id === 'primary' && limit > 262) throw challenge;
-      if (challenged && id === 'backup' && limit <= 262 && !allowNearBackup) return [];
+      if (challenged && id === 'backup' && !allowNearBackup && limit <= 262) return [];
+      if (challenged && id === 'backup' && limit > 262) throw challenge;
       return dates.filter(date => date <= latest).slice(-limit).map(date => asBar(day(date)));
     } })), { sourceDomain: 'gateway' });
   const load = () => history.read({}, symbol, 360, { requireCurrent: true, fallbackLimit: 260 });
@@ -1863,10 +1883,10 @@ test('有效吊灯检查点在建仓日超出近窗时仍可依靠近窗续算',
     quoteObservedAt: Date.parse(`${date}T15:00:00+08:00`) };
   market.fetchTencentQuote = async () => quote;
   const requests = [];
-  market.history.configure({ sources: [{ id: 'fixture', async bars(_context, instrument, { limit }) {
+  market.history.configure({ sources: withFixtureWitness([{ id: 'fixture', async bars(_context, instrument, { limit }) {
     if (instrument.kind === 'stock') requests.push(limit);
     return limit > 262 ? [] : rows.slice(-limit);
-  } }] });
+  } }]) });
   const snapshot = await market.history.read({}, symbol, 260, { quote, requireCurrent: true });
   const item = store.saveWatchItem({ ...symbol, name: quote.name, preferredStrategy: 'atr_vol_trend', positionStatus: 'holding',
     holdingShares: 100, costPrice: 10, positionOpenedAt: `${dates[0]}T10:00:00+08:00` });
@@ -2185,7 +2205,7 @@ test('长窗重复遇到同一旧断点保留近窗信号，近窗修订和越�
   let market;
   const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, collectorFactory: (_sandbox, store) => {
     market = collector(store, async () => offline, () => now);
-    market.history.configure({ sources: [source] });
+    market.history.configure({ sources: withFixtureWitness([source]) });
     market.fetchQuoteWithFallback = async () => ({ name: '近窗核验测试' });
     return market;
   } });
@@ -2362,9 +2382,9 @@ test('回测交付前风格基准换版时只撤下第 9 套的排名和绑定',
   let updateDuringCollection = false;
   const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, marketMode: 'sandbox',
     collectorFactory: (_sandbox, store) => {
-      const publish = (instrument, raw, priceRevision) => store.publishMarketHistory(instrument, {
+      const publish = (instrument, raw, priceRevision) => store.publishMarketHistory(instrument, finalizedTestHistory({
         kind: instrument.kind, raw, adjusted: raw, priceRevision, revisionDates: [], finalizedDate: last, finalizedVendors: ['one', 'two']
-      });
+      }));
       publish(symbol, bars, 1);
       publish(sh, benchmark, 1);
       publish(style, benchmark, 1);
@@ -2505,7 +2525,7 @@ test('手动重建拒绝缩短或现价口径不符，次日失败停用旧版�
     if (mode === 'short') return tencent(raw.slice(-1));
     if (mode === 'wrong-basis') return tencent(raw, raw.map(row => day(row[0], 7)));
     return tencent(raw);
-  }, () => Date.parse(checkDate + 'T12:00:00+08:00'));
+  }, () => Date.parse(checkDate + 'T12:00:00+08:00'), { fixtureWitness: true });
   try {
     await market.collectDailyHistory(symbol, 360);
     mode = 'short';
@@ -2517,6 +2537,7 @@ test('手动重建拒绝缩短或现价口径不符，次日失败停用旧版�
     await assert.rejects(market.collectDailyHistory(symbol, 360), { status: 502 });
     assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
     mode = 'healthy';
+    checkDate = days[80];
     assert.equal((await market.collectDailyHistory(symbol, 360)).raw.length, 80);
     assert.equal(store.readMarketHistory(symbol.tencentCode).valid, true);
   } finally { store.close(); }
@@ -2529,7 +2550,7 @@ test('首次日线主源只返回一根时选择覆盖完整的备用源', async
   const market = collector(store, async url => {
     if (!url.includes('fqkline')) return offline;
     return tencent(url.includes('web.ifzq') ? raw.slice(-1) : raw);
-  }, () => Date.parse(dates[124] + 'T16:00:00+08:00'));
+  }, () => Date.parse(dates[119] + 'T16:00:00+08:00'), { fixtureWitness: true });
   try {
     assert.equal((await market.collectDailyHistory(symbol, 120)).raw.length, 120);
   } finally { store.close(); }
@@ -2575,6 +2596,8 @@ test('腾讯不复权坏行时使用新浪配对，第三方原始线不能冒�
       if (url.includes('getKLineData')) return json(rows.map(([date]) => ({ day: date, open: 10, close: 10, high: 10, low: 10, volume: 20_000 })));
       return offline;
     }, () => Date.parse(dates[2] + 'T12:00:00+08:00'));
+    market.history.configure({ sources: [...market.history.sources, { id: 'fixture-raw-witness',
+      bars: async (_context, _symbol, { mode }) => mode === 'raw' ? rows.slice(-1).map(asBar) : [] }] });
     const result = await market.collectDailyHistory(symbol, 60);
     assert.deepEqual(result.raw, rows.map(asBar));
     assert.deepEqual(store.readMarketHistory(symbol.tencentCode).sources, ['sina', 'tencent']);
@@ -2632,7 +2655,7 @@ test('冷采集识别除权并暂停估值，确认实际账本后不会因重�
   const adjusted = [day(before, 5), day(date, 5)];
   try {
     const market = collector(store, async url => url.includes('fqkline') ? tencent(raw, adjusted) : offline,
-      () => now);
+      () => now, { fixtureWitness: true });
     market.fetchTencentQuote = async () => quote;
     const scanner = new MarketScanner(store, {}, market, { enabledChannels: () => [] });
     const item = store.saveWatchItem({ ...symbol, name: '持仓测试', positionStatus: 'holding',
@@ -2673,13 +2696,13 @@ test('没有实时盘口时，以已核验权益披露在冷采集或已有缓�
       try {
         const item = store.saveWatchItem({ ...symbol, name: '小额派现', positionStatus: 'holding',
           positionOpenedAt: before + 'T10:00:00+08:00', costPrice: 10, holdingShares: 100 });
-        if (cached) store.publishMarketHistory(symbol, {
+        if (cached) store.publishMarketHistory(symbol, finalizedTestHistory({
           kind: 'stock', raw, adjusted, checkedDate: date, checkedAfterClose: true, requestedCount: 2,
           priceRevision: 0, revisionDates: [], calendarRevisionDates: [], highRevisionDates: []
-        });
-        const history = new MarketHistory(store, () => Date.parse(date + 'T16:00:00+08:00'), [{
+        }));
+        const history = new MarketHistory(store, () => Date.parse(date + 'T16:00:00+08:00'), withFixtureWitness([{
           id: 'fixture', bars: async (_context, _symbol, { mode }) => cached ? [] : mode === 'qfq' ? adjusted : raw
-        }]);
+        }]));
         const result = await history.read({}, symbol, 2);
         assert.equal(result.lastStockRebaseDate, date);
         assert.equal(store.watchItem(item.id).pendingValuationRebaseDate, date);
@@ -2699,9 +2722,9 @@ test('盘口和权益说明缺失时仍暂停跨断点估值，并保留窗口�
   try {
     const item = store.saveWatchItem({ ...symbol, name: '价格换口径', positionStatus: 'holding',
       positionOpenedAt: before + 'T10:00:00+08:00', costPrice: 20, holdingShares: 1000 });
-    const history = new MarketHistory(store, () => now, [{
+    const history = new MarketHistory(store, () => now, withFixtureWitness([{
       id: 'fixture', bars: async (_context, _symbol, { mode }) => mode === 'qfq' ? adjusted : raw
-    }]);
+    }]));
     const first = await history.read({}, symbol, 2, { requireCurrent: true });
     assert.equal(first.raw[0].date, breakDate);
     assert.equal(first.lastPriceBasisBreak.date, breakDate);
@@ -2744,9 +2767,9 @@ test('盘前确认不覆盖盘后发现的断点，旧凭证不能确认修订�
     const confirm = { positionStatus: 'holding', confirmCurrentBasis: true, holdingShares: 1000 };
     const morning = store.updateWatchPosition(item.id, { ...confirm, costPrice: 20 });
     t.mock.timers.setTime(at('16:00'));
-    const history = new MarketHistory(store, () => Date.now(), [{
+    const history = new MarketHistory(store, () => Date.now(), withFixtureWitness([{
       id: 'fixture', bars: async (_context, _symbol, { mode }) => mode === 'qfq' ? adjusted : raw
-    }]);
+    }]));
     const first = await history.read({}, symbol, 2, { requireCurrent: true });
     const readHolding = () => buildDailyReviewSnapshot(store, { reviewDate: date, nowMs: Date.now() }).portfolio.holdings[0];
     const initialHolding = readHolding();
@@ -2784,13 +2807,13 @@ test('在途采集发布的跨日断点必须由持仓明确确认后才能恢�
   try {
     const item = store.saveWatchItem({ ...symbol, name: '在途采集估值', positionStatus: 'holding',
       positionOpenedAt: openedDate + 'T10:00:00+08:00', costPrice: 20, holdingShares: 1000 });
-    const history = new MarketHistory(store, () => Date.now(), [{
+    const history = new MarketHistory(store, () => Date.now(), withFixtureWitness([{
       id: 'fixture', bars: async (_context, _symbol, { mode }) => {
         requested.resolve();
         await release.promise;
         return mode === 'qfq' ? adjusted : raw;
       }
-    }]);
+    }]));
     const confirm = { positionStatus: 'holding', confirmCurrentBasis: true, holdingShares: 1000 };
     const refreshing = history.read({}, symbol, 3, { requireCurrent: true });
     let earlyConfirmation;
@@ -2828,7 +2851,7 @@ test('持仓期间的最高价更正后以原始日线重建峰值', async () =>
   rows[2][3] = 11;
   const now = () => Date.parse(date + 'T16:00:00+08:00');
   const store = new FinancialStore(':memory:');
-  const market = collector(store, async url => url.includes('fqkline') ? tencent(rows) : offline, now);
+  const market = collector(store, async url => url.includes('fqkline') ? tencent(rows) : offline, now, { fixtureWitness: true });
   try {
     market.fetchTencentQuote = async () => ({ name: '峰值复验', quoteDate: date, quoteObservedAt: now(), price: 10, open: 10, prevClose: 10, high: 10, low: 10 });
     const scanner = new MarketScanner(store, {}, market, { enabledChannels: () => [] });
@@ -2851,8 +2874,8 @@ test('日高修订重建自动峰值时保留用户登记的峰值', t => {
     positionOpenedAt: entry, costPrice: 100, peakPrice: 120 });
   store.updateWatchPeakPrice(item.id, 125);
   const bars = [asBar(day(entry, 100)), asBar(day(revised, 105))];
-  store.publishMarketHistory(symbol, { kind: symbol.kind, raw: bars, adjusted: bars, priceRevision: 1,
-    revisionDates: [revised], calendarRevisionDates: [], highRevisionDates: [revised] });
+  store.publishMarketHistory(symbol, finalizedTestHistory({ kind: symbol.kind, raw: bars, adjusted: bars, priceRevision: 1,
+    revisionDates: [revised], calendarRevisionDates: [], highRevisionDates: [revised] }));
   const pending = store.watchItem(item.id);
   assert.equal(pending.peakNeedsReview, 1);
   const restored = store.restoreWatchPeakPrice(pending, { entryDayHigh: 100, highAfterEntry: 105 });
@@ -2929,7 +2952,7 @@ test('日线缺量不产生量比，成交量更正会停用旧的信号行情�
   let rows = dates.slice(0, 7).map(date => day(date));
   const store = new FinancialStore(':memory:');
   const now = Date.parse(dates[6] + 'T16:00:00+08:00');
-  const market = collector(store, async url => url.includes('fqkline') ? tencent(rows) : offline, () => now);
+  const market = collector(store, async url => url.includes('fqkline') ? tencent(rows) : offline, () => now, { fixtureWitness: true });
   try {
     await market.collectDailyHistory(symbol, 7);
     const previous = store.readMarketHistory(symbol.tencentCode);
@@ -3147,7 +3170,7 @@ test('第 9 套除权日盘中新建仓等定稿，随后以新口径锚定 ATR'
   const market = collector(store, async url => url.includes('fqkline')
     ? tencent(finalized ? historical.concat([entryBar]) : historical,
       finalized ? adjusted.concat([finalAdjusted]) : adjusted)
-    : offline, clock);
+    : offline, clock, { fixtureWitness: true });
   market.fetchTencentQuote = async () => ({
     name: '除权测试', quoteDate: entryDate, quoteObservedAt: finalized ? Date.parse(entryDate + 'T15:00:00+08:00') : clock(),
     prevClose: 10, price: 10.2, open: 10.2, high: 10.3, low: 9.9, volume: 200
@@ -3177,7 +3200,7 @@ test('第 9 套长持仓从已核验游标恢复，首柱缺前收不会阻塞�
   const clock = () => Date.parse(today + 'T16:00:00+08:00');
   const rows = dates.slice(10, 270).map((date, index) => [date, 10, 10, index === 1 ? 10.5 : 10.2, 9.8, 200]);
   const get = async url => url.includes('fqkline') ? tencent(rows) : offline;
-  const market = collector(store, get, clock);
+  const market = collector(store, get, clock, { fixtureWitness: true });
   market.fetchTencentQuote = async () => ({ name: '长持仓', quoteDate: today,
     quoteObservedAt: Date.parse(today + 'T15:00:00+08:00'), price: 10, prevClose: 10,
     open: 10, high: 10.2, low: 9.8, volume: 200 });
@@ -3248,8 +3271,8 @@ test('过期吊灯检查点和强制重建都补齐建仓前成交量', async t 
     const missing = bars.with(35, { ...bars[35], volume: null });
     const item = store.saveWatchItem({ ...symbol, name: '检查点核验', preferredStrategy: 'atr_vol_trend',
       positionStatus: 'holding', holdingShares: 100, costPrice: 10, positionOpenedAt: dates[42] + 'T10:00:00+08:00' });
-    store.publishMarketHistory(symbol, { kind: 'stock', raw: missing, adjusted: missing, priceRevision: 2,
-      checkedDate: dates.at(-2), revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] });
+    store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'stock', raw: missing, adjusted: missing, priceRevision: 2,
+      checkedDate: dates.at(-2), revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] }));
     store.updateWatchChandelierState(item.id, { stopAnchorBasisAt: item.positionOpenedAt,
       stopHistoryRevision: force ? 'sandbox:2' : 'sandbox:1', stopInitPrice: 9, stopEffectivePrice: 9, stopStage: 'init',
       stopLastFinalizedDate: dates.at(-2) });
@@ -3339,7 +3362,8 @@ test('单标盘中采集遇到上证首源滞后会启用备用源日历', async
   const bars = dates.slice(0, -1).map(date => asBar(day(date)));
   market.history.sources = [
     { id: 'primary', bars: async (_, symbol) => symbol.kind === 'index' ? bars.slice(0, -1) : bars },
-    { id: 'backup', bars: async (_, symbol) => symbol.kind === 'index' ? bars : [] }
+    { id: 'backup', bars: async (_, symbol) => symbol.kind === 'index' ? bars : [] },
+    { id: 'final-witness', bars: async (_, __, { mode }) => mode === 'raw' ? bars.slice(-1) : [] }
   ];
   market.fetchTencentQuote = async () => ({ name: '基准测试', quoteDate, quoteObservedAt: now(),
     price: 10, prevClose: 10, open: 10, high: 10, low: 10, volume: 200 });
@@ -3359,7 +3383,7 @@ test('风格基准停报时，个股定稿触发的吊灯仍可入账和推送�
   const now = () => Date.parse(date + 'T16:00:00+08:00');
   const observed = Date.parse(date + 'T15:00:00+08:00');
   const bars = dates.map(day => ({ date: day, open: 10, close: day === date ? 9 : 10, high: 10, low: day === date ? 9 : 9.9, volume: 200 }));
-  store.publishMarketHistory(symbol, { kind: 'stock', raw: bars, adjusted: bars, priceRevision: 1, revisionDates: [] });
+  store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'stock', raw: bars, adjusted: bars, priceRevision: 1, revisionDates: [] }));
   store.saveSettings({ alertOnWatchlistSignal: true, alertMinLevel: 'actionable', llm: { enabled: false },
     push: { bark: { enabled: true, deviceKey: 'fixture' } } });
   const item = store.saveWatchItem({ ...symbol, name: '吊灯测试', preferredStrategy: 'atr_vol_trend',
@@ -3416,7 +3440,7 @@ test('个股吊灯退出不依赖深市广度或资金流，展示和推送仍�
   const sh = { kind: 'index', secid: '1.000001', tencentCode: 'sh000001' };
   const shBars = dates.map(date => ({ date, open: 3000, high: 3010, low: 2990, close: 3000, volume: 1000 }));
   for (const [instrument, raw] of [[symbol, bars], [sh, shBars]]) {
-    store.publishMarketHistory(instrument, { kind: instrument.kind, raw, adjusted: raw, priceRevision: 1, revisionDates: [] });
+    store.publishMarketHistory(instrument, finalizedTestHistory({ kind: instrument.kind, raw, adjusted: raw, priceRevision: 1, revisionDates: [] }));
   }
   store.saveSettings({ alertOnWatchlistSignal: true, alertMinLevel: 'actionable', llm: { enabled: false },
     push: { bark: { enabled: true, deviceKey: 'fixture' } } });
@@ -3491,7 +3515,7 @@ test('吊灯不采信零成交的高低价，复牌日只按真实定稿收盘�
     return mark == null ? { date, open: 10, high: 10.1, low: 9.9, close: 10, volume: 200 }
       : { date, open: mark, high: mark, low: mark, close: mark, volume: 0 };
   });
-  const history = new MarketHistory(store, now, [{ id: 'daily', supports: () => true, bars: async () => bars }]);
+  const history = new MarketHistory(store, now, withFixtureWitness([{ id: 'daily', supports: () => true, bars: async () => bars }]));
   const snapshot = await history.read({}, symbol, bars.length, { requireCurrent: true });
   assert.equal(snapshot.raw.at(-1).volume, 0, '零成交日保留为日历证据');
   const item = store.saveWatchItem({ ...symbol, name: '停牌测试', preferredStrategy: 'atr_vol_trend',
@@ -3567,7 +3591,7 @@ test('全量扫盘和定时简报各自保留独立的吊灯退出', async t => 
     t.after(() => store.close());
     for (const item of store.listWatchlist()) store.deleteWatchItem(item.id, item.decisionRevision);
     for (const [instrument, raw] of [[symbol, bars], [sh, shBars]]) {
-      store.publishMarketHistory(instrument, { kind: instrument.kind, raw, adjusted: raw, priceRevision: 1, revisionDates: [] });
+      store.publishMarketHistory(instrument, finalizedTestHistory({ kind: instrument.kind, raw, adjusted: raw, priceRevision: 1, revisionDates: [] }));
     }
     store.saveSettings({ alertOnWatchlistSignal: true, alertMinLevel: 'actionable', llm: { enabled: false },
       push: { bark: { enabled: true, deviceKey: 'fixture' } } });
@@ -3654,7 +3678,7 @@ test('实盘缺量停在上一检查点，同日收盘盘口可修补缓存并�
   const bars = dates.slice(0, -1).map(day => ({ date: day, open: 10, high: 10, low: day === date ? 9 : 9.9,
     close: day === date ? 9 : 10, volume: day === date ? null : 200 }));
   let reads = 0;
-  const history = new MarketHistory(store, now, [{ id: 'daily', supports: () => true, bars: async () => { reads++; return bars; } }]);
+  const history = new MarketHistory(store, now, withFixtureWitness([{ id: 'daily', supports: () => true, bars: async () => { reads++; return bars; } }]));
   const item = store.saveWatchItem({ ...symbol, name: '缺量测试', preferredStrategy: 'atr_vol_trend',
     positionStatus: 'holding', costPrice: 10, holdingShares: 100, positionOpenedAt: dates[20] + 'T10:00:00+08:00' });
   store.saveSettings({ alertOnWatchlistSignal: true, alertMinLevel: 'actionable', llm: { enabled: false },
@@ -3963,9 +3987,9 @@ test('缺量日 K 到期普通重试，并可从同价格口径的备用原始�
   const store = new FinancialStore(':memory:');
   t.after(() => store.close());
   let clock = Date.parse(date + 'T15:10:00+08:00'), volume = null, calls = 0;
-  const history = new MarketHistory(store, () => clock, [{ id: 'primary',
+  const history = new MarketHistory(store, () => clock, withFixtureWitness([{ id: 'primary',
     bars: async () => { calls++; return createBars(date, volume); }
-  }]);
+  }]));
   const read = () => history.read({}, symbol, dates.length, { quote, requireCurrent: true });
   const first = await read();
   assert.equal(first.raw.at(-1).volume, null);
@@ -4114,11 +4138,11 @@ test('收盘盘口报零且日 K 报有成交时，跨日及价格修订仍等�
       ? { date: day, open: 9.1, high: 9.1, low: 9.1, close: 9.1, volume: 200 }
       : { date: day, open: 10, high: 10.1, low: 9.9, close: 10, volume: 200 });
     let clock = Date.parse(date + 'T15:10:00+08:00');
-    let primaryAvailable = true;
     let spare;
     const history = new MarketHistory(store, () => clock, [
-      { id: 'tencent', bars: async () => primaryAvailable ? bars : [] },
-      { id: 'sina', bars: async (_context, _symbol, { mode }) => mode === 'raw' ? spare ?? [] : [] }
+      { id: 'tencent', bars: async () => bars },
+      { id: 'sina', bars: async (_context, _symbol, { mode }) => mode === 'raw' ? spare ??
+        [{ ...bars.at(-1), volume: null }] : [] }
     ]);
     const quote = { ...bars.at(-1), price: 9.1, prevClose: 10, name: '收盘冲突测试', quoteDate: date,
       quoteObservedAt: Date.parse(date + 'T15:00:00+08:00'), volume: 0, source: 'gateway-tencent', upstreamVendor: 'tencent' };
@@ -4133,7 +4157,6 @@ test('收盘盘口报零且日 K 报有成交时，跨日及价格修订仍等�
       store.updateWatchChandelierState(item.id, evaluateLiveChandelierState({ item, verifiedBars: first.raw,
         calendarDates: dates, currentHistoryRevision: 'sandbox:' + first.priceRevision, nowMs: clock }).persist);
       assert.equal(store.watchItem(item.id).stopLastFinalizedDate, date);
-      primaryAvailable = false;
     }
     const conflict = await read(quote);
     assert.equal(conflict.valid, true, '上游暂不可用时保留已核验的价格');
@@ -4141,7 +4164,6 @@ test('收盘盘口报零且日 K 报有成交时，跨日及价格修订仍等�
     assert.equal(conflict.raw.at(-1).volumeConflict, true);
     assert.equal(store.watchItem(item.id).stopLastFinalizedDate, null);
 
-    primaryAvailable = true;
     if (!cached) bars[bars.length - 1] = { ...bars.at(-1), low: 9.09 };
     clock = Date.parse(nextDay + 'T11:00:00+08:00');
     const live = { date: nextDay, price: 9.9, open: 9.8, high: 9.9, low: 9.7, close: 9.9, prevClose: 9.1,
@@ -4202,7 +4224,7 @@ test('新持仓的 ATR 锚点成交未知时暂停，补齐建仓前成交证据
         if (mode !== 'raw') return [];
         if (sym.kind === 'index') return through(index);
         backupReads++;
-        return backupAvailable ? through(raw) : [];
+        return backupAvailable ? through(raw) : [{ ...through(raw).at(-1), volume: null }];
       } }
     ] });
     const quote = volume => ({ ...raw.find(bar => bar.date === checkingDate), price: raw.find(bar => bar.date === checkingDate).close,
@@ -4272,10 +4294,10 @@ test('原始日 K 成交状态相反时保留价格证明，所有策略暂停�
     market.history.configure({ sourceDomain: dual ? 'gateway' : 'sandbox', sources: [
       { id: 'tencent', bars: async (_ctx, sym) => sym.kind === 'index' ? shBars : raw },
       { id: 'sina', bars: async (_ctx, sym, { mode }) => {
-        if (mode !== 'raw' || !dual) return [];
+        if (mode !== 'raw') return [];
         if (sym.kind === 'index') return shBars;
         backupReads++;
-        return raw.with(-1, { ...raw.at(-1), volume: 0 });
+        return dual ? raw.with(-1, { ...raw.at(-1), volume: 0 }) : [{ ...raw.at(-1), volume: null }];
       } }
     ] });
     if (warm) {
@@ -4330,8 +4352,8 @@ test('同日历史换版后，全量扫盘返回当前暂停诊断而非旧卖�
     : { date: day, open: 10, close: 10, high: 10.1, low: 9.9, volume: 200 });
   const index = normalizeSymbol('sh000001', 'index');
   const shBars = raw.map(bar => ({ ...bar, open: 3000, close: 3000, high: 3010, low: 2990 }));
-  store.publishMarketHistory(index, { kind: 'index', raw: shBars, adjusted: shBars, priceRevision: 1, revisionDates: [] });
-  store.publishMarketHistory(symbol, { kind: 'stock', raw, adjusted: raw, priceRevision: 1, revisionDates: [] });
+  store.publishMarketHistory(index, finalizedTestHistory({ kind: 'index', raw: shBars, adjusted: shBars, priceRevision: 1, revisionDates: [] }));
+  store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'stock', raw, adjusted: raw, priceRevision: 1, revisionDates: [] }));
   const item = store.saveWatchItem({ ...symbol, name: '扫盘版本测试', preferredStrategy: 'atr_vol_trend', positionStatus: 'holding',
     costPrice: 10, holdingShares: 100, positionOpenedAt: dates[20] + 'T10:00:00+08:00' });
   store.saveSettings({ alertOnWatchlistSignal: true, alertMinLevel: 'actionable', llm: { enabled: false },
@@ -4349,8 +4371,8 @@ test('同日历史换版后，全量扫盘返回当前暂停诊断而非旧卖�
   }, { sendSignal: async () => { sent++; return { sent: true }; } });
   const previousScan = (await scanner.scanNow()).targets[0];
   assert.equal(previousScan.action, 'sell');
-  store.publishMarketHistory(symbol, { kind: 'stock', raw: raw.with(-2, { ...raw.at(-2), volume: null, volumeConflict: true }),
-    adjusted: raw, priceRevision: 2, revisionDates: [previous] });
+  store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'stock', raw: raw.with(-2, { ...raw.at(-2), volume: null, volumeConflict: true }),
+    adjusted: raw, priceRevision: 2, revisionDates: [previous] }));
   const scan = await scanner.scanNow();
   assert.match(scan.errors[0].error, /日 K 成交证据冲突/);
   assert.equal(scan.targets[0].action, 'hold');
@@ -4370,11 +4392,11 @@ test('没有取得新行情的补量重试保留价格版本，收到冲突价�
     low: day === date ? 9 : 9.9, close: day === date ? 9 : 10, volume: day === date ? null : 200 }));
   const quote = { ...bars.at(-1), price: 9, prevClose: 10, quoteDate: date,
     quoteObservedAt: Date.parse(date + 'T15:00:00+08:00') };
-  const history = new MarketHistory(store, () => clock, [{ id: 'daily', bars: async () => {
+  const history = new MarketHistory(store, () => clock, withFixtureWitness([{ id: 'daily', bars: async () => {
     calls++;
     if (unavailable) throw new Error('上游暂不可用');
     return conflict ? bars.with(-1, { ...bars.at(-1), close: 9.8 }) : bars;
-  } }]);
+  } }]));
   const read = () => history.read({}, symbol, dates.length, { quote, requireCurrent: true });
   const initial = await read();
   clock = initial.retryCoverageAt;

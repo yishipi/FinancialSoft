@@ -1,3 +1,4 @@
+import { finalizedTestHistory } from './fixtures/published-daily.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
@@ -357,7 +358,7 @@ test('SQLite sourceDomain 缓存隔离：从 gateway 回滚到 sandbox 失效异
     let sandboxFetches = 0;
     const sbSource = { id: 'tencent', async bars() { sandboxFetches++; return sandboxBars; } };
     const sbHistory = new MarketHistory(store, () => now, [sbSource], { sourceDomain: 'sandbox' });
-    const sbQuote = { quoteDate: '2026-11-30', quoteObservedAt: Date.parse('2026-11-30T15:00:00+08:00'), price: 10.2, prevClose: 10, open: 10, high: 10.3, low: 9.9, volume: 110 };
+    const sbQuote = { source: 'sina-sandbox', quoteDate: '2026-11-30', quoteObservedAt: Date.parse('2026-11-30T15:00:00+08:00'), price: 10.2, prevClose: 10, open: 10, high: 10.3, low: 9.9, volume: 110 };
     const recovered = await sbHistory.read(null, symbol, 3, { quote: sbQuote, requireCurrent: true });
     assert.ok(sandboxFetches >= 2);
     assert.equal(recovered.raw.at(-1).close, 10.2);
@@ -622,8 +623,8 @@ test('大盘新定稿版本可接替稍晚的旧时间戳，旧信号仍不可�
   const symbol = normalizeSymbol('sh000001');
   const publish = (domain, revision) => {
     const bar = { date, open: 3000, high: 3010, low: 2990, close: 3000, volume: 100 };
-    store.publishMarketHistory(symbol, { kind: 'index', raw: [bar], adjusted: [bar], priceRevision: revision,
-      revisionDates: [], calendarRevisionDates: [], finalizedDate: date, finalizedVendors: ['tencent', 'sina'] }, { sourceDomain: domain });
+    store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'index', raw: [bar], adjusted: [bar], priceRevision: revision,
+      revisionDates: [], calendarRevisionDates: [], finalizedDate: date, finalizedVendors: ['tencent', 'sina'] }), { sourceDomain: domain });
   };
   const observe = (revision, stamp, session, action) => {
     const capturedAt = new Date(now).toISOString();
@@ -667,8 +668,8 @@ test('盘中修订后的日 K 可用仍新鲜的备用报价接替失效快照',
   const symbol = normalizeSymbol('sh000001');
   const publish = (revision, close) => {
     const bars = [{ date: lastDate, open: 3000, high: 3010, low: 2990, close, volume: 100 }];
-    store.publishMarketHistory(symbol, { kind: 'index', raw: bars, adjusted: bars, priceRevision: revision,
-      revisionDates: revision > 1 ? [lastDate] : [], calendarRevisionDates: [] });
+    store.publishMarketHistory(symbol, finalizedTestHistory({ kind: 'index', raw: bars, adjusted: bars, priceRevision: revision,
+      revisionDates: revision > 1 ? [lastDate] : [], calendarRevisionDates: [] }));
   };
   const observe = (revision, time, details = {}) => {
     const capturedAt = new Date(now).toISOString();
@@ -900,8 +901,8 @@ test('旧库首次进入网关失效异域窗口，迁移保留原有参考价',
     const symbol = normalizeSymbol('sh600519');
     const date = '2026-11-30';
     const bars = [{ date, open: 10, high: 10.5, low: 10, close: 10.5, volume: 100 }];
-    store.publishMarketHistory(symbol, { raw: bars, adjusted: bars, kind: symbol.kind,
-      priceRevision: 0, revisionDates: [], calendarRevisionDates: [] });
+    store.publishMarketHistory(symbol, finalizedTestHistory({ raw: bars, adjusted: bars, kind: symbol.kind,
+      priceRevision: 0, revisionDates: [], calendarRevisionDates: [] }));
     assert.equal(store.syncMarketMode('gateway').previousMode, null);
     assert.equal(store.readMarketHistory(symbol.tencentCode).valid, false);
     store.saveMarketReference(symbol.tencentCode, date, { referencePrevClose: 10.3 }, false, 'gateway');
@@ -944,9 +945,9 @@ test('网页实时热切换行情通道：sandbox ↔ gateway ↔ hybrid 持久�
     // 写入 sandbox 日线与持仓，验证热切换至 gateway 后异域缓存失效且持仓不丢失
     const symbol = normalizeSymbol('sh600519');
     const bars = [{ date: '2026-11-30', open: 1500, high: 1520, low: 1495, close: 1510, volume: 1000 }];
-    app.store.publishMarketHistory(symbol, {
+    app.store.publishMarketHistory(symbol, finalizedTestHistory({
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
-    }, { sourceDomain: 'sandbox' });
+    }), { sourceDomain: 'sandbox' });
     const watch = app.store.listWatchlist().find(item => item.tencentCode === 'sh600519');
     app.store.openInitialStockPosition(watch.id, { expectedRevision: watch.decisionRevision, costPrice: 1505, holdingShares: 100 });
 
@@ -963,10 +964,10 @@ test('网页实时热切换行情通道：sandbox ↔ gateway ↔ hybrid 持久�
     assert.equal(afterSwitchWatch.holdingShares, 100);
 
     // gateway -> hybrid 复用同一个 gatewayManager 实例，不失效同域缓存
-    app.store.publishMarketHistory(symbol, {
+    app.store.publishMarketHistory(symbol, finalizedTestHistory({
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 2, revisionDates: [], calendarRevisionDates: [],
       finalizedDate: '2026-11-30', finalizedVendors: ['tencent', 'sina']
-    }, { sourceDomain: 'gateway' });
+    }), { sourceDomain: 'gateway' });
     const gwManagerBeforeHybrid = app.gatewayManager;
     const toHybrid = await call('/api/gateway/mode', { mode: 'hybrid' });
     assert.equal(toHybrid.status, 200);
@@ -1134,9 +1135,9 @@ test('热切换写入失败保留运行模式、配置和日线，后续可重�
     const call = await connectConsole(app);
     const sym = normalizeSymbol('sh600519');
     const bars = [{ date: '2026-11-30', open: 1500, high: 1520, low: 1495, close: 1510, volume: 1000 }];
-    app.store.publishMarketHistory(sym, {
+    app.store.publishMarketHistory(sym, finalizedTestHistory({
       kind: sym.kind, raw: bars, adjusted: bars, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
-    });
+    }));
     const configPath = join(root, 'config.json');
     const originalConfig = await readFile(configPath, 'utf8');
     other = new DatabaseSync(join(root, 'finsoft.sqlite'));
@@ -1319,9 +1320,9 @@ test('单标日 K 写入失败后，迟到的公告完成前保留扫盘锁，�
     const call = await connectConsole(app);
     const watch = app.store.listWatchlist().find(item => item.tencentCode === symbol.tencentCode);
     const bars = [{ date: '2026-11-27', open: 1500, high: 1500, low: 1500, close: 1500, volume: 100 }];
-    app.store.publishMarketHistory(symbol, {
+    app.store.publishMarketHistory(symbol, finalizedTestHistory({
       raw: bars, adjusted: bars, kind: symbol.kind, priceRevision: 1, revisionDates: [], calendarRevisionDates: []
-    }, { sourceDomain: 'gateway' });
+    }), { sourceDomain: 'gateway' });
     const collector = app.scanner.collector;
     t.mock.method(collector, 'fetchQuoteWithFallback', async () => ({
       source: 'gateway-tencent', name: watch.name, price: 1500, open: 1500, high: 1500, low: 1500, prevClose: 1500,
@@ -1517,7 +1518,9 @@ test('Chrome 可保存环境变量选中的当前档，热切换按钮跨 8 秒�
     const poll = page.waitForResponse('**/api/state');
     await page.clock.fastForward(8_000);
     await poll;
-    assert.equal(await page.locator('[data-market-mode]:disabled').count(), 3);
+    const visibleModes = page.locator('[data-market-mode]:visible');
+    assert.ok(await visibleModes.count() >= 4);
+    assert.equal(await page.locator('[data-market-mode]:visible:disabled').count(), await visibleModes.count());
     assert.equal(modeRequests, 1);
     release.resolve();
     await page.waitForSelector('[data-market-mode="gateway"][aria-pressed="true"]:not(:disabled)');

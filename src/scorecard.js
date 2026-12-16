@@ -30,9 +30,9 @@ export async function evaluateSignalScorecard(store, collector, { nowMs = Date.n
   const benchmarkLimit = scorecardHistoryLimit(storedBenchmark, pending, latestCompleted, holidays);
   const benchmark = byTarget.size ? await collectCompletedTradingDates(collector, nowMs, holidays, benchmarkLimit) : { calendar: tradingDateEvidence() };
   const { calendar } = benchmark;
-  const benchmarkVersion = benchmark.history?.historyVersion ?? marketHistoryVersion(storedBenchmark);
+  const benchmarkVersion = benchmark.history?.historyVersion ?? marketHistoryVersion(storedBenchmark, latestCompleted);
   const calendarCurrent = () => store.settings?.().holidays === configuredHolidays &&
-    marketHistoryVersion(store.readMarketHistory?.('sh000001')) === benchmarkVersion;
+    marketHistoryVersion(store.readMarketHistory?.('sh000001'), latestCompleted) === benchmarkVersion;
 
   let updatedCount = 0;
   let checkedTargets = 0;
@@ -73,7 +73,7 @@ export async function evaluateSignalScorecard(store, collector, { nowMs = Date.n
       break;
     }
     if (historyVersion !== undefined &&
-        marketHistoryVersion(store.readMarketHistory?.(sym.tencentCode)) !== historyVersion) {
+        (!historyVersion || marketHistoryVersion(store.readMarketHistory?.(sym.tencentCode), latestCompleted) !== historyVersion)) {
       errors.push({ target: targetName, error: '复盘期间标的日 K 已变更，请重试', code: 'scorecard_history_changed' });
       continue;
     }
@@ -216,7 +216,8 @@ function scorecardSymbol(store, targetKey, signals) {
 /** 基准采集故障暂停复盘，未提供基准的调用方只可用相邻日期核定顺序。 */
 async function collectCompletedTradingDates(collector, nowMs, holidays, limit) {
   try {
-    const history = await collector.collectBenchmarkHistory?.(limit);
+    const history = await collector.collectBenchmarkHistory?.(limit, { requireCurrent: true });
+    if (history?.historyVersion === null) throw new Error('缺少双源核验的收盘日 K');
     const bars = history?.raw ?? await collector.collectBenchmarkKline?.(limit) ?? [];
     const calendar = tradingDateEvidence(filterCompletedDailyBars(bars, nowMs), holidays);
     if (collector.collectBenchmarkHistory && !calendar.dates.length) throw new Error('缺少可核验的收盘日 K');

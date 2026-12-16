@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { publishTestHistory, testSignalLevels } from '../test-support/publishedHistory.js';
+import { publishTestHistory, testSignalLevels } from './fixtures/published-daily.mjs';
 import { normalizeSymbol } from '../src/input.js';
 import { LEGACY_STRATEGY_LABELS, RETIRED_STRATEGY_IDS } from '../src/legacyStrategies.js';
 import { startApp } from '../src/main.js';

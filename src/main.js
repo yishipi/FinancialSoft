@@ -10,7 +10,7 @@ import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_
 import { nextCronTime, parseCron, previewCron } from './cron.js';
 import { AppError, busyError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
 import { MailService } from './mailer.js';
-import { backtestInputVersion, marketHistoryVersion } from './market/history.js';
+import { backtestInputVersion, historyCalendarKey, marketHistoryVersion } from './market/history.js';
 import { ALLOWED_BENCHMARK_CODES, currentStyleBenchmark, STYLE_BENCHMARK_LABELS, styleHistoryVersionKey } from './market/styleBenchmark.js';
 import { ATR_STYLE_STRATEGIES } from './strategyFactors.js';
 import { resolveTradingCosts } from './tradingCosts.js';
@@ -807,7 +807,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, now, holidays);
       const styleBench = hist.styleBenchmark ?? null;
       const styleBenchAtStart = styleBench?.effectiveCode
-        ? verifiedStyleHistoryVersion(store, styleBench.effectiveCode, latestCompletedTradingDate(now, holidays)) : null;
+        ? verifiedStyleHistoryVersion(store, styleBench.effectiveCode, latestCompletedTradingDate(now, holidays), holidays) : null;
       const styleDataChanged = Boolean(styleBench?.available && styleBench.version !== styleBenchAtStart);
       const historyEvidence = hist.historyEvidence ? { ...hist.historyEvidence, holidays } : null;
       // 风格证据失效时只撤掉第 9 套输入，排名从仍有有效证据的策略重新产生。
@@ -1074,8 +1074,7 @@ function requireBacktestThroughLatestClose(bars, now, holidays) {
 
 /** 回测交付前核对本次使用的日历、标的和基准日线版本。 */
 function verifyBacktestInput(store, symbol, input, holidays) {
-  const calendar = dates => JSON.stringify([...new Set(dates)].sort());
-  const holidayChanged = calendar(holidays) !== calendar(parseHolidays(store.settings().holidays));
+  const holidayChanged = historyCalendarKey(holidays) !== historyCalendarKey(parseHolidays(store.settings().holidays));
   const dailyChanged = input.historyVersion !== undefined &&
     input.historyVersion !== marketHistoryVersion(store.readMarketHistory(symbol.tencentCode));
   const benchmarkChanged = input.benchmarkVersion !== undefined &&
@@ -1095,13 +1094,14 @@ function currentBacktestVersion(store, symbol, now) {
   const benchmark = store.readMarketHistory('sh000001');
   const historyVersion = marketHistoryVersion(history, requiredDate);
   if (!historyVersion) return null;
-  if (history.sourceDomain === 'gateway' && !store.acceptsMarketHistoryRevision(symbol.tencentCode,
-    history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
+  if (!store.acceptsMarketHistoryRevision(symbol.tencentCode, history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
+  const benchmarkVersion = marketHistoryVersion(benchmark, requiredDate);
+  if (!benchmarkVersion || !store.acceptsMarketHistoryRevision('sh000001', benchmark.priceRevision, requiredDate, now, holidays)) return null;
   const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
     marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind, allowCorporateActions: true });
   const latest = replay.days.get(requiredDate);
   if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
-  return backtestInputVersion(historyVersion, marketHistoryVersion(benchmark), holidays);
+  return backtestInputVersion(historyVersion, benchmarkVersion, holidays);
 }
 
 /** 第 9 套 atr_vol_trend 专属风格版本核验：在顶层版本之外额外覆盖风格基准配置、实际生效代码与版本。 */
@@ -1110,12 +1110,17 @@ function currentStyleBacktestVersion(store, symbol, now, rawBenchmarkConfig = 'a
   if (!baseVersion) return null;
   const holidays = parseHolidays(store.settings().holidays);
   const requiredDate = latestCompletedTradingDate(now, holidays);
-  const benchmark = currentStyleBenchmark(symbol, rawBenchmarkConfig, requiredDate, code => store.readMarketHistory(code));
+  const calendarKey = historyCalendarKey(holidays);
+  const benchmark = currentStyleBenchmark(symbol, rawBenchmarkConfig, requiredDate, code => {
+    const history = store.readMarketHistory(code);
+    return history?.proofCalendar === calendarKey ? history : null;
+  });
   return benchmark ? styleHistoryVersionKey(baseVersion, benchmark) : null;
 }
 
-function verifiedStyleHistoryVersion(store, code, requiredDate) {
-  return marketHistoryVersion(store.readMarketHistory(code), requiredDate, { requireDualSource: true });
+function verifiedStyleHistoryVersion(store, code, requiredDate, holidays) {
+  const history = store.readMarketHistory(code);
+  return history?.proofCalendar === historyCalendarKey(holidays) ? marketHistoryVersion(history, requiredDate) : null;
 }
 
 function readBenchmarkConfig(input) {
