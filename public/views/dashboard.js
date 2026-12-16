@@ -14,7 +14,8 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
   const radar = state.offline ? null : state.data.radar;
   const indices = (payload?.indices || []).filter(index => !index.quoteUnverified);
   const breadth = payload?.breadth || null;
-  const bothMarkets = breadth?.coverage?.sh && breadth.coverage.sz;
+  const bothMarkets = breadth?.coverage?.sh && breadth.coverage.sz && breadth.estimated !== true;
+  const estimatedBreadth = !bothMarkets && breadth?.estimated === true && breadth.upRatio != null;
   const breadthStatus = breadth?.coverage?.sh ? '仅收到沪市家数' : breadth?.coverage?.sz ? '仅收到深市家数' : '等待沪深两市数据';
   const amountYi = payload?.totalAmount ? (payload.totalAmount / 1e8).toFixed(0) : '--';
   const targetSignals = watchlist.map(item => {
@@ -64,8 +65,12 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
       </div>
       <div class="stat">
         <dt>全市场涨跌广度 ${infoTip('breadth', '全市场涨跌广度')}</dt>
-        <dd>${bothMarkets && breadth.upRatio != null ? `${breadth.upRatio}%` : '--'}</dd>
-        <small>${bothMarkets ? `<span class="up">涨 ${breadth.upCount}</span> / <span class="down">跌 ${breadth.downCount}</span> / 平 ${breadth.flatCount}` : breadthStatus}</small>
+        <dd>${bothMarkets && breadth.upRatio != null ? `${breadth.upRatio}%` : estimatedBreadth ? `${breadth.upRatio}%` : '--'}</dd>
+        <small>${bothMarkets
+          ? `<span class="up">涨 ${breadth.upCount}</span> / <span class="down">跌 ${breadth.downCount}</span> / 平 ${breadth.flatCount}`
+          : estimatedBreadth
+            ? `<span class="up">涨 ${breadth.upCount}</span> / <span class="down">跌 ${breadth.downCount}</span> · 板块估算（不参与评分）`
+            : breadthStatus}</small>
       </div>
       <div class="stat">
         <dt>两市成交额</dt>

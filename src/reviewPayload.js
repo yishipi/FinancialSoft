@@ -97,8 +97,13 @@ export function buildOutboundReviewPayload(snapshot, { includeExactAmounts = fal
       summary: market?.finalized === true
         ? `大盘已定稿${Number.isFinite(market.score) ? `，量化评分 ${market.score}` : ''}`
         : '缺少已核验的收盘行情',
-      breadth: market?.breadth ? { ...pick(market.breadth, FIELDS.breadth),
-        coverage: pick(market.breadth.coverage, ['sh', 'sz']) } : null,
+      breadth: market?.breadth
+        ? (market.breadth.estimated !== true &&
+           market.breadth.coverage?.sh === true && market.breadth.coverage?.sz === true
+            ? { ...pick(market.breadth, FIELDS.breadth), coverage: pick(market.breadth.coverage, ['sh', 'sz']) }
+            : { upCount: null, downCount: null, flatCount: null, totalCount: null, upRatio: null,
+                coverage: pick(market.breadth.coverage, ['sh', 'sz']) })
+        : null,
       indices: rows(market?.indices, row => pick(row, FIELDS.index)),
       topSectors: rows(market?.topSectors, row => pick(row, FIELDS.sector)),
       bottomSectors: rows(market?.bottomSectors, row => pick(row, FIELDS.sector))

@@ -149,6 +149,8 @@ export class HithinkClient {
   #queue = [];
   #throttledUntil = 0;
   #dailyCache = new Map();
+  #lastBaseUrl = '';
+  #lastApiKey = '';
 
   constructor({ now = Date.now, fetchImpl = globalThis.fetch } = {}) {
     this.now = now;
@@ -157,6 +159,12 @@ export class HithinkClient {
 
   get throttledUntil() {
     return this.#throttledUntil;
+  }
+
+  /** 清空日线缓存并解除限流冷却（配置切换地址/密钥或禁用时调用）。 */
+  reset() {
+    this.#dailyCache.clear();
+    this.#throttledUntil = 0;
   }
 
   getCachedDaily(thscode, mode, endDate, limit) {
@@ -206,6 +214,11 @@ export class HithinkClient {
     if (!cfg?.apiKey || !cfg?.baseUrl) {
       throw new AppError('同花顺 API 未配置', { code: 'hithink_missing', status: 400 });
     }
+    if ((this.#lastBaseUrl && this.#lastBaseUrl !== cfg.baseUrl) || (this.#lastApiKey && this.#lastApiKey !== cfg.apiKey)) {
+      this.reset();
+    }
+    this.#lastBaseUrl = cfg.baseUrl;
+    this.#lastApiKey = cfg.apiKey;
     if (this.now() < this.#throttledUntil) {
       throw new AppError('同花顺 API 限流冷却中', { code: 'hithink_rate_limited', status: 429 });
     }
@@ -287,7 +300,11 @@ export class HithinkClient {
   }
 }
 
-/** 解析同花顺官方快照响应（股票/ETF/指数）：核对 thscode、保留空时间戳、换算股/手单位。 */
+/**
+ * 解析同花顺官方快照响应（股票/ETF/指数）：核对 thscode、换算股/手单位。
+ * 实网探测确认（2026-12-16）：`data.timestamp` 为服务端响应时钟而非交易所撮合成交时间，
+ * 因此保留在 `serverObservedAt` 仅供诊断，绝不伪造为 `quoteObservedAt` / `quoteDate` 通过实时新鲜度核验。
+ */
 export function parseHithinkQuote(data, symbol) {
   const items = data?.item;
   if (!Array.isArray(items) || !items.length) return null;
@@ -296,10 +313,10 @@ export function parseHithinkQuote(data, symbol) {
     typeof entry?.thscode === 'string' && entry.thscode.trim().toUpperCase() === expected);
   if (matches.length !== 1) return null;
   const item = matches[0];
-  let quoteObservedAt = null;
+  let serverObservedAt = null;
   if (data.timestamp !== undefined && data.timestamp !== null) {
     if (!Number.isInteger(data.timestamp) || !Number.isFinite(new Date(data.timestamp).getTime())) return null;
-    quoteObservedAt = data.timestamp;
+    serverObservedAt = data.timestamp;
   }
   const price = toNum(item.last_price);
   const prevClose = toNum(item.prev_price);
@@ -314,14 +331,15 @@ export function parseHithinkQuote(data, symbol) {
   const volume = rawVol != null ? rawVol / 100 : null;
   const rawAmt = toNum(item.turnover);
   if (rawAmt != null && rawAmt < 0) return null;
-  const quoteDate = quoteObservedAt != null ? getShanghaiTime(quoteObservedAt).dateStr : '';
   return {
     source: 'hithink',
     code: symbol.code,
     name: '',
     nameVerified: false,
-    quoteDate,
-    quoteObservedAt,
+    quoteDate: '',
+    quoteObservedAt: null,
+    quoteUnverified: true,
+    serverObservedAt,
     price,
     prevClose,
     open: open > 0 ? open : null,

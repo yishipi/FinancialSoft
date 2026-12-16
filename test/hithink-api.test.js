@@ -24,6 +24,7 @@ import { estimateBreadthFromSectors, SandboxMarketCollector } from '../src/marke
 import { startApp } from '../src/main.js';
 import { buildOutboundReviewPayload } from '../src/reviewPayload.js';
 import { FinancialStore } from '../src/store.js';
+import { isMarketQuoteCurrent } from '../src/tradingClock.js';
 
 async function startMockServer(handler) {
   const seen = [];
@@ -152,6 +153,11 @@ test('HithinkClient 覆盖快照、股票/ETF 日线、公告、重定向拒收�
     const q = await fetchHithinkQuote(stock, settings, { client });
     assert.equal(q.source, 'hithink');
     assert.equal(q.nameVerified, false);
+    assert.equal(q.quoteObservedAt, null);
+    assert.equal(q.quoteDate, '');
+    assert.equal(q.quoteUnverified, true);
+    assert.equal(q.serverObservedAt, snapTs);
+    assert.equal(isMarketQuoteCurrent(q, clock, []), false);
     assert.equal(q.price, 1500);
     assert.equal(q.volume, 2500); // 250000 股 -> 2500 手
 
@@ -194,6 +200,13 @@ test('HithinkClient 覆盖快照、股票/ETF 日线、公告、重定向拒收�
     assert.ok(mock.seen.every(r => r.headers['x-api-key'] === 'ht-test-key-xyz'));
     const etfReq = mock.seen.find(r => r.url.startsWith('/api/fund/market/historical'));
     assert.ok(etfReq && !etfReq.url.includes('adjust='));
+
+    // 更换新 Key 后自动解除旧 Key 限流冷却并清空缓存
+    mode = 'ok';
+    const rotatedSettings = { hithink: { enabled: true, baseUrl: mock.baseUrl, apiKey: 'ht-rotated-key-999', timeoutSeconds: 5 } };
+    const rotatedQuote = await fetchHithinkQuote(stock, rotatedSettings, { client });
+    assert.equal(rotatedQuote.price, 1500);
+    assert.equal(mock.seen.at(-1).headers['x-api-key'], 'ht-rotated-key-999');
   } finally {
     await mock.close();
   }
@@ -395,6 +408,16 @@ test('Node 设置接口端点绑定脱敏 + DailyReviewService 默认接入同�
 
       const changedMask = await post('/api/settings/save', { hithink: { enabled: true, baseUrl: 'https://evil.example', apiKey: '********' } });
       assert.equal(changedMask.status, 400);
+
+      // 更换地址但省略 apiKey 同样必须按端点绑定拒绝，不能静默清空原密钥
+      const changedOmitKey = await post('/api/settings/save', { hithink: { enabled: true, baseUrl: 'https://evil.example' } });
+      assert.equal(changedOmitKey.status, 400);
+
+      // 与运行时 validateHithinkBaseUrl 同口径拒绝带空查询/空片段的地址
+      const badQueryTail = await post('/api/settings/save', { hithink: { enabled: true, baseUrl: 'https://fuyao.aicubes.cn?', apiKey: 'k' } });
+      assert.equal(badQueryTail.status, 400);
+      const badHashTail = await post('/api/settings/save', { hithink: { enabled: true, baseUrl: 'https://fuyao.aicubes.cn#', apiKey: 'k' } });
+      assert.equal(badHashTail.status, 400);
     } finally {
       await app.close();
     }
@@ -505,10 +528,12 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
       async bars(_ctx, _sym, { mode }) {
         return mode === 'qfq'
           ? [
-              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.2058, volume: 2000 },
+              { date: '2026-12-11', open: 1465.0, high: 1475.0, low: 1460.0, close: 1470.074, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
               { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
             ]
           : [
+              { date: '2026-12-11', open: 1495.0, high: 1505.0, low: 1490.0, close: 1500.0, volume: 1900 },
               { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
               { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
             ];
@@ -521,10 +546,12 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
         qqCalls++;
         return mode === 'qfq'
           ? [
-              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.28, volume: 2000 },
+              { date: '2026-12-11', open: 1465.0, high: 1475.0, low: 1460.0, close: 1470.0, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
               { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
             ]
           : [
+              { date: '2026-12-11', open: 1495.0, high: 1505.0, low: 1490.0, close: 1500.0, volume: 1900 },
               { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
               { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
             ];
@@ -535,17 +562,67 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
       code: '600519', name: '贵州茅台', quoteDate: '2026-12-15',
       quoteObservedAt: snapTs, price: 1514.02, prevClose: 1505.21, open: 1506.0, high: 1520.0, low: 1500.0, volume: 2500
     };
-    const lazySnap = await lazyHistory.read(null, mt, 2, { requireCurrent: true, quote: quoteMt });
+    const lazySnap = await lazyHistory.read(null, mt, 3, { requireCurrent: true, quote: quoteMt });
     assert.equal(lazySnap.valid, true);
     assert.equal(qqCalls, 0); // 正常交易日惰性模式仅查主源即放行，不浪费第二源请求
 
-    // 强制双源核验时，同花顺 1505.2058 与腾讯 1505.28 的 0.005% 尾差不触发误报价格争议
-    const dualSnap = await lazyHistory.read(null, mt, 2, { requireCurrent: true, requireDualSource: true, force: true, quote: quoteMt });
+    // 强制双源核验时，同花顺 1470.074 与腾讯 1470.0 的 0.005% 尾差不触发误报价格争议
+    const dualSnap = await lazyHistory.read(null, mt, 3, { requireCurrent: true, requireDualSource: true, force: true, quote: quoteMt });
     assert.equal(dualSnap.valid, true);
     assert.ok(qqCalls > 0);
     assert.deepEqual(store.marketPriceConflicts('sh600519', 'direct'), []);
 
-    // 4. P2-C：东财广度缺失时由腾讯板块榜软降级估算，不伪造官方 coverage.sh/sz
+    // OCR 回归 1：同花顺临时失败回退至腾讯时，原价一致且前复权尾差在 0.05% 内绝不能误报除权换口径（stockRebaseDate）
+    const qqOnlyHistory = new MarketHistory(store, now, [qqStock], { sourceDomain: 'direct' });
+    const fallbackSnap = await qqOnlyHistory.read(null, mt, 3, { requireCurrent: true, force: true, quote: quoteMt });
+    assert.equal(fallbackSnap.valid, true);
+    assert.deepEqual(fallbackSnap.sources, ['tencent', 'tencent']);
+    assert.equal(fallbackSnap.stockRebaseDate ?? null, null);
+    assert.equal(fallbackSnap.lastStockRebaseDate ?? null, null);
+
+    // OCR 回归 2：即使观测表含 hithink，两个非同花顺源（tencent vs eastmoney）之间 0.04% 的前复权差异仍按严格 tick/2 拦截，不放宽容差
+    const emDiffStock = {
+      id: 'eastmoney',
+      supportsHistoricalThrough: true,
+      async bars(_ctx, _sym, { mode }) {
+        return mode === 'qfq'
+          ? [
+              { date: '2026-12-11', open: 1465.0, high: 1475.0, low: 1460.0, close: 1470.60, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ]
+          : [
+              { date: '2026-12-11', open: 1495.0, high: 1505.0, low: 1490.0, close: 1500.0, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ];
+      }
+    };
+    const conflictSym = { code: '600520', market: 'SH', secid: '1.600520', tencentCode: 'sh600520', kind: 'stock' };
+    const quoteMt2 = { ...quoteMt, code: '600520' };
+    const leakCheckHistory = new MarketHistory(store, now, [
+      { id: 'hithink', supportsHistoricalThrough: true, async bars(_ctx, _sym, { mode }) {
+        return mode === 'qfq'
+          ? [
+              { date: '2026-12-11', open: 1445.0, high: 1455.0, low: 1440.0, close: 1450.0, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ]
+          : [
+              { date: '2026-12-11', open: 1495.0, high: 1505.0, low: 1490.0, close: 1500.0, volume: 1900 },
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ];
+      } },
+      qqStock,
+      emDiffStock
+    ], { sourceDomain: 'direct' });
+    await assert.rejects(
+      () => leakCheckHistory.read(null, conflictSym, 3, { requireCurrent: true, requireDualSource: true, force: true, quote: quoteMt2 }),
+      /价格冲突/
+    );
+
+    // 4. P2-C：东财广度缺失时由腾讯板块榜软降级估算，不伪造官方 coverage.sh/sz，且绝不穿透 AI 复盘出站白名单
     const est = estimateBreadthFromSectors([
       { code: 'hy1', name: '半导体', upCount: 80, downCount: 20 },
       { code: 'hy1', name: '半导体', upCount: 80, downCount: 20 }, // 重复项应去重
@@ -561,6 +638,25 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
     assert.equal(snapView.payload.breadth.estimated, true);
     assert.equal(snapView.payload.breadth.upRatio, 50);
     assert.deepEqual(snapView.payload.breadth.coverage, { sh: false, sz: false });
+
+    const outboundEstimated = buildOutboundReviewPayload({
+      reviewDate: '2026-12-15',
+      market: { finalized: true, breadth: snapView.payload.breadth }
+    });
+    assert.deepEqual(outboundEstimated.market.breadth, {
+      upCount: null, downCount: null, flatCount: null, totalCount: null, upRatio: null,
+      coverage: { sh: false, sz: false }
+    });
+
+    const outboundOfficial = buildOutboundReviewPayload({
+      reviewDate: '2026-12-15',
+      market: {
+        finalized: true,
+        breadth: { coverage: { sh: true, sz: true }, upCount: 3000, downCount: 1500, flatCount: 100, totalCount: 4600, upRatio: 66.67 }
+      }
+    });
+    assert.equal(outboundOfficial.market.breadth.upRatio, 66.67);
+    assert.deepEqual(outboundOfficial.market.breadth.coverage, { sh: true, sz: true });
 
     // 5. P1：direct 模式热切换与持久化，零 Chrome 沙盒与零 Python 网关子进程
     store.close();

@@ -63,6 +63,11 @@ export class SandboxMarketCollector {
     return [this.hithinkDailySource, ...tencent, ...sina, ...fallback];
   }
 
+  /** 配置修改地址/密钥或禁用同花顺时，立即清理日线预取缓存并解除旧密钥触发的限流冷却。 */
+  resetHithinkClient() {
+    this.hithinkClient.reset();
+  }
+
   /** 按品种批量预取同花顺历史日 K（单轮 18-ETF / 5 指数 / 自选可在 1 秒内完成）。 */
   async prefetchDailyHistory(symbols, { limit = 262, modes = ['raw', 'qfq'] } = {}) {
     const settings = this.store.settings({ strict: false });
@@ -187,7 +192,8 @@ export class SandboxMarketCollector {
           const sina = await fetchSinaQuote(context, key, '').catch(() => null);
           best = selectQuote([best, sina], this.now(), holidays);
         }
-        if (!isMarketQuoteCurrent(best, this.now(), holidays) && activeHithinkConfig(this.store.settings({ strict: false }))) {
+        // 同花顺快照无交易所成交时间戳，仅在腾讯/东财/新浪均无返回时提供未核验参考展示，绝不参与有效新鲜度判定。
+        if (!best && activeHithinkConfig(this.store.settings({ strict: false }))) {
           const ht = await fetchHithinkQuote(key, this.store.settings({ strict: false }), { client: this.hithinkClient }).catch(() => null);
           best = selectQuote([best, ht], this.now(), holidays);
         }
@@ -213,9 +219,10 @@ export class SandboxMarketCollector {
       const shDaily = benchmark.daily;
       const shContinuous = continuousDailyWindow(shDaily.bars, [], holidays);
       const coverage = marketCoverage(indices, observedAt, holidays);
-      // 东财广度不可用或熔断时，使用腾讯行业板块涨跌家数做软降级估算（保持 coverage=false，不伪造官方广度评分）。
+      // 东财广度不可用或熔断时，优先拉取全量腾讯行业板块做软降级估算（保持 coverage=false，不参与量化评分与 AI 复盘）。
       if (!(coverage.breadth.coverage.sh && coverage.breadth.coverage.sz)) {
-        const estimated = estimateBreadthFromSectors([...topSectors, ...bottomSectors]);
+        const allSectors = await this.fetchSectors(context, 'down', 120).catch(() => []);
+        const estimated = estimateBreadthFromSectors(allSectors.length ? allSectors : [...topSectors, ...bottomSectors]);
         if (estimated) coverage.breadth = { ...coverage.breadth, ...estimated };
       }
       this.store.updateSandboxStatus('eastmoney', 'ok');

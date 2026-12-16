@@ -382,7 +382,17 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
       summary: hasFinalMarket ? marketSnap.summary : null,
       hmmState: hasFinalMarket ? marketSig.shortTerm?.regime?.label ?? null : null,
       totalAmountYi: hasFinalMarket && marketPayload.totalAmount ? +(marketPayload.totalAmount / 1e8).toFixed(1) : null,
-      breadth: hasFinalMarket ? marketPayload.breadth : null,
+      breadth: !hasFinalMarket ? null
+        : (marketPayload.breadth?.estimated !== true &&
+           marketPayload.breadth?.coverage?.sh === true && marketPayload.breadth?.coverage?.sz === true)
+          ? marketPayload.breadth
+          : {
+              coverage: {
+                sh: Boolean(marketPayload.breadth?.coverage?.sh),
+                sz: Boolean(marketPayload.breadth?.coverage?.sz)
+              },
+              upCount: null, downCount: null, flatCount: null, totalCount: null, upRatio: null
+            },
       indices,
       topSectors: hasFinalMarket && marketPayload.sectorQuoteVerified ? (marketPayload.topSectors || []).slice(0, 8) : [],
       bottomSectors: hasFinalMarket && marketPayload.sectorQuoteVerified ? (marketPayload.bottomSectors || []).slice(0, 8) : [],

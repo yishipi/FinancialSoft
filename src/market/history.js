@@ -182,8 +182,19 @@ function stockHistoryRebaseDate(previous, next, quoteDate) {
   if (previous?.kind !== 'stock' || next.kind !== 'stock') return null;
   const oldRaw = new Map(previous.raw.map(bar => [bar.date, bar]));
   const oldAdjusted = new Map(previous.adjusted.map(bar => [bar.date, bar]));
-  const index = next.raw.findLastIndex((bar, i) => oldRaw.get(bar.date)?.close === bar.close && oldAdjusted.has(bar.date) &&
-    differsFromReference(oldAdjusted.get(bar.date).close, next.adjusted[i].close, 'stock'));
+  const tick = priceTick('stock');
+  // 同花顺 5 位小数与腾讯/东财 2 位小数前复权之间切换时，原价未变且差值在 0.05% 尾差内的不算除权换口径。
+  const crossHithink = previous.sources?.[1] !== next.sources?.[1] &&
+    (previous.sources?.[1] === 'hithink' || next.sources?.[1] === 'hithink');
+  const index = next.raw.findLastIndex((bar, i) => {
+    if (oldRaw.get(bar.date)?.close !== bar.close || !oldAdjusted.has(bar.date)) return false;
+    const oldClose = oldAdjusted.get(bar.date).close;
+    const nextClose = next.adjusted[i].close;
+    const tol = crossHithink
+      ? Math.max(tick / 2, Math.max(oldClose, nextClose) * 0.0005)
+      : tick / 2;
+    return Math.abs(oldClose - nextClose) > tol + 1e-8;
+  });
   if (index < 0) return null;
   const changedDate = next.raw[index].date;
   return next.raw[index + 1]?.date ?? (quoteDate > changedDate ? quoteDate : changedDate);
@@ -664,29 +675,30 @@ export class MarketHistory {
     const needsFinalAnchor = !rotationReplay && !quote && symbol.kind !== 'index';
     const finalRawKey = priceConflictKey('raw', latestCompleted);
     let deferredAdjustedReports = [];
-    // 原价始终按严格半跳动价差（tick/2）核验；前复权跨同花顺与其他源允许 0.05% 浮点累计尾差，避免高价高分红股误报冲突。
-    const conflictTolerance = (mode, leftVendor, rightVendor, bar) =>
+    // 原价始终按严格半跳动价差（tick/2）核验；仅当两侧之一确为同花顺时，前复权允许 0.05% 浮点累计尾差，避免非同花顺源之间放宽容差。
+    const conflictTolerance = (mode, leftVendor, rightVendor, leftBar, rightBar = leftBar) =>
       mode === 'qfq' && (leftVendor === 'hithink' || rightVendor === 'hithink')
-        ? Math.max(tolerance, (bar?.close || 0) * 0.0005)
+        ? Math.max(tolerance, Math.max(leftBar?.close || 0, rightBar?.close || 0) * 0.0005)
         : tolerance;
-    const matchingSources = (key, bar, cutoff) => {
+    const matchingSources = (key, bar, cutoff, sourceId = '') => {
       const entries = prices.get(key);
       const mode = key.startsWith('qfq:') ? 'qfq' : 'raw';
-      const hasHithink = entries?.has('hithink') === true;
       return [...(entries?.entries() ?? [])]
         .filter(([vendor, observed]) => observed.fresh && observed.cutoff === cutoff &&
-          equalPrices(observed.bar, bar, conflictTolerance(mode, vendor, hasHithink ? 'hithink' : vendor, bar))).length;
+          equalPrices(observed.bar, bar, conflictTolerance(mode, vendor, sourceId, observed.bar, bar))).length;
     };
     // 长窗保留冲突线索。恢复发布只认本次窗口重新取得的独立报价。
     const observe = ({ id, mode, bars, finalRaw, cutoff }, fresh) => {
       if (finalRaw?.date === latestCompleted) {
         finalizedReports.set(id, { bar: finalRaw, accepted: bars.at(-1) === finalRaw, fresh });
       }
+      const prevVendor = mode === 'qfq' ? previous?.sources?.[1] : previous?.sources?.[0];
       const conflicts = [];
       for (const bar of bars) {
         if (!hasValidOhlc(bar)) continue;
         const old = previousPrices?.[mode].get(bar.date);
-        if (old && (!equalPrices(bar, old, tolerance) || (mode === 'raw' && volumesDisagree(bar.volume, old.volume)))) {
+        if (old && (!equalPrices(bar, old, conflictTolerance(mode, id, prevVendor, bar, old)) ||
+            (mode === 'raw' && volumesDisagree(bar.volume, old.volume)))) {
           contradictsPrevious = true;
         }
         if (fresh) observedDates.add(bar.date);
@@ -694,7 +706,7 @@ export class MarketHistory {
         const vendors = prices.get(key) ?? new Map();
         if (!pending.has(key) && [...vendors].some(([vendor, other]) =>
           vendor !== id && other.cutoff === cutoff &&
-          !equalPrices(other.bar, bar, conflictTolerance(mode, vendor, id, bar)))) {
+          !equalPrices(other.bar, bar, conflictTolerance(mode, vendor, id, other.bar, bar)))) {
           const conflict = { date: bar.date, mode };
           pending.set(key, conflict);
           conflicts.push(conflict);
@@ -733,9 +745,13 @@ export class MarketHistory {
       if (finalized.length) sawSourceRows = true;
       // 只比较定稿柱。盘中新前复权若改写了旧柱，仍会在这里阻止复用。
       if (cachedRowsAgree) {
+        const prevVendor = mode === 'qfq' ? previous?.sources?.[1] : previous?.sources?.[0];
         sawOlderRows ||= finalized.some(bar => bar.date < cachedStart);
-        cachedRowsAgree = finalized.every(bar => bar.date < cachedStart ||
-          confirmsCachedBar(bar, cachedRows[mode].get(bar.date), tolerance));
+        cachedRowsAgree = finalized.every(bar => {
+          if (bar.date < cachedStart) return true;
+          const cached = cachedRows[mode].get(bar.date);
+          return confirmsCachedBar(bar, cached, conflictTolerance(mode, source.id, prevVendor, bar, cached));
+        });
       }
       const completed = finalized.slice(-validationCount);
       received[mode] = completed;
@@ -1029,7 +1045,8 @@ export class MarketHistory {
         if (openDate(conflict) && !freshBoundaryDates.has(conflict.date)) {
           const mode = conflict.mode === 'raw' ? 'raw' : 'adjusted';
           const bar = snapshotBars(next, mode).find(row => row.date === conflict.date);
-          if (!bar || matchingSources(key, bar, mode === 'adjusted' ? a.cutoff : undefined) < 2) return null;
+          const sourceId = mode === 'adjusted' ? a.id : r.id;
+          if (!bar || matchingSources(key, bar, mode === 'adjusted' ? a.cutoff : undefined, sourceId) < 2) return null;
         }
         resolvedPriceConflicts.push(conflict);
       }
@@ -1267,7 +1284,7 @@ export class MarketHistory {
     const start = dates[0] ?? savedBars[recent ? Math.max(0, savedBars.length - requestedCount) : 0]?.date;
     const unresolvedPriceDate = [...pending].filter(([key, { date }]) =>
       date >= start && date <= latestCompleted && openDate({ date }) &&
-      ![...(prices.get(key)?.values() ?? [])].some(({ bar, fresh, cutoff }) => fresh && matchingSources(key, bar, cutoff) >= 2))
+      ![...(prices.get(key)?.entries() ?? [])].some(([vendor, { bar, fresh, cutoff }]) => fresh && matchingSources(key, bar, cutoff, vendor) >= 2))
       .map(([, conflict]) => conflict.date).sort().at(-1);
     const pendingCorrection = [...corrections.values()].filter(proof => proof.raw.size < 2)
       .flatMap(proof => proof.dates).sort().at(-1);

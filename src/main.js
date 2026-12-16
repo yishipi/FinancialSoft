@@ -15,6 +15,7 @@ import { ALLOWED_BENCHMARK_CODES, currentStyleBenchmark, STYLE_BENCHMARK_LABELS,
 import { ATR_STYLE_STRATEGIES } from './strategyFactors.js';
 import { resolveTradingCosts } from './tradingCosts.js';
 import { MarketGatewayManager } from './market/gatewayManager.js';
+import { DEFAULT_HITHINK_BASE_URL, validateHithinkBaseUrl } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
 import { prepareDailyReplay } from './market/replay.js';
 import { SandboxMarketCollector } from './marketData.js';
@@ -1005,16 +1006,12 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
 
       if (input.hithink != null) {
         const ht = record(input.hithink, '同花顺 API 配置');
-        const oldBase = (current.hithink?.baseUrl || 'https://fuyao.aicubes.cn').trim().replace(/\/+$/, '');
-        const rawBase = text(ht.baseUrl ?? oldBase, '同花顺 API 地址', { optional: true, max: 300 }).replace(/\/+$/, '') || 'https://fuyao.aicubes.cn';
-        const parsedBase = URL.parse(httpEndpoint(rawBase, '同花顺 API 地址'));
-        const loopback = parsedBase && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(parsedBase.hostname);
-        if (!parsedBase || parsedBase.search || parsedBase.hash || (parsedBase.protocol !== 'https:' && !loopback)) {
-          throw new AppError('同花顺 API 地址须为 HTTPS 地址且不能包含查询参数或片段');
-        }
+        const oldBase = (current.hithink?.baseUrl || DEFAULT_HITHINK_BASE_URL).trim().replace(/\/+$/, '');
+        const rawBaseInput = text(ht.baseUrl ?? oldBase, '同花顺 API 地址', { optional: true, max: 300 });
+        const rawBase = validateHithinkBaseUrl(rawBaseInput);
         const rawKey = Object.hasOwn(ht, 'apiKey')
           ? text(ht.apiKey ?? '', '同花顺 API Key', { optional: true, max: 200 })
-          : (current.hithink?.apiKey && rawBase === oldBase ? SECRET_MASK : '');
+          : (current.hithink?.apiKey ? SECRET_MASK : '');
         const apiKey = restoreBoundSecret(rawKey, { baseUrl: oldBase, apiKey: current.hithink?.apiKey || '' }, { baseUrl: rawBase }, 'apiKey', ['baseUrl']);
         if (apiKey && /[\x00-\x1f\x7f]/.test(apiKey)) throw new AppError('同花顺 API Key 含无效字符');
         patch.hithink = {
@@ -1026,6 +1023,13 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       }
 
       store.saveSettings(patch);
+      if (patch.hithink && (
+        patch.hithink.enabled !== current.hithink?.enabled ||
+        patch.hithink.baseUrl !== current.hithink?.baseUrl ||
+        patch.hithink.apiKey !== current.hithink?.apiKey
+      )) {
+        collector.resetHithinkClient?.();
+      }
       if (patch.holidays !== undefined && patch.holidays !== current.holidays) await getGatewayManager()?.syncCalendar();
       return store.publicSettings();
     }],
