@@ -2,12 +2,14 @@ import { esc, fmtTime } from '../format.js';
 import { OFFLINE_QUOTE_REASON } from './shared.js';
 
 const MODE_LABELS = {
+  direct: '纯 HTTP 直连 · 免浏览器免网关 (direct)',
   sandbox: '仅浏览器沙盒 (sandbox)',
   hybrid: '混合灰度 (hybrid)',
   gateway: '纯行情网关 · 免浏览器 (gateway)'
 };
 
 const MODE_OPTIONS = [
+  ['direct', '纯 HTTP 直连（推荐）'],
   ['sandbox', '仅沙盒'],
   ['hybrid', '混合灰度'],
   ['gateway', '纯网关（免浏览器）']
@@ -31,19 +33,22 @@ function renderGatewaySection(gw, offline) {
   const modeLabel = MODE_LABELS[mode] || mode;
   const configuredMode = gw?.configuredMode || mode;
   const configuredLabel = MODE_LABELS[configuredMode] || configuredMode;
-  const active = mode !== 'sandbox';
+  const isDirect = mode === 'direct';
+  const active = mode === 'hybrid' || mode === 'gateway';
   const switchingMode = pendingActions.has('gateway:mode');
   const statusBadge = offline
     ? '<span class="badge warn">服务离线</span>'
     : switchingMode
       ? '<span class="badge busy">切换通道中</span>'
-      : !active
-        ? '<span class="badge">未启用</span>'
-        : gw.circuitOpen
-          ? '<span class="badge error">熔断降级中</span>'
-          : gw.ready
-            ? '<span class="badge ok">运行就绪</span>'
-            : '<span class="badge warn">未就绪</span>';
+      : isDirect
+        ? '<span class="badge ok">纯直连就绪</span>'
+        : !active
+          ? '<span class="badge">未启用</span>'
+          : gw.circuitOpen
+            ? '<span class="badge error">熔断降级中</span>'
+            : gw.ready
+              ? '<span class="badge ok">运行就绪</span>'
+              : '<span class="badge warn">未就绪</span>';
 
   const providers = gw?.providers && typeof gw.providers === 'object' ? Object.entries(gw.providers) : [];
   const providerRows = providers.length
@@ -65,11 +70,13 @@ function renderGatewaySection(gw, offline) {
       }).join('')
     : '';
 
-  const addressDesc = !active
-    ? '切至混合灰度或纯网关后自动拉起并定期探活'
-    : gw.managed
-      ? `进程状态：${gw.running ? '运行中' : '未运行'} · 重启次数：${gw.restartAttempts || 0}${gw.circuitOpen ? ' · 熔断器开启' : ''}`
-      : `外置服务：${gw.ready ? '在线可达' : '暂不可达'}${gw.circuitOpen ? ' · 熔断器开启' : ''}`;
+  const addressDesc = isDirect
+    ? '原生 Node HTTP 直连同花顺 / 腾讯 / 新浪 / 东财，零 Chrome 与 Python 子进程开销'
+    : !active
+      ? '切至纯 HTTP 直连可彻底免浏览器与网关；或切至混合/纯网关拉起 Python 网关'
+      : gw.managed
+        ? `进程状态：${gw.running ? '运行中' : '未运行'} · 重启次数：${gw.restartAttempts || 0}${gw.circuitOpen ? ' · 熔断器开启' : ''}`
+        : `外置服务：${gw.ready ? '在线可达' : '暂不可达'}${gw.circuitOpen ? ' · 熔断器开启' : ''}`;
 
   const probingGateway = pendingActions.has('gateway:probe');
   const modeButtons = MODE_OPTIONS.map(([id, label]) => {
@@ -85,8 +92,8 @@ function renderGatewaySection(gw, offline) {
     <section class="section">
       <div class="section-header">
         <div>
-          <h2>Python 行情网关</h2>
-          <p>切换后自动保存。纯网关日常采集无需 Chrome；切回沙盒会关闭本软件托管的网关</p>
+          <h2>行情采集通道（纯直连 / 沙盒 / Python 网关）</h2>
+          <p>切换后自动保存。推荐使用「纯 HTTP 直连」，无需启动 Chrome 沙盒和 Python 行情网关</p>
         </div>
         <div class="actions">
           ${statusBadge}
@@ -101,17 +108,17 @@ function renderGatewaySection(gw, offline) {
             <header><h3>当前运行模式</h3></header>
             <div class="algo-metric">${esc(modeLabel)}</div>
             <div class="algo-desc">已保存模式 <strong>${esc(configuredLabel)}</strong></div>
-            <div class="algo-desc">${active ? (gw.managed ? `Node 托管子进程${gw.pid ? ` · PID ${gw.pid}` : ''}` : '外置独立网关服务') : '当前走浏览器沙盒采集；点击上方按钮可实时热切至网关'}</div>
+            <div class="algo-desc">${isDirect ? '纯原生 HTTP 直连（同花顺 + 腾讯 + 新浪），仅偶发验证页时按需弹出浏览器' : active ? (gw.managed ? `Node 托管子进程${gw.pid ? ` · PID ${gw.pid}` : ''}` : '外置独立网关服务') : '当前走浏览器沙盒采集；点击上方按钮可实时热切至纯 HTTP 直连或网关'}</div>
           </div>
           <div class="algo-card">
-            <header><h3>网关地址与自愈</h3></header>
-            <div class="algo-metric">${esc(active ? (gw.baseUrl || 'http://127.0.0.1:43229') : '未连接')}</div>
+            <header><h3>通道地址与自愈</h3></header>
+            <div class="algo-metric">${esc(isDirect ? '原生 HTTP 直连' : active ? (gw.baseUrl || 'http://127.0.0.1:43229') : '未连接')}</div>
             <div class="algo-desc">${esc(addressDesc)}</div>
           </div>
           <div class="algo-card">
             <header><h3>运行诊断</h3></header>
-            <div class="algo-metric">${offline ? '本机服务离线' : gw?.lastError ? '存在异常' : (active ? (gw.ready ? '健康正常' : '等待探活') : '沙盒模式')}</div>
-            <div class="algo-desc">${esc(offline ? OFFLINE_QUOTE_REASON : (gw?.lastError || (active ? '暂无告警；切回 sandbox 时自动隔离网关日线缓存，持仓账本零丢失' : '无网关报错')))}</div>
+            <div class="algo-metric">${offline ? '本机服务离线' : gw?.lastError ? '存在异常' : isDirect ? '直连正常' : (active ? (gw.ready ? '健康正常' : '等待探活') : '沙盒模式')}</div>
+            <div class="algo-desc">${esc(offline ? OFFLINE_QUOTE_REASON : (gw?.lastError || (isDirect ? '零浏览器/网关常驻内存，默认启用同花顺批量日线与异常惰性双源复核' : active ? '暂无告警；切回 sandbox/direct 时自动隔离异域日线缓存，持仓账本零丢失' : '无网关报错')))}</div>
           </div>
         </div>
         ${providerRows ? `

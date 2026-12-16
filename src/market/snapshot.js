@@ -71,5 +71,9 @@ export function currentMarketSnapshot(snapshot, now, holidays) {
   const stored = snapshot.payload;
   const observed = stored.indices ?? [];
   const indices = observed.filter(index => !index.quoteUnverified && isMarketQuoteCurrent(index, now, holidays));
-  return { ...snapshot, payload: { ...stored, ...marketCoverage(observed, now, holidays), indices } };
+  const coverage = marketCoverage(observed, now, holidays);
+  if (!(coverage.breadth.coverage.sh && coverage.breadth.coverage.sz) && stored.breadth?.estimated === true && indices.length) {
+    coverage.breadth = { ...coverage.breadth, ...stored.breadth, coverage: { sh: false, sz: false } };
+  }
+  return { ...snapshot, payload: { ...stored, ...coverage, indices } };
 }

@@ -664,8 +664,19 @@ export class MarketHistory {
     const needsFinalAnchor = !rotationReplay && !quote && symbol.kind !== 'index';
     const finalRawKey = priceConflictKey('raw', latestCompleted);
     let deferredAdjustedReports = [];
-    const matchingSources = (key, bar, cutoff) => [...(prices.get(key)?.values() ?? [])]
-      .filter(observed => observed.fresh && observed.cutoff === cutoff && equalPrices(observed.bar, bar, tolerance)).length;
+    // 原价始终按严格半跳动价差（tick/2）核验；前复权跨同花顺与其他源允许 0.05% 浮点累计尾差，避免高价高分红股误报冲突。
+    const conflictTolerance = (mode, leftVendor, rightVendor, bar) =>
+      mode === 'qfq' && (leftVendor === 'hithink' || rightVendor === 'hithink')
+        ? Math.max(tolerance, (bar?.close || 0) * 0.0005)
+        : tolerance;
+    const matchingSources = (key, bar, cutoff) => {
+      const entries = prices.get(key);
+      const mode = key.startsWith('qfq:') ? 'qfq' : 'raw';
+      const hasHithink = entries?.has('hithink') === true;
+      return [...(entries?.entries() ?? [])]
+        .filter(([vendor, observed]) => observed.fresh && observed.cutoff === cutoff &&
+          equalPrices(observed.bar, bar, conflictTolerance(mode, vendor, hasHithink ? 'hithink' : vendor, bar))).length;
+    };
     // 长窗保留冲突线索。恢复发布只认本次窗口重新取得的独立报价。
     const observe = ({ id, mode, bars, finalRaw, cutoff }, fresh) => {
       if (finalRaw?.date === latestCompleted) {
@@ -682,7 +693,8 @@ export class MarketHistory {
         const key = priceConflictKey(mode, bar.date);
         const vendors = prices.get(key) ?? new Map();
         if (!pending.has(key) && [...vendors].some(([vendor, other]) =>
-          vendor !== id && other.cutoff === cutoff && !equalPrices(other.bar, bar, tolerance))) {
+          vendor !== id && other.cutoff === cutoff &&
+          !equalPrices(other.bar, bar, conflictTolerance(mode, vendor, id, bar)))) {
           const conflict = { date: bar.date, mode };
           pending.set(key, conflict);
           conflicts.push(conflict);

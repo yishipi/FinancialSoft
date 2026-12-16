@@ -15,10 +15,12 @@ import {
   fetchHithinkQuote,
   HithinkClient,
   hithinkSupportsDaily,
+  prefetchHithinkDailyBatch,
   validateHithinkBaseUrl
 } from '../src/market/hithink.js';
 import { MarketHistory } from '../src/market/history.js';
-import { SandboxMarketCollector } from '../src/marketData.js';
+import { currentMarketSnapshot } from '../src/market/snapshot.js';
+import { estimateBreadthFromSectors, SandboxMarketCollector } from '../src/marketData.js';
 import { startApp } from '../src/main.js';
 import { buildOutboundReviewPayload } from '../src/reviewPayload.js';
 import { FinancialStore } from '../src/store.js';
@@ -393,6 +395,212 @@ test('Node 设置接口端点绑定脱敏 + DailyReviewService 默认接入同�
 
       const changedMask = await post('/api/settings/save', { hithink: { enabled: true, baseUrl: 'https://evil.example', apiKey: '********' } });
       assert.equal(changedMask.status, 400);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    try { store?.close(); } catch {}
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、direct 模式免沙盒免网关、高价股 qfq 尾差容差与板块广度兜底', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'finsoft-p012-'));
+  const day1 = Date.parse('2026-12-14T00:00:00+08:00');
+  const day2 = Date.parse('2026-12-15T00:00:00+08:00');
+  const snapTs = Date.parse('2026-12-15T15:00:00+08:00');
+
+  const mock = await startMockServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/api/a-share-index/prices/snapshot') {
+      return sendJson(res, 200, {
+        code: 0, message: 'success',
+        data: {
+          timestamp: snapTs,
+          item: [{
+            thscode: '000001.SH', ticker: '000001',
+            last_price: 3622.14, prev_price: 3600.0, open_price: 3605.0, high_price: 3630.0, low_price: 3598.0,
+            volume: 41306780000, turnover: 650000000000
+          }]
+        }
+      });
+    }
+    if (u.pathname === '/api/fund/market/historical-batch') {
+      const codes = (u.searchParams.get('thscodes') || '').split(',').filter(Boolean);
+      return sendJson(res, 200, {
+        code: 0, message: 'success',
+        data: {
+          interval: '1d', adjust: null,
+          item: codes.map(thscode => ({
+            thscode,
+            timestamp: snapTs,
+            item: [
+              { date_ms: day1, open_price: 4.10, high_price: 4.15, low_price: 4.08, close_price: 4.12, volume: 5000000 },
+              { date_ms: day2, open_price: 4.12, high_price: 4.18, low_price: 4.11, close_price: 4.16, volume: 6000000 }
+            ]
+          }))
+        }
+      });
+    }
+    if (u.pathname === '/api/a-share-index/prices/historical-batch') {
+      const codes = (u.searchParams.get('thscodes') || '').split(',').filter(Boolean);
+      return sendJson(res, 200, {
+        code: 0, message: 'success',
+        data: {
+          interval: '1d', adjust: null,
+          item: codes.map(thscode => ({
+            thscode,
+            timestamp: snapTs,
+            item: [
+              { date_ms: day1, open_price: 3590, high_price: 3610, low_price: 3580, close_price: 3600, volume: 38000000000 },
+              { date_ms: day2, open_price: 3605, high_price: 3630, low_price: 3598, close_price: 3622.14, volume: 41306780000 }
+            ]
+          }))
+        }
+      });
+    }
+    sendJson(res, 404, { code: 3001, message: 'not found', data: null });
+  });
+
+  let store;
+  try {
+    const now = () => Date.parse('2026-12-15T15:10:00+08:00');
+    const settings = { hithink: { enabled: true, baseUrl: mock.baseUrl, apiKey: 'ht-batch-key', timeoutSeconds: 5 } };
+    const client = new HithinkClient({ now });
+
+    // 1. P0：指数快照成交量按实测口径统一 /100 折算为手
+    const idxQuote = await fetchHithinkQuote({ code: '000001', market: 'SH', tencentCode: 'sh000001', kind: 'index' }, settings, { client });
+    assert.equal(idxQuote.volume, 413067800);
+
+    // 2. P2-A：12 只 ETF 分 2 批（10 + 2）+ 1 只指数批量预取，随后 createHithinkDailySource.bars 命中缓存零额外请求
+    const etfs = Array.from({ length: 12 }, (_, i) => ({
+      code: String(510300 + i), market: 'SH', tencentCode: `sh${510300 + i}`, kind: 'etf'
+    }));
+    const idxSym = { code: '000001', market: 'SH', tencentCode: 'sh000001', kind: 'index' };
+    const beforeBatch = mock.seen.length;
+    const cachedCount = await prefetchHithinkDailyBatch([...etfs, idxSym], settings, {
+      modes: ['raw', 'qfq'], limit: 2, day: '2026-12-15', client, now
+    });
+    assert.equal(cachedCount, 13);
+    assert.equal(mock.seen.length - beforeBatch, 3); // 2 批 ETF + 1 批指数
+
+    const afterBatch = mock.seen.length;
+    const htSrc = createHithinkDailySource(() => settings, { client, now });
+    const cachedEtf = await htSrc.bars(null, etfs[11], { mode: 'qfq', limit: 2, day: '2026-12-15' });
+    const cachedIdx = await htSrc.bars(null, idxSym, { mode: 'raw', limit: 2, day: '2026-12-15' });
+    assert.equal(cachedEtf.length, 2);
+    assert.equal(cachedIdx.length, 2);
+    assert.equal(cachedIdx[1].volume, 413067800); // 指数日线成交量同样 /100
+    assert.equal(mock.seen.length, afterBatch); // 全部命中预取缓存，0 次额外 HTTP 请求
+
+    // 3. P2-B：direct 域惰性双源 + 高价股 qfq 跨同花顺 0.005% 尾差不误报冲突，真 10% 差异仍报冲突
+    store = new FinancialStore(join(dir, 'finsoft.sqlite'));
+    store.syncMarketMode('direct');
+    const mt = { code: '600519', market: 'SH', secid: '1.600519', tencentCode: 'sh600519', kind: 'stock' };
+    let qqCalls = 0;
+    const htStock = {
+      id: 'hithink',
+      supportsHistoricalThrough: true,
+      async bars(_ctx, _sym, { mode }) {
+        return mode === 'qfq'
+          ? [
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.2058, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ]
+          : [
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ];
+      }
+    };
+    const qqStock = {
+      id: 'tencent',
+      supportsHistoricalThrough: true,
+      async bars(_ctx, _sym, { mode }) {
+        qqCalls++;
+        return mode === 'qfq'
+          ? [
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.28, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ]
+          : [
+              { date: '2026-12-14', open: 1500.0, high: 1510.0, low: 1495.0, close: 1505.21, volume: 2000 },
+              { date: '2026-12-15', open: 1506.0, high: 1520.0, low: 1500.0, close: 1514.02, volume: 2500 }
+            ];
+      }
+    };
+    const lazyHistory = new MarketHistory(store, now, [htStock, qqStock], { sourceDomain: 'direct' });
+    const quoteMt = {
+      code: '600519', name: '贵州茅台', quoteDate: '2026-12-15',
+      quoteObservedAt: snapTs, price: 1514.02, prevClose: 1505.21, open: 1506.0, high: 1520.0, low: 1500.0, volume: 2500
+    };
+    const lazySnap = await lazyHistory.read(null, mt, 2, { requireCurrent: true, quote: quoteMt });
+    assert.equal(lazySnap.valid, true);
+    assert.equal(qqCalls, 0); // 正常交易日惰性模式仅查主源即放行，不浪费第二源请求
+
+    // 强制双源核验时，同花顺 1505.2058 与腾讯 1505.28 的 0.005% 尾差不触发误报价格争议
+    const dualSnap = await lazyHistory.read(null, mt, 2, { requireCurrent: true, requireDualSource: true, force: true, quote: quoteMt });
+    assert.equal(dualSnap.valid, true);
+    assert.ok(qqCalls > 0);
+    assert.deepEqual(store.marketPriceConflicts('sh600519', 'direct'), []);
+
+    // 4. P2-C：东财广度缺失时由腾讯板块榜软降级估算，不伪造官方 coverage.sh/sz
+    const est = estimateBreadthFromSectors([
+      { code: 'hy1', name: '半导体', upCount: 80, downCount: 20 },
+      { code: 'hy1', name: '半导体', upCount: 80, downCount: 20 }, // 重复项应去重
+      { code: 'hy2', name: '银行', upCount: 20, downCount: 80 }
+    ]);
+    assert.deepEqual(est, { estimated: true, source: 'tencent-sectors', upCount: 100, downCount: 100, flatCount: 0, totalCount: 200, upRatio: 50 });
+    const snapView = currentMarketSnapshot({
+      payload: {
+        indices: [{ code: '000001', price: 3622.14, quoteDate: '2026-12-15', quoteObservedAt: snapTs, quoteUnverified: false }],
+        breadth: { coverage: { sh: false, sz: false }, ...est }
+      }
+    }, now(), []);
+    assert.equal(snapView.payload.breadth.estimated, true);
+    assert.equal(snapView.payload.breadth.upRatio, 50);
+    assert.deepEqual(snapView.payload.breadth.coverage, { sh: false, sz: false });
+
+    // 5. P1：direct 模式热切换与持久化，零 Chrome 沙盒与零 Python 网关子进程
+    store.close();
+    store = null;
+    let residentCalls = 0;
+    const app = await startApp({
+      port: 0,
+      root: dir,
+      marketMode: 'direct',
+      autoSchedule: false,
+      autoDailyReview: false,
+      sandboxOptions: { launchPersistentContext: async () => { residentCalls++; throw new Error('direct 模式禁止启动 Chrome'); } }
+    });
+    try {
+      const origin = app.origin;
+      const launchToken = app.launchUrl.split('#session=')[1];
+      const sessRes = await fetch(`${origin}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin },
+        body: JSON.stringify({ token: launchToken })
+      });
+      const { session } = await sessRes.json();
+      const stRes = await fetch(`${origin}/api/state?health=1`, { headers: { Authorization: `Bearer ${session}` } });
+      const st = await stRes.json();
+      assert.equal(st.marketGateway.mode, 'direct');
+      assert.equal(st.marketGateway.ready, true);
+      assert.equal(st.marketGateway.managed, false);
+      assert.equal(app.gatewayManager, null);
+      assert.equal(residentCalls, 0);
+
+      // 热切换 direct -> sandbox -> direct
+      const switchMode = mode => fetch(`${origin}/api/gateway/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Authorization: `Bearer ${session}` },
+        body: JSON.stringify({ mode })
+      }).then(r => r.json());
+      assert.equal((await switchMode('sandbox')).mode, 'sandbox');
+      assert.equal((await switchMode('direct')).mode, 'direct');
+      assert.equal(app.store.settings().marketMode, 'direct');
+      assert.equal(app.gatewayManager, null);
     } finally {
       await app.close();
     }

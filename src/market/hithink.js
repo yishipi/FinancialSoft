@@ -12,6 +12,9 @@ const MAX_HOLDING_NOTICE_SYMBOLS = 6;
 const MAX_FLASH_ITEMS = 12;
 const MAX_NEWS_ITEMS = 20;
 const DAY_MS = 86_400_000;
+const BATCH_CHUNK_SIZE = 10;
+const BATCH_CACHE_TTL_MS = 60_000;
+const BATCH_CACHE_MAX_ENTRIES = 120;
 
 /** 仅允许 HTTPS，或用于离线回环测试的本机 HTTP（127.0.0.1 / localhost / [::1]）。 */
 export function isLoopbackHttpUrl(url) {
@@ -145,6 +148,7 @@ export class HithinkClient {
   #inFlight = 0;
   #queue = [];
   #throttledUntil = 0;
+  #dailyCache = new Map();
 
   constructor({ now = Date.now, fetchImpl = globalThis.fetch } = {}) {
     this.now = now;
@@ -153,6 +157,34 @@ export class HithinkClient {
 
   get throttledUntil() {
     return this.#throttledUntil;
+  }
+
+  getCachedDaily(thscode, mode, endDate, limit) {
+    const key = `${thscode}:${mode}:${endDate}`;
+    const entry = this.#dailyCache.get(key);
+    if (!entry) return null;
+    if (this.now() - entry.fetchedAt > BATCH_CACHE_TTL_MS) {
+      this.#dailyCache.delete(key);
+      return null;
+    }
+    if (entry.requestedLimit < limit) return null;
+    return entry.bars.slice(-limit);
+  }
+
+  setCachedDaily(thscode, mode, endDate, requestedLimit, bars) {
+    if (!Array.isArray(bars) || !bars.length) return;
+    const key = `${thscode}:${mode}:${endDate}`;
+    this.#dailyCache.delete(key);
+    this.#dailyCache.set(key, { bars, requestedLimit, fetchedAt: this.now() });
+    while (this.#dailyCache.size > BATCH_CACHE_MAX_ENTRIES) {
+      const oldest = this.#dailyCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#dailyCache.delete(oldest);
+    }
+  }
+
+  clearDailyCache() {
+    this.#dailyCache.clear();
   }
 
   async #acquire() {
@@ -278,8 +310,8 @@ export function parseHithinkQuote(data, symbol) {
   if (open > 0 && !hasValidOhlc({ open, close: price, high, low })) return null;
   const rawVol = toNum(item.volume);
   if (rawVol != null && rawVol < 0) return null;
-  const divisor = symbol.kind === 'index' ? 1 : 100;
-  const volume = rawVol != null ? rawVol / divisor : null;
+  // 实网探测验证（2026-12-16）：股票、ETF 与指数的同花顺成交量均以「股/份」返回，统一 /100 折算为手。
+  const volume = rawVol != null ? rawVol / 100 : null;
   const rawAmt = toNum(item.turnover);
   if (rawAmt != null && rawAmt < 0) return null;
   const quoteDate = quoteObservedAt != null ? getShanghaiTime(quoteObservedAt).dateStr : '';
@@ -332,7 +364,6 @@ export function parseHithinkDaily(data, symbol, { limit, endDate }) {
   }
   const items = data?.item;
   if (!Array.isArray(items) || !items.length) return [];
-  const divisor = symbol.kind === 'index' ? 1 : 100;
   const bars = [];
   const seenDates = new Set();
   for (const row of items) {
@@ -346,7 +377,8 @@ export function parseHithinkDaily(data, symbol, { limit, endDate }) {
     const close = toNum(row.close_price);
     const rawVol = toNum(row.volume);
     if (rawVol == null || rawVol < 0) return [];
-    const bar = { date, open, close, high, low, volume: rawVol / divisor };
+    // 实网 660 根逐日对拍确认：股票、ETF 与指数日线成交量均为股/份，统一 /100 折算为手。
+    const bar = { date, open, close, high, low, volume: rawVol / 100 };
     if (!hasValidOhlc(bar) || !hasValidDailyVolume(bar)) return [];
     bars.push(bar);
   }
@@ -355,7 +387,102 @@ export function parseHithinkDaily(data, symbol, { limit, endDate }) {
   return filtered.slice(-limit);
 }
 
-/** 创建可挂载到 `MarketHistory` 的同花顺日线候选源（未启用时 0 耗时返回空数组）。 */
+function computeHistoricalRange(kind, { limit, day, through = '', now = Date.now }) {
+  const today = isBarDate(day) ? day : getShanghaiTime(now()).dateStr;
+  const endDate = isBarDate(through) ? through : today;
+  const lookbackDays = Math.max(120, limit * 2 + 60);
+  const maxSpanDays = kind === 'stock' ? 365 * 10 - 10 : 365 * 5 - 10;
+  const floorDate = shiftDate(today, -maxSpanDays);
+  let startDate = shiftDate(endDate, -lookbackDays);
+  if (startDate < floorDate) startDate = floorDate;
+  if (startDate > endDate) startDate = endDate;
+  return {
+    endDate,
+    startMs: shanghaiDayMillis(startDate, false),
+    endMs: shanghaiDayMillis(endDate, true)
+  };
+}
+
+/**
+ * 使用官方 `historical-batch` 接口按品种每 10 只一批并行预取日线并写入 60s 内存缓存。
+ * 任意失败均吞错降级，单标采集会自动回退单标接口或其他数据源。
+ */
+export async function prefetchHithinkDailyBatch(
+  symbols,
+  settings,
+  { modes = ['raw', 'qfq'], limit = 262, day = '', through = '', client, now = Date.now, fetchImpl = globalThis.fetch, signal } = {}
+) {
+  const cfg = activeHithinkConfig(settings);
+  if (!cfg || !Array.isArray(symbols) || !symbols.length) return 0;
+  const cli = client ?? new HithinkClient({ now, fetchImpl });
+  const normalized = [];
+  const seen = new Set();
+  for (const raw of symbols) {
+    try {
+      const sym = raw?.code && raw?.market && raw?.kind ? raw : normalizeSymbol(raw?.tencentCode || raw);
+      const thscode = toThscode(sym);
+      if (thscode && !seen.has(thscode)) {
+        seen.add(thscode);
+        normalized.push({ sym, thscode });
+      }
+    } catch {
+      // 忽略无效代码
+    }
+  }
+  if (!normalized.length) return 0;
+
+  const jobs = [];
+  for (const kind of ['stock', 'etf', 'index']) {
+    const group = normalized.filter(entry => entry.sym.kind === kind);
+    if (!group.length) continue;
+    const { endDate, startMs, endMs } = computeHistoricalRange(kind, { limit, day, through, now });
+    if (startMs == null || endMs == null) continue;
+    const path = kind === 'stock'
+      ? '/api/a-share/prices/historical-batch'
+      : kind === 'etf'
+        ? '/api/fund/market/historical-batch'
+        : '/api/a-share-index/prices/historical-batch';
+    for (const mode of modes) {
+      if (!hithinkSupportsDaily({ kind }, mode)) continue;
+      const missing = group.filter(entry => !cli.getCachedDaily(entry.thscode, mode, endDate, limit));
+      for (let i = 0; i < missing.length; i += BATCH_CHUNK_SIZE) {
+        const chunk = missing.slice(i, i + BATCH_CHUNK_SIZE);
+        const byCode = new Map(chunk.map(entry => [entry.thscode, entry.sym]));
+        const params = {
+          thscodes: chunk.map(entry => entry.thscode).join(','),
+          interval: '1d',
+          start: startMs,
+          end: endMs,
+          ...(kind === 'stock' ? { adjust: mode === 'qfq' ? 'forward' : 'none' } : {})
+        };
+        jobs.push((async () => {
+          const data = await cli.getData(cfg, path, params, { signal });
+          const groups = Array.isArray(data?.item) ? data.item : [];
+          let cached = 0;
+          for (const itemGroup of groups) {
+            const code = typeof itemGroup?.thscode === 'string' ? itemGroup.thscode.trim().toUpperCase() : '';
+            const sym = byCode.get(code);
+            if (!sym) continue;
+            const bars = parseHithinkDaily(
+              { thscode: code, interval: data?.interval ?? '1d', item: itemGroup.item },
+              sym,
+              { limit, endDate }
+            );
+            if (bars.length) {
+              cli.setCachedDaily(code, mode, endDate, limit, bars);
+              cached++;
+            }
+          }
+          return cached;
+        })());
+      }
+    }
+  }
+  const results = await Promise.allSettled(jobs);
+  return results.reduce((sum, r) => sum + (r.status === 'fulfilled' ? r.value : 0), 0);
+}
+
+/** 创建可挂载到 `MarketHistory` 的同花顺日线候选源（优先命中批量预取缓存，未启用时 0 耗时返回空数组）。 */
 export function createHithinkDailySource(getSettings, { client, now = Date.now, fetchImpl = globalThis.fetch } = {}) {
   const cli = client ?? new HithinkClient({ now, fetchImpl });
   return {
@@ -366,18 +493,13 @@ export function createHithinkDailySource(getSettings, { client, now = Date.now, 
       if (!cfg) return [];
       const sym = symbol?.code && symbol?.market && symbol?.kind ? symbol : normalizeSymbol(symbol?.tencentCode || symbol);
       if (!hithinkSupportsDaily(sym, mode)) return [];
-      const today = isBarDate(day) ? day : getShanghaiTime(now()).dateStr;
-      const endDate = isBarDate(through) ? through : today;
-      const lookbackDays = Math.max(120, limit * 2 + 60);
-      const maxSpanDays = sym.kind === 'stock' ? 365 * 10 - 10 : 365 * 5 - 10;
-      const floorDate = shiftDate(today, -maxSpanDays);
-      let startDate = shiftDate(endDate, -lookbackDays);
-      if (startDate < floorDate) startDate = floorDate;
-      if (startDate > endDate) startDate = endDate;
-      const startMs = shanghaiDayMillis(startDate, false);
-      const endMs = shanghaiDayMillis(endDate, true);
+      const { endDate, startMs, endMs } = computeHistoricalRange(sym.kind, { limit, day, through, now });
       if (startMs == null || endMs == null) return [];
       const thscode = toThscode(sym);
+      const cached = cli.getCachedDaily(thscode, mode, endDate, limit);
+      if (cached) {
+        return !through || cached.at(-1)?.date === through ? cached : [];
+      }
       const [path, params] = sym.kind === 'stock'
         ? ['/api/a-share/prices/historical', {
             thscode, interval: '1d', start: startMs, end: endMs,
@@ -388,6 +510,7 @@ export function createHithinkDailySource(getSettings, { client, now = Date.now, 
           : ['/api/fund/market/historical', { thscode, interval: '1d', start: startMs, end: endMs }];
       const data = await cli.getData(cfg, path, params);
       const bars = parseHithinkDaily(data, sym, { limit, endDate });
+      if (bars.length) cli.setCachedDaily(thscode, mode, endDate, limit, bars);
       return !through || bars.at(-1)?.date === through ? bars : [];
     }
   };

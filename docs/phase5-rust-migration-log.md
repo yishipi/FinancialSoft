@@ -112,6 +112,14 @@ cargo run -p finsoft-server -- rollback-prepare .\backups\pre-rust-cutover .\dat
 
 ## 六、分批执行流水记录（按时间倒序追加）
 
+### 2026-12-16 · Node 版落地 P0+P1+P2 实网优化（`direct` 纯直连 + 批量日线 + 指数成交量修正，Agent: Antigravity）
+- **实网验证**：使用用户同花顺 API Key 完成 Stage 0 全量探测（9/9 全通，80~213ms，0 限流）及 660 根逐日对拍，实测发现指数成交量同样为股（100 倍）、高价高分红股 `qfq` 跨源存在万分之几浮点尾差、官方 `historical-batch` 整轮并行仅 `0.38s`。
+- **Node 落地（已登记至 `docs/project-memory.md` 待迁至 Rust 清单）**：
+  - 修正 `src/market/hithink.js` 股票/ETF/指数成交量统一 `/ 100`；新增 `prefetchHithinkDailyBatch`（10 只/批 + 60s 缓存）并接入 `src/sectorRadar.js`（18-ETF）与 `src/scanner.js`（自选）；
+  - 新增 `direct` 纯 HTTP 直连模式（`src/main.js`、`src/store.js`、`src/marketData.js`、`src/scanner.js`、`public/views/sandboxes.js`），免 Chrome 沙盒与 Python 网关，并支持 `direct` 域正常日主源直出 + 异常惰性双源复核及 `qfq` 跨源 0.05% 精度容差（`src/market/history.js`）；
+  - 东财广度不可用时由腾讯行业板块榜汇总估算软降级（`src/marketData.js`、`src/market/snapshot.js`）；
+  - 回归结果：`npm test` **422 passed / 0 failed / 8 skipped**，黄金夹具 **6/6** 一致，隔离副本实网 `direct` 扫盘 `3.38s`（4/4 持仓全绿、0 Chrome、0 报错），18-ETF 批量预取 `18/18` 仅 `0.93s`。
+
 ### 2026-12-16 · Node 版同步补齐同花顺 `Financial-API` 并确立「Node 优先 + 改动台账」双轨规范（Agent: Antigravity）
 - **决策原因**：当前开发机受亚信安全 EDR 拦截未签名 Rust `.exe`，用户决定先将 Node 版与 Rust 版功能完全对齐，后续日常改动优先维护 Node 版，所有变更记录到 [docs/project-memory.md](project-memory.md) 改动台账及根目录 [AGENTS.md](../AGENTS.md)，待 N4120 小主机确认可用后按台账一次性回迁至 Rust。
 - **核心交付**：

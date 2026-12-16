@@ -51,9 +51,14 @@ async function collectSectorRotationRadar(collector, store) {
   const noteFailure = error => {
     if (error.code === MARKET_VERIFICATION_REQUIRED) verification ??= error;
   };
-  const quoteMap = typeof collector.collectBatchQuotes === 'function'
-    ? await collector.collectBatchQuotes(entries.map(e => e.sym)).catch(error => { noteFailure(error); return new Map(); })
-    : new Map();
+  const [quoteMap] = await Promise.all([
+    typeof collector.collectBatchQuotes === 'function'
+      ? collector.collectBatchQuotes(entries.map(e => e.sym)).catch(error => { noteFailure(error); return new Map(); })
+      : Promise.resolve(new Map()),
+    typeof collector.prefetchDailyHistory === 'function'
+      ? collector.prefetchDailyHistory(entries.map(e => e.sym), { limit: 162, modes: ['qfq'] }).catch(() => 0)
+      : Promise.resolve(0)
+  ]);
 
   const items = [];
   for (const e of entries) {

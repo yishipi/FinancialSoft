@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-16（Node 版与 Rust 版功能全量对齐；后续进入 **Node 优先** 开发模式，改动统一记入本文第六节台账）  
+> **最后更新**：2026-12-16（已完成 Node 版 P0+P1+P2 实网优化：`direct` 纯 HTTP 直连 + 同花顺批量日线预取 + 惰性双源 + 指数成交量 `/100` 修正；后续改动持续记入第六节台账）  
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
@@ -56,12 +56,11 @@
 
 ## 三、质量保障与上线门禁（M11 现状）
 
-1. **已完成的验证基线（Node 与 Rust 双轨全量对齐）**
+1. **已完成的验证基线**
    - 全仓 178 文件 Open Code Review 完成，7 项缺陷清零并补回归测试；
-   - 同花顺 `Financial-API` 阶段 0~3 已在 **Rust 版与 Node 版双边落地并通过全量回归**：
-     - Node `npm test`：**421 passed / 0 failed / 8 skipped**（含新增 4 组 `test/hithink-api.test.js` 确定性回环测试）；
-     - Rust `cargo test --workspace --locked`：**80 passed / 0 failed / 2 ignored**（2 项为显式实网长测）；
-     - 黄金夹具：**6/6** 一致；Python `pytest`：**90 passed**；`rust-chrome-e2e.mjs`：**7 视图 0 报错**；Release 产物 `artifacts/rust-server-windows-x64` 已同步。
+   - **Node 版（当前主力）**：`npm test` **422 passed / 0 failed / 8 skipped**（含 `test/hithink-api.test.js` 5 组确定性测试），黄金夹具 **6/6** 一致，`sync-gateway-market-rules.js --check` 通过；
+   - **同花顺实网验证（2026-12-16）**：Stage 0 探测 **9/9 全通（80~213ms，0 限流）**；用户 4 只真实持仓（`601319`/`300627`/`512880`/`512710`）与 `000001.SH` 660 根日线逐日对拍 100% 吻合；隔离副本 `direct` 模式实网整轮扫盘 **3.38s**（4/4 持仓全绿、0 Chrome、0 Python 网关、0 报错），18-ETF 批量预取 **18/18 仅 0.93s**；
+   - **Rust 版（待小主机就绪后按台账增量回迁）**：上次全量基线 `cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**，`rust-chrome-e2e.mjs` **7 视图 0 报错**，Release 产物 `artifacts/rust-server-windows-x64` 已同步。
 2. **尚未完成的 M11 人工/交易日门禁**
    - **连续 5 个交易日「盘中 + 收盘」并行影子验收**：目前仅完成 `2026-12-15` 收盘窗（**`0/5` 完整日**）；
    - **真实生产凭据实网送达核验**：SMTP / Bark / WxPusher / PushPlus / Server酱 与真实 AI 接口待用生产凭据实网端到端验证；
@@ -79,8 +78,9 @@
      1. **快照不返回中文名 `name`**：股票/ETF 实时报价仍以腾讯/东财/新浪为主以保留 ST/退市名称核验，同花顺报价仅作为无名称校验要求的指数回退源；
      2. **ETF 历史日线仅提供前复权口径**（`/api/fund/market/historical` 无 `adjust` 参数且固定前复权，上限 5 年）：代码中明确限制 `Vendor::Hithink` 对 ETF **仅支持 `Mode::Qfq`**，严禁混入 `Mode::Raw`；
      3. **资金流接口为端内专用**：`/api/a-share/capital-flow/*` 无法通过公开 API Key 调用，大盘主力净流入继续保留东财；
-     4. **成交量单位**：A 股与 ETF 返回单位为**股/份**（代码内 `/ 100.0` 折算为**手**与腾讯/东财/搜狐对齐），指数按手原值保留；
-     5. **严禁单源运行**：双源定稿核验门禁不变（启用同花顺时 A 股/指数可与腾讯构成独立双源；未配置 Key、限流或失效时自动无感回退腾讯+新浪/东财/搜狐/巨潮）。
+     4. **成交量单位（2026-12-16 实网实测修正）**：A 股、ETF **以及指数** 的同花顺快照和日线 `volume` 均以**股/份**返回（与腾讯手数精确 100 倍关系），代码内**统一 `/ 100` 折算为手**（Node 版已修正，Rust 版已记入台账待回迁修正）；
+     5. **高价高分红股 `qfq` 小数尾差（2026-12-16 实网发现）**：`600519.SH` 不复权 `raw` 660/660 误差 `0.0000`，但跨多年分红的 `qfq` 与腾讯存在 ~0.07 元（0.005%）浮点舍入差；Node 版已在 `history.js` 为跨同花顺的 `qfq` 比对加入 `0.05%` 尾差容差，`raw` 仍保持严格 `tick/2`；
+     6. **快照 `timestamp` 语义**：实测为服务端数据就绪时间（如 17:13 返回 `17:13:22`），非交易所撮合时间，故实时盘口仍以腾讯（带真实成交时间 + 中文简称 + 涨跌停价 + 量比）为主。
 
 ---
 
@@ -123,7 +123,8 @@
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-16 | *(本次提交)* | 将同花顺 `Financial-API` 行情/日线/公告/盘后复盘新闻上下文与 `X-api-key` 脱敏同步补齐至 Node 版，双轨功能全量对齐；建立 `AGENTS.md` 与改动追溯台账 | `src/market/hithink.js`, `src/marketData.js`, `src/dailyReview.js`, `src/llm.js`, `src/main.js`, `test/hithink-api.test.js`, `AGENTS.md`, `docs/project-memory.md`, `docs/phase5-rust-migration-log.md` | 复用既有 `config.json.hithink` 字段，无 SQLite/黄金夹具变更 | ✅ 已对齐 |
+| 2026-12-16 | *(本次提交)* | **P0+P1+P2 实网优化（Node 优先）**：① 修正同花顺指数成交量统一 `/100`（实测 100 倍）；② 新增 `direct` 纯 HTTP 直连模式（零 Chrome 沙盒与 Python 网关，设置/通道页一键切换）；③ 接入同花顺 `historical-batch` 批量预取（18-ETF 雷达 + 自选扫盘，0.93s 命中缓存）；④ `direct` 域启用正常日单源直出 + 异常惰性双源复核，并补齐高价股 `qfq` 跨源 `0.05%` 尾差容差；⑤ 东财广度失败时由腾讯板块榜涨跌家数软降级估算兜底（保持 `coverage=false`） | `src/market/hithink.js`, `src/market/history.js`, `src/market/snapshot.js`, `src/marketData.js`, `src/main.js`, `src/store.js`, `src/scanner.js`, `src/sectorRadar.js`, `public/views/sandboxes.js`, `test/hithink-api.test.js` | `config.json.marketMode` 新增 `'direct'`（SQLite `sourceDomain='direct'`）；`breadth` 可选 `estimated/source` 展示字段；无黄金夹具变更 | ⏳ 待迁至 Rust（重点同步：① `crates/finsoft-market` `quote.rs`/`sources.rs` 指数 `volume / 100.0`；② `historical-batch` 批量预取；③ `config.rs` 识别 `direct` 模式与 `qfq` 精度容差；④ 腾讯板块广度估算兜底） |
+| 2026-12-16 | `c944185` | 将同花顺 `Financial-API` 行情/日线/公告/盘后复盘新闻上下文与 `X-api-key` 脱敏同步补齐至 Node 版，双轨功能全量对齐；建立 `AGENTS.md` 与改动追溯台账 | `src/market/hithink.js`, `src/marketData.js`, `src/dailyReview.js`, `src/llm.js`, `src/main.js`, `test/hithink-api.test.js`, `AGENTS.md`, `docs/project-memory.md`, `docs/phase5-rust-migration-log.md` | 复用既有 `config.json.hithink` 字段，无 SQLite/黄金夹具变更 | ✅ 已对齐 |
 | 2026-12-16 | `7f437b7` | 同花顺 `Financial-API` 阶段 0~3 落地（探针脚本、配置与设置页、`crates/finsoft-market` 适配器、`crates/finsoft-ai` 新闻提供器） | `scripts/probe-hithink-api.mjs`, `crates/finsoft-market/*`, `crates/finsoft-ai/*`, `crates/finsoft-engine/src/config.rs`, `apps/server/*`, `public/views/settings.js`, `src/store.js`, `src/main.js` | `config.json` 新增可选 `hithink` 段（不影响 `decisionSettingsKey`） | ✅ 已对齐 |
 | 2026-12-16 | `0a59d60` | 修复旧库缺 `legacyStrategyMigrated` 列与 6 套归档策略自动迁移；完成实盘账本影子副本迁移验证 | `crates/finsoft-storage/src/shadow.rs`, `apps/server/src/directory.rs`, `crates/finsoft-storage/tests/ledger.rs` | 对齐 Node `src/store.js` 旧策略迁移逻辑 | ✅ 已对齐 |
 | 2026-12-16 | `efbbdc6` | 移除 `apps/tauri-app` 桌面窗口与托盘壳，统一收口为服务端 + 浏览器 `public/` 控制台 UI | `Cargo.toml`, `public/api.js`, `apps/server/*`, `test/ui-matrix.test.js` | 移除 `TauriIpcTransport`，保留 `LocalHttpTransport` / `RemoteHttpTransport` | ✅ 已对齐 |

@@ -48,7 +48,7 @@ const STRATEGY_LABELS = {
   auto: '跟随全局策略'
 };
 const ALLOWED_POSITIONS = ['flat', 'holding', 'sold_watch'];
-const ALLOWED_MARKET_MODES = ['sandbox', 'hybrid', 'gateway'];
+const ALLOWED_MARKET_MODES = ['direct', 'sandbox', 'hybrid', 'gateway'];
 
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -140,9 +140,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   runtime.marketMode = effectiveMode;
   store.syncMarketMode(effectiveMode);
 
+  const usesGateway = mode => mode === 'hybrid' || mode === 'gateway';
   const resolveGatewayManaged = mode => {
     const managedEnv = process.env.FINSOFT_GATEWAY_MANAGED;
-    return gatewayOptions?.managed ?? (managedEnv === undefined ? mode !== 'sandbox' : managedEnv !== '0' && managedEnv !== 'false');
+    return gatewayOptions?.managed ?? (managedEnv === undefined ? usesGateway(mode) : managedEnv !== '0' && managedEnv !== 'false');
   };
   const createGatewayManager = mode => new MarketGatewayManager({
     mode,
@@ -153,14 +154,16 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     ...gatewayOptions
   });
 
-  runtime.gatewayManager = effectiveMode === 'sandbox' ? null : createGatewayManager(effectiveMode);
+  runtime.gatewayManager = usesGateway(effectiveMode) ? createGatewayManager(effectiveMode) : null;
   if (runtime.gatewayManager) {
     await runtime.gatewayManager.start().catch(() => false);
   }
   const gatewayStatus = (configuredMode = store.settings({ strict: false }).marketMode) => {
     const base = runtime.gatewayManager
       ? runtime.gatewayManager.status()
-      : { mode: runtime.marketMode, managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
+      : runtime.marketMode === 'direct'
+        ? { mode: 'direct', managed: false, ready: true, running: true, baseUrl: '', circuitOpen: false, lastError: '', providers: null }
+        : { mode: runtime.marketMode, managed: false, ready: false, running: false, baseUrl: '', circuitOpen: false, lastError: '', providers: null };
     return { ...base, mode: runtime.marketMode, configuredMode, envOverride: envModeOverride };
   };
 
@@ -247,7 +250,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
 
       const previousManager = runtime.gatewayManager;
       let nextManager = null;
-      if (nextMode !== 'sandbox') nextManager = previousManager ?? await prepareGateway(nextMode);
+      if (usesGateway(nextMode)) nextManager = previousManager ?? await prepareGateway(nextMode);
       assertRunning();
       if (nextMode === 'gateway' && previousManager && !previousManager.status().ready) {
         throw new AppError('行情网关尚未就绪，已保留混合模式。请探测网关健康后重试', {
@@ -263,7 +266,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       changed = true;
 
       if (previousManager && !nextManager) await previousManager.stop();
-      if (nextMode === 'gateway') await sandbox.sleepAllResidents();
+      if (nextMode === 'gateway' || nextMode === 'direct') await sandbox.sleepAllResidents();
       return gatewayStatus(nextMode);
     } catch (error) {
       await runtime.cancelGatewayStart?.().catch(() => {});
@@ -279,7 +282,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const setMarketMode = async rawNextMode => {
     const nextMode = String(rawNextMode ?? '').trim().toLowerCase();
     if (!ALLOWED_MARKET_MODES.includes(nextMode)) {
-      throw new AppError('行情模式仅支持 sandbox / hybrid / gateway');
+      throw new AppError('行情模式仅支持 direct / sandbox / hybrid / gateway');
     }
     assertRunning();
     if (runtime.modeChange) throw busyError('正在切换行情通道，请稍后再试');

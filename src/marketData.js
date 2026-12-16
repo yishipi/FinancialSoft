@@ -8,7 +8,7 @@ import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
 import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
 import { hasBreadthCounts, marketCoverage, quoteDependency } from './market/snapshot.js';
 import { createGatewayDailySources, normalizeGatewayQuote } from './market/gatewaySources.js';
-import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HithinkClient } from './market/hithink.js';
+import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HithinkClient, prefetchHithinkDailyBatch } from './market/hithink.js';
 import { EM_HEADERS, QQ_HEADERS, dailySources, eastmoneySecurityId, fetchSinaQuote, isTencentMarketUrl, matchesEastmoneySecurity, readApiResponse, toNum } from './market/sources.js';
 
 const BENCHMARK = { code: '000001', market: 'SH', secid: '1.000001', tencentCode: 'sh000001', kind: 'index' };
@@ -56,15 +56,26 @@ export class SandboxMarketCollector {
   }
 
   #directDailySources() {
-    const firstNonTencent = dailySources.findIndex(source => source.id !== 'tencent');
-    const split = firstNonTencent >= 0 ? firstNonTencent : dailySources.length;
-    return [...dailySources.slice(0, split), this.hithinkDailySource, ...dailySources.slice(split)];
+    // 优先同花顺官方 REST（启用时 0 阻塞命中批量缓存），其次腾讯与新浪，东财与搜狐移至末位兜底减少断连延迟。
+    const tencent = dailySources.filter(source => source.id === 'tencent');
+    const sina = dailySources.filter(source => source.id === 'sina');
+    const fallback = dailySources.filter(source => source.id !== 'tencent' && source.id !== 'sina');
+    return [this.hithinkDailySource, ...tencent, ...sina, ...fallback];
+  }
+
+  /** 按品种批量预取同花顺历史日 K（单轮 18-ETF / 5 指数 / 自选可在 1 秒内完成）。 */
+  async prefetchDailyHistory(symbols, { limit = 262, modes = ['raw', 'qfq'] } = {}) {
+    const settings = this.store.settings({ strict: false });
+    if (!activeHithinkConfig(settings) || !Array.isArray(symbols) || !symbols.length) return 0;
+    return await prefetchHithinkDailyBatch(symbols, settings, {
+      modes, limit, client: this.hithinkClient, now: this.now
+    }).catch(() => 0);
   }
 
   /** 运行期实时切换行情采集模式、网关客户端与历史来源域。 */
   setMarketMode({ marketMode = 'sandbox', gatewayClient = null, gatewayAvailable = () => true } = {}) {
-    const normalized = ['sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
-    const nextDomain = normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    const normalized = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(marketMode) ? marketMode : 'sandbox';
+    const nextDomain = normalized === 'direct' ? 'direct' : normalized === 'sandbox' ? 'sandbox' : 'gateway';
     const domainChanged = this.sourceDomain !== undefined && this.sourceDomain !== nextDomain;
     if (this.marketMode !== normalized) this.#verificationFallbackEnabled = false;
     this.marketMode = normalized;
@@ -72,15 +83,19 @@ export class SandboxMarketCollector {
     this.gatewayClient = gatewayClient;
     this.gatewayAvailable = gatewayAvailable;
     const direct = this.#directDailySources();
-    const historySources = this.marketMode === 'sandbox' || !this.gatewayClient
+    const usesGateway = this.marketMode === 'hybrid' || this.marketMode === 'gateway';
+    const historySources = !usesGateway || !this.gatewayClient
       ? direct
       : [...createGatewayDailySources(this.gatewayClient).map(source => this.#whenGatewayReady(source)), ...direct];
     this.history.configure({ sources: historySources, sourceDomain: this.sourceDomain });
     this.emCooldownUntil = 0;
-    if (domainChanged) this.annCache.clear();
+    if (domainChanged) {
+      this.annCache.clear();
+      this.hithinkClient.clearDailyCache();
+    }
   }
 
-  /** 混合模式只在直连请求真正需要浏览器时打开沙盒。 */
+  /** direct 模式全程原生 HTTP 直连（零 Chrome、零网关）；混合模式仅在必要时打开沙盒。 */
   async #withPrimarySandbox(fn) {
     const resident = task => this.sandboxRuntime.withResident(this.store.sandbox('eastmoney'), task);
     try {
@@ -103,7 +118,8 @@ export class SandboxMarketCollector {
   }
 
   get gatewayReady() {
-    return Boolean(this.gatewayClient && this.marketMode !== 'sandbox' && this.gatewayAvailable() && !this.gatewayClient.isCircuitOpen());
+    return Boolean(this.gatewayClient && (this.marketMode === 'hybrid' || this.marketMode === 'gateway') &&
+      this.gatewayAvailable() && !this.gatewayClient.isCircuitOpen());
   }
 
   /** 网关不可用时异步交付空候选，采集器继续核验后续来源。 */
@@ -196,6 +212,12 @@ export class SandboxMarketCollector {
       const marketDateSource = hasLiveQuoteDate ? 'live_quote' : 'kline_cache';
       const shDaily = benchmark.daily;
       const shContinuous = continuousDailyWindow(shDaily.bars, [], holidays);
+      const coverage = marketCoverage(indices, observedAt, holidays);
+      // 东财广度不可用或熔断时，使用腾讯行业板块涨跌家数做软降级估算（保持 coverage=false，不伪造官方广度评分）。
+      if (!(coverage.breadth.coverage.sh && coverage.breadth.coverage.sz)) {
+        const estimated = estimateBreadthFromSectors([...topSectors, ...bottomSectors]);
+        if (estimated) coverage.breadth = { ...coverage.breadth, ...estimated };
+      }
       this.store.updateSandboxStatus('eastmoney', 'ok');
       return {
         capturedAt: new Date(observedAt).toISOString(),
@@ -207,7 +229,7 @@ export class SandboxMarketCollector {
         marketDataError: !shDaily.aligned || shContinuous.bars.length < 20 ? '大盘日 K 缺失、断档或与实时报价不一致' : '',
         source: [...new Set(indices.map(index => index.source).filter(Boolean))].join('+'),
         indices,
-        ...marketCoverage(indices, observedAt, holidays),
+        ...coverage,
         // 腾讯行业榜响应没有行情采样时间，榜单只供查看。
         sectorQuoteVerified: false,
         topSectors,
@@ -1213,4 +1235,30 @@ function latestStrategyWindow(rawBars, continuous, quote, kind, marketDailyBars,
 function scaleNum(v, scale) {
   const n = toNum(v);
   return n == null ? null : +(n / scale).toFixed(4);
+}
+
+/** 东财广度接口熔断或断连时，汇总腾讯行业板块榜去重后的涨跌家数提供软降级展示。 */
+export function estimateBreadthFromSectors(sectors = []) {
+  if (!Array.isArray(sectors) || !sectors.length) return null;
+  const seen = new Set();
+  let upCount = 0;
+  let downCount = 0;
+  for (const sector of sectors) {
+    const key = String(sector?.code || sector?.name || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (Number.isInteger(sector.upCount) && sector.upCount >= 0) upCount += sector.upCount;
+    if (Number.isInteger(sector.downCount) && sector.downCount >= 0) downCount += sector.downCount;
+  }
+  const totalCount = upCount + downCount;
+  if (totalCount <= 0) return null;
+  return {
+    estimated: true,
+    source: 'tencent-sectors',
+    upCount,
+    downCount,
+    flatCount: 0,
+    totalCount,
+    upRatio: +(100 * upCount / totalCount).toFixed(2)
+  };
 }

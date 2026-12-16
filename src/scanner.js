@@ -247,7 +247,7 @@ export class MarketScanner {
 
       // 3. 若用户正在手动使用主沙盒 Chrome 登录，跳过本轮定时扫盘，不报错也不中断调度
       if (this.sandboxRuntime.isManualOpen('eastmoney') && this.collector.marketMode !== 'gateway' &&
-          this.collector.gatewayReady !== true) {
+          this.collector.marketMode !== 'direct' && this.collector.gatewayReady !== true) {
         this.lastError = '主沙盒手动浏览器打开中，已暂停自动扫盘，关闭窗口后自动恢复';
         return;
       }
@@ -566,9 +566,14 @@ export class MarketScanner {
     if (!activeTargets.length) return 0;
     let usableTargets = 0;
     const batchStartedAt = performance.timeOrigin + performance.now();
-    const quoteMap = typeof this.collector.collectBatchQuotes === 'function'
-      ? await this.collector.collectBatchQuotes(activeTargets).catch(() => new Map())
-      : new Map();
+    const [quoteMap] = await Promise.all([
+      typeof this.collector.collectBatchQuotes === 'function'
+        ? this.collector.collectBatchQuotes(activeTargets).catch(() => new Map())
+        : Promise.resolve(new Map()),
+      typeof this.collector.prefetchDailyHistory === 'function'
+        ? this.collector.prefetchDailyHistory(activeTargets, { limit: 262 }).catch(() => 0)
+        : Promise.resolve(0)
+    ]);
 
     for (const target of activeTargets) {
       const prefetchedQuote = quoteMap.get(target.tencentCode) || null;

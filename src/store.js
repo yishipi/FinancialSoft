@@ -872,8 +872,8 @@ export class FinancialStore {
 
   /** 日线失效与模式记录一起提交，持久化失败时恢复原配置后再返回。 */
   syncMarketMode(mode = 'sandbox', { persist = false } = {}) {
-    const normalized = ['sandbox', 'hybrid', 'gateway'].includes(mode) ? mode : 'sandbox';
-    const domain = normalized === 'sandbox' ? 'sandbox' : 'gateway';
+    const normalized = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(mode) ? mode : 'sandbox';
+    const domain = normalized === 'direct' ? 'direct' : normalized === 'sandbox' ? 'sandbox' : 'gateway';
     const config = persist ? this.settings() : null;
     let previousMode;
     let configWritten = false;
@@ -1924,7 +1924,7 @@ function positionShareLock(previous, { holding, samePosition, holdingShares, pos
 function mergeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const srcPush = src.push && typeof src.push === 'object' ? src.push : {};
-  const marketMode = ['sandbox', 'hybrid', 'gateway'].includes(src.marketMode)
+  const marketMode = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(src.marketMode)
     ? src.marketMode
     : DEFAULT_SETTINGS.marketMode;
   const srcCosts = src.tradingCosts && typeof src.tradingCosts === 'object' ? src.tradingCosts : {};
