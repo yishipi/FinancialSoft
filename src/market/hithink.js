@@ -166,6 +166,9 @@ export class HithinkClient {
   #lastBaseUrl = '';
   #lastApiKey = '';
   #epoch = 0;
+  #epochAbort = new AbortController();
+
+  get epochSignal() { return this.#epochAbort.signal; }
 
   constructor({ now = Date.now, fetchImpl = globalThis.fetch } = {}) {
     this.now = now;
@@ -196,11 +199,14 @@ export class HithinkClient {
 
   /** 清空日线缓存并解除限流冷却（配置切换地址/密钥或禁用时调用）。 */
   reset() {
+    const prior = this.#epochAbort;
+    this.#epochAbort = new AbortController();
     this.#epoch++;
     this.#lastBaseUrl = '';
     this.#lastApiKey = '';
     this.#dailyCache.clear();
     this.#throttledUntil = 0;
+    prior.abort(hithinkConfigChanged());
   }
 
   getCachedDaily(thscode, mode, endDate, limit, epoch = this.#epoch, requiredDate = '', minimum = limit) {
@@ -455,7 +461,7 @@ export async function fetchHithinkQuote(symbol, settings, { client, now = Date.n
 }
 
 /** 解析同花顺历史日线响应为标准 DailyBar 列表（整窗校验 OHLC/成交量/日期去重）。 */
-export function parseHithinkDaily(data, symbol, { limit, endDate, mode }) {
+export function parseHithinkDaily(data, symbol, { limit, endDate, mode, allowMissingVolume = false }) {
   if (!hithinkSupportsDaily(symbol, mode)) return [];
   const expected = toThscode(symbol);
   if (Object.hasOwn(data ?? {}, 'thscode') && data.thscode !== expected) return [];
@@ -475,9 +481,10 @@ export function parseHithinkDaily(data, symbol, { limit, endDate, mode }) {
     const low = toNum(row.low_price);
     const close = toNum(row.close_price);
     const rawVol = toNum(row.volume);
-    if (rawVol == null || rawVol < 0) return [];
+    const absent = row.volume == null || (typeof row.volume === 'string' && !row.volume.trim());
+    if (rawVol == null ? !(allowMissingVolume && absent) : rawVol < 0) return [];
     // 实网 660 根逐日对拍确认：股票、ETF 与指数日线成交量均为股/份，统一 /100 折算为手。
-    const bar = { date, open, close, high, low, volume: rawVol / 100 };
+    const bar = { date, open, close, high, low, volume: rawVol == null ? null : rawVol / 100 };
     if (!hasValidOhlc(bar) || !hasValidDailyVolume(bar)) return [];
     bars.push(bar);
   }
@@ -491,7 +498,7 @@ function dailyAdjustment(kind, mode) {
 }
 
 /** 批量端点每组必须回显身份，股票复权与指数、ETF 的固定口径分别校验。 */
-function parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode }) {
+function parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode, allowMissingVolume }) {
   if (data?.interval !== '1d' || data.adjust !== dailyAdjustment(kind, mode) || !Array.isArray(data.item)) return new Map();
   const groups = new Map();
   for (const entry of data.item) {
@@ -499,7 +506,7 @@ function parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode }) {
     if (!byCode.has(code) || groups.has(code) || !Array.isArray(entry.item)) return new Map();
     groups.set(code, parseHithinkDaily({
       thscode: code, interval: data.interval, adjust: data.adjust, item: entry.item
-    }, byCode.get(code), { limit, endDate, mode }));
+    }, byCode.get(code), { limit, endDate, mode, allowMissingVolume }));
   }
   return groups;
 }
@@ -534,7 +541,7 @@ function computeHistoricalRange(kind, { limit, day, through = '', now = Date.now
 export async function prefetchHithinkDailyBatch(
   symbols,
   settings,
-  { requiredDate = '', priority = 'high', modes = ['raw', 'qfq'], limit = 262, day = '', through = '', client, now = Date.now, fetchImpl = globalThis.fetch, signal } = {}
+  { requiredDate = '', priceEvidence, priority = 'high', modes = ['raw', 'qfq'], limit = 262, day = '', through = '', client, now = Date.now, fetchImpl = globalThis.fetch, signal } = {}
 ) {
   const cfg = activeHithinkConfig(settings);
   if (!cfg || !Array.isArray(symbols) || !symbols.length) return 0;
@@ -573,10 +580,16 @@ export async function prefetchHithinkDailyBatch(
           const startedAt = cli.now();
           const data = await cli.getData(cfg, DAILY_BATCH_PATHS[kind], params, { signal, epoch, priority });
           signal?.throwIfAborted();
-          const groups = parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode });
+          const groups = parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode,
+            allowMissingVolume: mode === 'raw' && Boolean(priceEvidence) });
           let cached = 0;
           for (const [code, bars] of groups) {
             if (!bars.length) continue;
+            // 缺量原价仅作本次选股的反证，不得写入正式日线缓存。
+            if (bars.some(bar => bar.volume == null)) {
+              priceEvidence.set(code, bars);
+              continue;
+            }
             cli.setCachedDaily(code, mode, endDate, limit, bars, epoch, startedAt);
             cached++;
           }

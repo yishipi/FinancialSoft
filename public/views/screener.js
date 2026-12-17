@@ -25,8 +25,15 @@ function stocks(items, trend = false) {
     </tr>`).join('')}</tbody></table></div>`;
 }
 
+const pageNames = { ret60d_page1: '60 日涨幅第 1 页', ret60d_page2: '60 日涨幅第 2 页',
+  amount_page1: '成交额榜', pct_page1: '涨幅榜', flow_page1: '主力净流入榜' };
+function coverage(data) {
+  const missing = data.missingRankLists?.map(id => pageNames[id]).filter(Boolean) ?? [];
+  return missing.length ? ' · 东财缺少' + missing.join('、') : '';
+}
+
 function boardList(data) {
-  return `<p class="hint">${data.source === 'tencent' ? '腾讯分类 · 不支持查看成分股' : '东财 · 涨幅与主力净流入各前 100 名的并集'}${data.degraded ? ' · 部分来源不可用' : ''} · ${fmtTime(data.capturedAt)}</p>
+  return `<p class="hint">${data.source === 'tencent' ? '腾讯分类 · 不支持查看成分股' : '东财 · 涨幅与主力净流入各前 100 名的并集'}${coverage(data)} · ${fmtTime(data.capturedAt)}</p>
     <div class="table-scroll"><table><thead><tr><th>板块</th><th>强度</th><th>涨跌幅</th><th>上涨占比</th><th>主力净流入</th><th>领涨股</th></tr></thead>
     <tbody>${data.items.map(b => `<tr><td>${b.drilldownSupported ?
       `<button class="small" data-board="${esc(b.code)}">${esc(b.name)}</button>` : esc(b.name)}</td>
@@ -37,23 +44,45 @@ function boardList(data) {
 function representatives(data, name) {
   const { pioneerLeader: p, coreLeader: c } = data;
   const leaders = p?.leaderRole === 'dual' ? [['双料代表', p]] : [['涨幅先锋', p], ['成交核心', c]];
-  return `<h2>${esc(name)} · 代表股</h2><p class="hint">按当日快照及 60 日涨幅识别，样本取涨幅前 60、成交额和净流入各前 20 的并集。${data.degraded ? '部分榜单缺失。' : ''}</p>
+  return `<h2>${esc(name)} · 代表股</h2><p class="hint">按当日快照及 60 日涨幅识别，样本取涨幅前 60、成交额和净流入各前 20 的并集。${coverage(data)}</p>
     <div class="filter-bar">${leaders.map(([title, s]) => `<span>${title}　<strong>${s ? esc(s.name) + ' ' + fmtPct(s.pctChange) : '暂无'}</strong></span>`).join('')}</div>
     ${stocks(data.items)}`;
 }
 
 function trendResult(data) {
   const { stats: s, verifiedItems, referenceItems } = data;
-  const empty = s.missingCount ? '行情证据不足，暂无通过核验的股票。'
+  const scope = data.candidateScope === 'sina_amount_top100_degraded'
+    ? `新浪成交额样本 · 名单日期未核实 · 腾讯有效报价 ${data.tencentValidCount}/${data.sinaCount} 只 · 缺少 60 日涨幅榜`
+    : '东财候选榜' + coverage(data);
+  const empty = s.missingHardFields ? '部分股票缺少市值或换手率，暂无通过核验的股票。'
+    : s.missingCount ? '行情证据不足，暂无通过核验的股票。'
     : s.conflictCount ? '已剔除冲突行情，暂无通过核验的股票。' : '本轮没有符合条件的股票。';
-  return `<p class="hint">实收 ${s.received} · 去重有效 ${s.unique} · 精筛 ${s.shortlisted} · 符合 ${s.qualified} · 双源核验 ${s.verified} · 冲突 ${s.conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</p>
-    <p class="hint">${fmtTime(data.capturedAt)} · 相对强度截至 ${esc(data.requiredDate)}${data.benchmarkDegraded ? ' · 上证基准不足，未核验相对强度' : ''}${data.degraded ? ' · 部分榜单不可用' : ''}</p>
+  return `<p class="hint">${scope}${data.hotSectorDegraded ? ' · 未计入热门行业' : data.missingIndustryLists?.length ? ' · 热门行业仅覆盖部分榜单' : ''}</p>
+    <p class="hint">硬条件可核验 ${s.hardChecked} · 不达标 ${s.hardRejected} · 缺市值或换手率 ${s.missingHardFields}</p>
+    <p class="hint">实收 ${s.received} · 去重有效 ${s.unique} · 精筛 ${s.shortlisted} · 符合 ${s.qualified} · 双源核验 ${s.verified} · 冲突 ${s.conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</p>
+    <p class="hint">${fmtTime(data.capturedAt)} · 相对强度截至 ${esc(data.requiredDate)}${data.benchmarkDegraded ? ' · 上证基准不足，未核验相对强度' : ''}</p>
     ${[...verifiedItems, ...referenceItems].some(s => s.intraday) ? '<p class="badge warn">盘中参考 · 基于实时价与累计量，尾盘可能变化</p>' : ''}
     ${data.partialBudgetExceeded ? '<p class="badge warn">预算内未完成核验，结果可能不全</p>' : ''}
     ${verifiedItems.length ? '<h2>已核验</h2>' + stocks(verifiedItems, true) : data.partialBudgetExceeded ? '' :
       `<p class="empty">${empty}</p>`}
     ${referenceItems.length ? '<h2>仅供参考 · 未完成核验</h2>' + stocks(referenceItems, true) : ''}`;
 }
+
+function expire(root) {
+  if (Number(root.dataset.screenerExpires) <= Date.now()) {
+    delete root.dataset.screenerExpires;
+    root.textContent = '结果已过期，请重新筛选或刷新榜单。';
+    return true;
+  }
+  return false;
+}
+
+// 后台标签页可能暂停计时器，回到页面时立即撤下过期结果。
+function checkExpiry() {
+  document.querySelectorAll('[data-screener-expires]').forEach(expire);
+}
+globalThis.addEventListener?.('pageshow', checkExpiry);
+globalThis.document?.addEventListener('visibilitychange', checkExpiry);
 
 /** 数据只在本次视图内展示。交互产生的请求按序号交付，切页和断线后丢弃旧响应。 */
 export function renderScreener({ workspace, state, api, runAction, refresh, openBacktest, strategyLabel, render }, active) {
@@ -77,7 +106,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         <label>板块 <select name="type" class="inline-select">${options({ industry: '行业', concept: '概念' }, draft.type)}</select></label>
         <label>排序 <select name="sort" class="inline-select">${options({ strength: '综合强度', pctChange: '涨幅', mainNetInflow: '主力净流入', upRatio: '上涨占比' }, draft.sort)}</select></label>
         <button class="primary">刷新板块</button></div>` :
-        `<h2>强势股主升浪筛选（沪深 A 股两榜粗筛 + 日 K 精筛）</h2>
+        `<h2>强势股主升浪筛选（沪深 A 股榜单粗筛 + 日 K 精筛）</h2>
         <div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
           `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
           <label class="check"><input type="checkbox" name="onlyBollV2" ${draft.onlyBollV2 ? 'checked' : ''}>仅看布林 2.0 共振</label>
@@ -117,18 +146,16 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   let sequence = 0;
   async function load(root, request, template) {
     const serial = ++sequence;
+    delete root.dataset.screenerExpires;
     root.textContent = '正在采集并核验…';
     try {
       const data = await request();
       if (!active() || serial !== sequence) return;
-      root.innerHTML = template(data);
       const expires = Date.parse(data.validUntil);
-      if (Number.isFinite(expires)) {
-        const content = root.firstChild;
-        setTimeout(() => {
-          if (active() && root.firstChild === content) root.textContent = '结果已过期，请重新筛选或刷新榜单。';
-        }, Math.max(0, expires - Date.now()));
-      }
+      root.dataset.screenerExpires = String(Number.isFinite(expires) ? expires : 0);
+      if (expire(root)) return;
+      root.innerHTML = template(data);
+      setTimeout(() => { if (root.isConnected) expire(root); }, Math.max(0, expires - Date.now()));
       bindActions(root);
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
         detail.scrollIntoView({ block: 'start' });
@@ -144,6 +171,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   };
   function submit(force) {
     form.oninput();
+    delete detail.dataset.screenerExpires;
     detail.textContent = '';
     if (tab === 'sectors') return load(results, () => api.getSectors({ type: draft.type, sort: draft.sort, force: force ? 1 : 0 }), boardList);
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));

@@ -62,9 +62,19 @@ export function identifySectorLeaders(stocks) {
   return { pioneerLeader, coreLeader: first ?? null };
 }
 
-export function shortlist(stocks, { minMarketCapYi, minAmountYi }) {
-  const pool = stocks.filter(s => s.tradable && s.price > 0 && s.marketCap != null && s.marketCap >= minMarketCapYi * 1e8 &&
-    s.amount >= minAmountYi * 1e8 && s.price < s.limitUp * 0.995 && s.pctChange > -3 && s.turnoverRate >= 1 && s.turnoverRate <= 25);
+/** 已知条件足以淘汰时，缺失的其他字段不影响结论。 */
+export function shortlist(stocks, { minMarketCapYi, minAmountYi }, stats = {}) {
+  const pool = [];
+  let missing = 0, rejected = 0;
+  for (const s of stocks) {
+    const hasCap = Number.isFinite(s.marketCap) && s.marketCap > 0;
+    const hasTurnover = Number.isFinite(s.turnoverRate) && s.turnoverRate >= 0;
+    if (!s.tradable || !(s.price > 0 && s.price < s.limitUp * 0.995 && s.pctChange > -3 && s.amount >= minAmountYi * 1e8) ||
+        (hasCap && s.marketCap < minMarketCapYi * 1e8) || (hasTurnover && (s.turnoverRate < 1 || s.turnoverRate > 25))) rejected++;
+    else if (!hasCap || !hasTurnover) missing++;
+    else pool.push(s);
+  }
+  Object.assign(stats, { hardChecked: rejected + pool.length, hardRejected: rejected, missingHardFields: missing });
   const returns = pool.map(s => s.ret60d), amounts = pool.map(s => s.amount);
   return pool.map(s => ({ ...s, coarseScore: weighted([60, pctRank(returns, s.ret60d)], [40, pctRank(amounts, s.amount)]) }))
     .sort(rankBy('coarseScore')).slice(0, 45);

@@ -1,11 +1,11 @@
-import { dailyTradeState, hasValidDailyVolume, hasValidOhlc, isBarDate, isTradableSymbol, normalizeTradableSymbol } from '../input.js';
-import { filterCompletedDailyBars, getShanghaiTime, isMarketObservationCurrent, isMarketQuoteCurrent, isQuoteTradePending, tradingDateEvidence, tradingDateState } from '../tradingClock.js';
+import { AppError, MARKET_VERIFICATION_REQUIRED, dailyTradeState, hasValidDailyVolume, hasValidOhlc, isBarDate, isTradableSymbol, normalizeTradableSymbol } from '../input.js';
+import { elapsedTradingMinutes, filterCompletedDailyBars, getShanghaiTime, isMarketObservationCurrent, isMarketQuoteCurrent, isQuoteTradePending, tradingDateEvidence, tradingDateState } from '../tradingClock.js';
 import { hasConsistentAdjustedOhlc, priceTick } from '../priceBasis.js';
-import { alignLatestDailyBar } from '../marketData.js';
+import { alignLatestDailyBar, parseTencentQuotePayload } from '../marketData.js';
 import { getExchangeLimitPrices } from './exchangeRules.js';
 import { dailyContinuity } from './replay.js';
 import { quotePricesConsistent } from './quote.js';
-import { dailySources, eastmoneySecurityId, EM_HEADERS, nativeGet, QQ_HEADERS, readApiResponse, toNum } from './sources.js';
+import { dailySources, eastmoneySecurityId, EM_HEADERS, nativeGet, QQ_HEADERS, readApiResponse, SINA_HEADERS, toNum } from './sources.js';
 
 const STOCK_FIELDS = 'f12,f13,f14,f2,f3,f5,f6,f8,f10,f15,f16,f17,f18,f20,f24,f25,f62,f100,f124';
 const BOARD_FIELDS = 'f12,f14,f3,f62,f104,f105,f128,f136,f140,f141,f124';
@@ -55,7 +55,6 @@ export function parseStock(row, ctx) {
   if (!id) return null;
   let sym;
   try { sym = normalizeTradableSymbol(id, 'stock'); } catch { return null; }
-  if (sym.market === 'BJ' || !isTradableSymbol({ ...sym, name })) return null;
   const quoteObservedAt = timestamp(row.f124);
   if (!quoteObservedAt) return null;
   const q = {
@@ -65,17 +64,26 @@ export function parseStock(row, ctx) {
     volumeRatio: toNum(row.f10), marketCap: toNum(row.f20), ret60d: toNum(row.f24),
     mainNetInflow: toNum(row.f62), industry: label(row.f100)
   };
-  if (!(q.prevClose > 0 && q.volume > 0 && q.open > 0 && q.high > 0 && q.low > 0 && q.amount > 0) ||
+  return checkedStock(q, sym, ctx);
+}
+
+function checkedStock(q, sym, ctx) {
+  if (!q.name || !['SH', 'SZ'].includes(sym.market) || !isTradableSymbol(q)) return null;
+  if (!(q.price > 0 && q.prevClose > 0 && q.volume > 0 && q.open > 0 && q.high > 0 && q.low > 0 && q.amount > 0) ||
       q.pctChange == null || !eligibleQuote(q, ctx) || !quotePricesConsistent(q, sym)) return null;
   const limits = getExchangeLimitPrices(q.prevClose, sym.code, sym.kind, q.quoteDate);
-  return Number.isFinite(limits?.limitUp) ? { ...q, limitUp: limits.limitUp } : null;
+  if (!Number.isFinite(limits?.limitUp)) return null;
+  return { ...q, limitUp: limits.limitUp, marketCap: q.marketCap > 0 ? q.marketCap : null,
+    turnoverRate: q.turnoverRate != null && q.turnoverRate >= 0 ? q.turnoverRate : null };
 }
 
 export function mergeStocks(rows, ctx) {
+  return mergeQuotes(rows.map(row => parseStock(row, ctx)).filter(Boolean));
+}
+
+function mergeQuotes(quotes) {
   const latest = new Map(), conflicts = new Set();
-  for (const row of rows) {
-    const q = parseStock(row, ctx);
-    if (!q) continue;
+  for (const q of quotes) {
     const old = latest.get(q.secid);
     if (!old || old.quoteObservedAt < q.quoteObservedAt) {
       latest.set(q.secid, q);
@@ -85,6 +93,84 @@ export function mergeStocks(rows, ctx) {
   }
   for (const id of conflicts) latest.delete(id);
   return { stocks: [...latest.values()], conflictCount: conflicts.size };
+}
+
+// 新浪仅给出候选代码及排序，不将其盘中价格或名称带入腾讯快照。
+async function sinaCandidates(context, ctx) {
+  const url = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num=100&sort=amount&asc=0&node=hs_a';
+  const { data } = await readApiResponse(context, url, SINA_HEADERS,
+    async res => JSON.parse(new TextDecoder('gbk').decode(await res.body())));
+  if (!Array.isArray(data) || !data.length || data.length > 100) return [];
+  const clock = getShanghaiTime(ctx.now);
+  const trading = clock.minutesOfDay >= 555 && tradingDateState(clock.dateStr, tradingDateEvidence([], ctx.holidays)) !== 'closed';
+  const expectedDate = trading ? clock.dateStr : ctx.requiredDate;
+  const symbols = new Map();
+  let lastAmount = Infinity, latestMinute = null;
+  for (const row of data) {
+    const amount = toNum(row?.amount);
+    if (!(amount > 0 && amount <= lastAmount) || !/^(sh|sz)\d{6}$/.test(row?.symbol) ||
+        (row.code != null && row.code !== row.symbol.slice(2)) || symbols.has(row.symbol)) return [];
+    // ticktime 通常只有时分秒，不能补上今天作为名单日期。
+    const stamp = row.ticktime;
+    if (row.date != null && row.date !== expectedDate) return [];
+    if (stamp != null && !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(stamp)) return [];
+    if (stamp != null) {
+      const [hour, minute] = stamp.split(':').map(Number);
+      latestMinute = Math.max(latestMinute ?? 0, hour * 60 + minute);
+    }
+    const sym = normalizeTradableSymbol(row.symbol, 'stock');
+    if (sym.tencentCode !== row.symbol) return [];
+    symbols.set(row.symbol, sym);
+    lastAmount = amount;
+  }
+  // 名单时间只用于排除明显滞后的整榜，逐股时效仍由腾讯独立核验。
+  if (latestMinute != null) {
+    const expectedMinute = trading ? clock.minutesOfDay : 900;
+    if (latestMinute > expectedMinute + 1 || elapsedTradingMinutes(expectedMinute) - elapsedTradingMinutes(latestMinute) > 5) return [];
+  }
+  return [...symbols.values()];
+}
+
+/** 每批仅接受本批请求的键。腾讯验证或网络异常只影响本批，绝不修改主行情状态。 */
+async function fetchTencentBatchStocks(context, symbols, ctx, signal) {
+  const quotes = [];
+  for (let i = 0; i < symbols.length && !signal.aborted; i += 40) {
+    const chunk = new Map(symbols.slice(i, i + 40).map(sym => [sym.tencentCode, sym]));
+    const url = 'https://qt.gtimg.cn/q=' + [...chunk.keys()].join(',');
+    const res = await readApiResponse(context, url, QQ_HEADERS, async response => {
+      const text = new TextDecoder('gbk').decode(await response.body());
+      if (/^\s*<|waf\.tencent\./i.test(text)) {
+        throw new AppError('腾讯行情需要验证', { code: MARKET_VERIFICATION_REQUIRED, status: 502 });
+      }
+      return text;
+    }).catch(() => null);
+    if (!res?.data) continue;
+    for (const [, key, payload] of res.data.matchAll(/(?:^|[;\s])v_((?:sh|sz)\d{6})="([^"]*)"/g)) {
+      const sym = chunk.get(key);
+      if (!sym) continue;
+      const q = parseTencentQuotePayload(payload, '', sym.code, 'stock');
+      if (!q || !(q.prevClose > 0)) continue;
+      const stock = checkedStock({
+        ...sym, ...q, source: 'tencent', name: label(q.name), tradable: true,
+        pctChange: (q.price / q.prevClose - 1) * 100, industry: '', ret60d: null,
+        marketCap: q.totalMarketCap
+      }, sym, ctx);
+      if (stock) quotes.push(stock);
+    }
+  }
+  return mergeQuotes(quotes);
+}
+
+/** 各页先验时效和身份，再合并，避免 HTTP 成功掩盖整页过期。 */
+async function union(jobs, parse) {
+  const pages = await Promise.all(jobs.map(async ([id, job]) => {
+    const rows = await job.catch(() => []);
+    const items = rows.map(parse).filter(Boolean);
+    return { id, rawCount: rows.length, validCount: items.length, items };
+  }));
+  const missingRankLists = pages.filter(p => !p.validCount).map(p => p.id);
+  return { rows: pages.flatMap(p => p.items), rankPages: pages.map(({ items, ...counts }) => counts),
+    missingRankLists, degraded: missingRankLists.length > 0 };
 }
 
 /** 请求上下文无浏览器、账本和行情引擎状态，仅复用供应商的协议解析。 */
@@ -99,21 +185,20 @@ export function screenerSources(fetchImpl, signal, ctx) {
     const rows = res.data?.data?.diff;
     return Array.isArray(rows) ? rows : [];
   }
-  async function union(jobs) {
-    const lists = await Promise.all(jobs.map(job => job.catch(() => [])));
-    return { rows: lists.flat(), degraded: lists.some(a => !a.length) };
-  }
   return {
-    async boards(type) {
+    async boards(type, allowFallback = true) {
       const fs = 'm:90 t:' + (type === 'industry' ? 2 : 3) + ' f:!50';
-      const { rows, degraded } = await union(['f3', 'f62'].map(fid => list(fs, fid, 100, 1, BOARD_FIELDS)));
-      const items = new Map();
-      for (const row of rows) {
+      const { rows, ...coverage } = await union([
+        ['pct_page1', list(fs, 'f3', 100, 1, BOARD_FIELDS)], ['flow_page1', list(fs, 'f62', 100, 1, BOARD_FIELDS)]
+      ], row => {
         const b = board(row, type, false);
-        if (!b || b.pctChange == null || !b.quoteObservedAt || !currentBoard(b, ctx)) continue;
+        return b?.pctChange != null && b.quoteObservedAt && currentBoard(b, ctx) ? b : null;
+      });
+      const items = new Map();
+      for (const b of rows) {
         if (!items.has(b.code) || b.quoteObservedAt > items.get(b.code).quoteObservedAt) items.set(b.code, b);
       }
-      if (items.size) return { items: [...items.values()], degraded, source: 'eastmoney' };
+      if (items.size || !allowFallback) return { ...coverage, items: [...items.values()], source: 'eastmoney' };
       const params = new URLSearchParams({ board_type: type === 'industry' ? 'hy' : 'gn', sort_type: 'priceRatio', direct: 'down', offset: 0, count: 100 });
       const res = await readApiResponse(context, 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?' + params, QQ_HEADERS).catch(() => null);
       const qq = res?.data?.data?.rank_list;
@@ -121,12 +206,22 @@ export function screenerSources(fetchImpl, signal, ctx) {
         const b = board(row, type, true);
         if (b && b.pctChange != null) items.set(b.code, b);
       }
-      return { items: [...items.values()], degraded: true, source: 'tencent' };
+      return { ...coverage, items: [...items.values()], source: 'tencent' };
     },
-    stocks(code) {
+    async stocks(code) {
       const fs = code ? 'b:' + code : 'm:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23';
-      return union(code ? [list(fs, 'f3', 60), list(fs, 'f6', 20), list(fs, 'f62', 20)]
-        : [list(fs, 'f24', 100), list(fs, 'f24', 100, 2), list(fs, 'f6', 100)]);
+      const { rows, ...coverage } = await union(code ? [
+        ['pct_page1', list(fs, 'f3', 60)], ['amount_page1', list(fs, 'f6', 20)], ['flow_page1', list(fs, 'f62', 20)]
+      ] : [
+        ['ret60d_page1', list(fs, 'f24', 100)], ['ret60d_page2', list(fs, 'f24', 100, 2)], ['amount_page1', list(fs, 'f6', 100)]
+      ], row => parseStock(row, ctx));
+      return { ...coverage, ...mergeQuotes(rows), received: coverage.rankPages.reduce((n, p) => n + p.rawCount, 0) };
+    },
+    async sinaSample() {
+      const symbols = await sinaCandidates(context, ctx).catch(() => []);
+      const result = await fetchTencentBatchStocks(context, symbols, ctx, signal);
+      return { ...result, received: symbols.length, degraded: true, candidateScope: 'sina_amount_top100_degraded',
+        missingRankLists: ['ret60d_top200'], sinaCount: symbols.length, tencentValidCount: result.stocks.length };
     },
     async daily(vendor, symbol, mode, limit) {
       signal.throwIfAborted();
@@ -161,38 +256,45 @@ export function scoringWindow(qfqBars, quote, ctx) {
 }
 
 /** 两个独立 raw 生产者投票。前复权只用于口径核对，不能补足原价票数。 */
-export function verifyFinalizedCandidate({ symbol, rawReports, qfqBars, liveQuote, kind = 'stock', ...ctx }) {
+export function inspectFinalizedCandidate({ symbol, rawReports, qfqBars, liveQuote, kind = 'stock', ...ctx }) {
+  const votes = new Set();
+  let dependencyReady = false;
+  const verdict = status => ({ status, validVotes: votes.size, dependencyReady });
   const adjusted = completedWindow(qfqBars, ctx).at(-1);
   const same = (a, b) => Math.abs(a - b) <= priceTick(kind) / 2 + 1e-8;
   const matches = (a, b) => ['open', 'high', 'low', 'close'].every(k => same(a[k], b[k]));
   const sameDay = liveQuote.quoteDate === ctx.requiredDate;
-  if (!adjusted || !symbol.secid || liveQuote.secid !== symbol.secid || liveQuote.quoteDate < ctx.requiredDate) return 'missing';
+  if (!adjusted || !symbol.secid || liveQuote.secid !== symbol.secid || liveQuote.quoteDate < ctx.requiredDate) return verdict('missing');
   if (sameDay ? !matches(adjusted, { ...liveQuote, close: liveQuote.price }) :
-      !same(adjusted.close, liveQuote.prevClose)) return 'conflict';
+      !same(adjusted.close, liveQuote.prevClose)) return verdict('conflict');
   const state = dailyTradeState(adjusted);
   const quoteState = liveQuote.volume === 0 ? 'no_trade' : dailyTradeState(liveQuote);
-  if (sameDay && quoteState !== 'unknown' && state !== 'unknown' && state !== quoteState) return 'conflict';
-  if (quoteState !== 'traded') return 'missing';
+  if (sameDay && quoteState !== 'unknown' && state !== 'unknown' && state !== quoteState) return verdict('conflict');
+  if (quoteState !== 'traded') return verdict('missing');
   const window = scoringWindow(qfqBars, liveQuote, ctx);
-  if (!window.bars) return window.status;
-  const votes = new Set();
+  if (!window.bars) return verdict(window.status);
+  dependencyReady = state !== 'unknown';
   let knownState;
   let first;
   for (const report of rawReports) {
     if (!['hithink', 'tencent', 'sina'].includes(report.vendorId) || report.mode !== 'raw' || report.secid !== symbol.secid) continue;
     const bar = completedWindow(report.bars, ctx).at(-1);
     if (!bar) continue;
-    if (first && !matches(first, bar)) return 'conflict';
-    if (sameDay && !matches(bar, { ...liveQuote, close: liveQuote.price })) return 'conflict';
+    if (first && !matches(first, bar)) return verdict('conflict');
+    if (sameDay && !matches(bar, { ...liveQuote, close: liveQuote.price })) return verdict('conflict');
     // 盘中除权时前复权 D 与原始 D 允许不同，但四价必须能由同一口径映射。
     if (!matches(adjusted, bar) && (sameDay || same(bar.close, liveQuote.prevClose) ||
-        !hasConsistentAdjustedOhlc(bar, adjusted, priceTick(kind)))) return 'conflict';
+        !hasConsistentAdjustedOhlc(bar, adjusted, priceTick(kind)))) return verdict('conflict');
     first = bar;
     const trade = dailyTradeState(bar);
     if (trade === 'unknown') continue;
-    if ((state !== 'unknown' && trade !== state) || (knownState && knownState !== trade)) return 'conflict';
+    if ((state !== 'unknown' && trade !== state) || (knownState && knownState !== trade)) return verdict('conflict');
     knownState = trade;
     votes.add(report.vendorId);
   }
-  return votes.size >= 2 && state !== 'unknown' ? 'verified' : 'missing';
+  return verdict(votes.size >= 2 && dependencyReady ? 'verified' : 'missing');
+}
+
+export function verifyFinalizedCandidate(input) {
+  return inspectFinalizedCandidate(input).status;
 }

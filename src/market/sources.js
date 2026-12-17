@@ -6,7 +6,7 @@ export const EM_HEADERS = {
   'Accept-Language': 'zh-CN,zh;q=0.9'
 };
 export const QQ_HEADERS = { ...EM_HEADERS, Referer: 'https://gu.qq.com/' };
-const SINA_HEADERS = { ...EM_HEADERS, Referer: 'https://finance.sina.com.cn/' };
+export const SINA_HEADERS = { ...EM_HEADERS, Referer: 'https://finance.sina.com.cn/' };
 const TENCENT_MARKET_HOSTS = new Set(['qt.gtimg.cn', 'ifzq.gtimg.cn', 'web.ifzq.gtimg.cn', 'proxy.finance.qq.com']);
 
 /** 报价和 K 线端点使用同一份验证地址范围。 */

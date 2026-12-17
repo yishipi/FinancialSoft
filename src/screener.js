@@ -2,7 +2,7 @@ import { AppError, busyError, decimal, integer } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
 import { historyCalendarKey, marketHistoryVersion } from './market/history.js';
 import { activeHithinkConfig, prefetchHithinkDailyBatch, toThscode } from './market/hithink.js';
-import { completedWindow, currentBoard, eligibleQuote, mergeStocks, scoringWindow, screenerSources, verifyFinalizedCandidate } from './market/screenerSources.js';
+import { currentBoard, eligibleQuote, inspectFinalizedCandidate, scoringWindow, screenerSources } from './market/screenerSources.js';
 import { evaluateUptrendCandidate, identifySectorLeaders, rankBy, scoreSectors, shortlist } from './screenerFactors.js';
 
 function paramsFor(route, input) {
@@ -75,7 +75,9 @@ export class ScreenerService {
     if (!force && hit?.until > ctx.now && currentQuotes(hit.quotes, ctx)) return hit.result;
     if (this.#pending) throw busyError('其他选股任务正在运行，请稍后重试', 'screener_busy');
     this.#cache.delete(key);
-    const signal = AbortSignal.timeout(15000);
+    const budget = AbortSignal.timeout(15000);
+    const epochSignal = this.hithinkClient?.epochSignal;
+    const signal = epochSignal ? AbortSignal.any([budget, epochSignal]) : budget;
     const task = this.#collect(route, params, ctx, signal).then(({ result, quotes }) => {
       const current = this.#context();
       this.hithinkClient?.assertEpoch(ctx.epoch);
@@ -87,13 +89,20 @@ export class ScreenerService {
       result.partialBudgetExceeded = signal.aborted;
       const clock = getShanghaiTime(ctx.now);
       const nextPhase = Date.parse(ctx.day + 'T00:00:00+08:00') + phase(clock.minutesOfDay) * 60000;
-      const until = Math.min(nextPhase, ctx.now + (route === 'uptrend' ? 60000 : 30000));
+      let until = Math.min(nextPhase, ctx.now + (route === 'uptrend' ? 60000 : 30000));
+      // TTL 不超过一分钟，区间内最多跨一次交易分钟变化。午休仍使用统一时钟。
+      const nextMinute = (Math.floor(ctx.now / 60000) + 1) * 60000;
+      if (nextMinute < until && !currentQuotes(quotes, { ...ctx, now: nextMinute })) until = nextMinute;
+      if (until <= current.now) throw busyError('行情已过期，请重新筛选', 'screener_changed');
       result.validUntil = new Date(until).toISOString();
       if (!signal.aborted) {
         if (this.#cache.size >= 40) this.#cache.delete(this.#cache.keys().next().value);
         this.#cache.set(key, { quotes, result, until });
       }
       return result;
+    }).catch(error => {
+      this.hithinkClient?.assertEpoch(ctx.epoch);
+      throw error;
     }).finally(() => { this.#pending = null; });
     this.#pending = { key, task };
     return task;
@@ -106,18 +115,19 @@ export class ScreenerService {
       if (!boards.items.length) unavailable();
       return { quotes: boards.items, result: { ...boards, items: scoreSectors(boards.items, params.sort) } };
     }
-    const [lists, industry] = await Promise.all([sources.stocks(params.code), route === 'uptrend' && sources.boards('industry')]);
-    if (!lists.rows.length) unavailable();
-    const { stocks, conflictCount } = mergeStocks(lists.rows, ctx);
+    const { lists, industry } = params.code
+      ? { lists: await sources.stocks(params.code) }
+      : await this.#candidates(signal, ctx);
+    const { stocks, conflictCount, received, ...coverage } = lists;
     if (!stocks.length && !conflictCount) unavailable();
-    const stats = { received: lists.rows.length, unique: stocks.length, conflictCount, missingCount: 0, timeoutCount: 0 };
+    const stats = { received, unique: stocks.length, conflictCount, missingCount: 0, timeoutCount: 0 };
     if (params.code) {
-      return { quotes: stocks, result: { stats, degraded: lists.degraded, ...identifySectorLeaders(stocks),
+      return { quotes: stocks, result: { stats, ...coverage, ...identifySectorLeaders(stocks),
         items: stocks.sort(rankBy('pctChange')).slice(0, params.limit) } };
     }
-    const hotIndustries = industry.source === 'eastmoney' && industry.items.length
+    const hotIndustries = industry?.items.length
       ? new Set(scoreSectors(industry.items).slice(0, 10).map(i => i.name)) : null;
-    const pool = shortlist(stocks, params);
+    const pool = shortlist(stocks, params, stats);
     stats.shortlisted = pool.length;
     const ranked = [];
     let completed = 0, receivedWindows = 0;
@@ -147,11 +157,17 @@ export class ScreenerService {
     await this.#batches(ranked, 'raw', 5, ctx, signal, async (stock, cached) => {
       const reports = [];
       const add = (vendorId, bars) => reports.push({ vendorId, mode: 'raw', secid: stock.secid, bars });
-      const hasRaw = completedWindow(cached, ctx).length > 0;
-      if (hasRaw) add('hithink', cached);
+      if (cached) add('hithink', cached);
       add('tencent', await sources.daily('tencent', stock, 'raw', 5));
-      if (!hasRaw && !signal.aborted) add('sina', await sources.daily('sina', stock, 'raw', 5));
-      const status = verifyFinalizedCandidate({ ...ctx, symbol: stock, rawReports: reports, qfqBars: stock.qfqBars, liveQuote: stock });
+      const inspect = () => inspectFinalizedCandidate({ ...ctx, symbol: stock, rawReports: reports,
+        qfqBars: stock.qfqBars, liveQuote: stock });
+      let verdict = inspect();
+      if (verdict.status === 'missing' && verdict.dependencyReady && verdict.validVotes === 1 && !signal.aborted) {
+        this.hithinkClient?.assertEpoch(ctx.epoch);
+        add('sina', await sources.daily('sina', stock, 'raw', 5));
+        verdict = inspect();
+      }
+      const { status } = verdict;
       statuses.set(stock.secid, status === 'missing' && signal.aborted ? 'budget_skipped' : status);
     }, () => [...statuses.values()].filter(s => s === 'verified').length >= params.limit);
     for (const { rawBollV2, qfqBars, ...stock } of ranked) {
@@ -169,8 +185,27 @@ export class ScreenerService {
     stats.verified = verifiedItems.length;
     stats.timeoutCount = signal.aborted ? pool.length - completed + ranked.filter(s =>
       !statuses.has(s.secid) || statuses.get(s.secid) === 'budget_skipped').length : 0;
-    return { quotes: [...pool, ...industry.items], result: { stats, verifiedItems, referenceItems, degraded: lists.degraded || industry.degraded,
+    return { quotes: stocks.concat(industry?.items ?? []), result: { ...coverage, stats, verifiedItems, referenceItems,
+      degraded: lists.degraded || industry?.degraded || stats.missingHardFields > 0,
+      missingIndustryLists: industry?.missingRankLists ?? [],
       benchmarkDegraded: ctx.benchmarkBars.length < 21 || ranked.some(s => s.rs20Pct == null), hotSectorDegraded: !hotIndustries } };
+  }
+
+  /** 候选池共享六秒，主榜预留两秒半给备选。日 K 不继承候选阶段的取消信号。 */
+  async #candidates(signal, ctx) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
+    const primary = new AbortController();
+    const em = screenerSources(this.fetchImpl, AbortSignal.any([deadline, primary.signal, AbortSignal.timeout(3500)]), ctx);
+    const industry = em.boards('industry', false).catch(() => ({ items: [], degraded: true }));
+    const lists = await em.stocks();
+    this.hithinkClient?.assertEpoch(ctx.epoch);
+    if (lists.stocks.length || lists.conflictCount) {
+      lists.candidateScope = lists.degraded ? 'eastmoney_partial' : 'eastmoney_dual_rank';
+      return { lists, industry: await industry };
+    }
+    primary.abort();
+    const sample = await screenerSources(this.fetchImpl, deadline, ctx).sinaSample();
+    return { lists: { ...sample, rankPages: lists.rankPages } };
   }
 
   /** 每次最多预取两批，直连补齐并发不超过六。每组重新检查实盘占用及配置版本。 */
@@ -180,13 +215,14 @@ export class ScreenerService {
       const group = items.slice(i, i + 20);
       client?.assertEpoch(ctx.epoch);
       const use = ctx.useHithink && !this.isLiveScanBusy() && client.throttledUntil <= this.now();
+      const priceEvidence = mode === 'raw' ? new Map() : null;
       if (use) await prefetchHithinkDailyBatch(group, ctx.settings, {
-        client, signal, requiredDate: ctx.requiredDate, priority: 'low', day: ctx.day, now: this.now, modes: [mode], limit
+        client, signal, priceEvidence, requiredDate: ctx.requiredDate, priority: 'low', day: ctx.day, now: this.now, modes: [mode], limit
       }).catch(error => { if (!signal.aborted) throw error; });
       for (let j = 0; j < group.length && !signal.aborted && !done(); j += 6) {
         client?.assertEpoch(ctx.epoch);
         await Promise.all(group.slice(j, j + 6).map(stock => visit(stock, use
-          ? client.getCachedDaily(toThscode(stock), mode, ctx.day, limit, ctx.epoch, ctx.requiredDate, mode === 'qfq' ? 65 : 1) : null)));
+          ? priceEvidence?.get(toThscode(stock)) ?? client.getCachedDaily(toThscode(stock), mode, ctx.day, limit, ctx.epoch, ctx.requiredDate, mode === 'qfq' ? 65 : 1) : null)));
       }
     }
     client?.assertEpoch(ctx.epoch);
