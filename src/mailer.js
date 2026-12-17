@@ -142,7 +142,7 @@ export class MailService {
     const stBlock = signal.shortTerm?.regime ? `
       <div style="margin-top:14px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12.5px;line-height:1.6;">
         <div style="font-weight:600;color:#0f172a;margin-bottom:4px;">短线自适应数学诊断 · ${esc(signal.shortTerm.regime.label)}（短线评分 ${signal.shortTerm.score ?? '--'}）</div>
-        ${signal.shortTerm.t0Hint ? `<div><strong>日内做T提示：</strong>${esc(signal.shortTerm.t0Hint.label)}（${esc(signal.shortTerm.t0Hint.reason)}）</div>` : ''}
+        ${signal.intradayT0?.available && signal.intradayT0.action !== 'wait' ? `<div><strong>日内做T提示：</strong>${esc(signal.intradayT0.label)}（${esc(signal.intradayT0.reason)}）</div>` : ''}
         ${signal.shortTerm.algorithms?.rsrs ? `<div>RSRS右偏分：<strong>${signal.shortTerm.algorithms.rsrs.rightSkewScore}</strong> | 卡尔曼速度：<strong>${signal.shortTerm.algorithms.kalman?.velocityPct ?? '--'}%/日</strong></div>` : ''}
         ${signal.shortTerm.algorithms?.dtw ? `<div>${esc(signal.shortTerm.algorithms.dtw.label)}</div>` : ''}
       </div>` : '';

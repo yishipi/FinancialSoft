@@ -189,14 +189,14 @@ function scorePairs(pairs) {
 function computeT0Hint(rb, ov, hmm) {
   if (rb?.state === 'reversal_sell' || ov?.signal === 'gap_fade_risk') {
     return {
-      action: 't_sell',
+      action: 't_sell', triggerSource: rb?.state === 'reversal_sell' ? 'r_breaker' : 'overnight',
       label: '日内高抛做T机会',
       reason: rb?.state === 'reversal_sell' ? rb.label : ov.label
     };
   }
   if (hmm.state !== 'downtrend' && (rb?.state === 'reversal_buy' || ov?.signal === 'weak_to_strong')) {
     return {
-      action: 't_buy',
+      action: 't_buy', triggerSource: rb?.state === 'reversal_buy' ? 'r_breaker' : 'overnight',
       label: '日内低吸做T机会',
       reason: rb?.state === 'reversal_buy' ? rb.label : ov.label
     };

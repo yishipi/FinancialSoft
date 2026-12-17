@@ -6,6 +6,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
   const { recentSignals, plans, emailLogs, scorecard, settings, enabledChannels } = state.data;
   const hasPush = enabledChannels.length > 0;
   const filtered = recentSignals.filter(s => {
+    if (state.signalFilter === 'trades') return ['buy', 'strong_buy', 'sell', 'strong_sell'].includes(s.action);
     if (state.signalFilter === 'buy') return s.action === 'buy' || s.action === 'strong_buy';
     if (state.signalFilter === 'sell') return s.action === 'sell' || s.action === 'strong_sell';
     if (state.signalFilter === 'hold') return s.action === 'hold';
@@ -23,7 +24,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
       </div>
       <div class="filters">
         <button class="small primary" id="btn-eval-scorecard">刷新胜率验准</button>
-        ${[['all', '全部'], ['buy', '买入建议'], ['sell', '卖出建议'], ['hold', '观望']].map(([k, label]) =>
+        ${[['trades', '仅买卖'], ['all', '全部'], ['buy', '买入建议'], ['sell', '卖出建议'], ['hold', '观望']].map(([k, label]) =>
           `<button class="small ${state.signalFilter === k ? 'primary' : ''}" data-filter="${k}">${label}</button>`
         ).join('')}
       </div>
@@ -78,7 +79,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
     </section>
 
     <section class="section">
-      <div class="section-header"><h2>最新买卖信号流水</h2><span class="muted">共 ${filtered.length} 条</span></div>
+      <div class="section-header"><h2>${state.signalFilter === 'trades' ? '近期 80 条记录中的买卖信号' : '近期信号流水'}</h2><span class="muted">共 ${filtered.length} 条</span></div>
       <div class="table-scroll">
         <table>
           <thead><tr><th>时间</th><th>标的</th><th>价格 / 涨跌</th><th>评分与建议</th><th>事后验准 (T+1/3/5)</th><th>推送状态</th><th>详情与操作</th></tr></thead>

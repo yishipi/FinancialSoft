@@ -11,7 +11,7 @@ import { evaluateHoldingRisk, evaluateLiveChandelierState, positionBasisTimestam
 import { evaluateSignalScorecard } from './scorecard.js';
 import { scanSectorRotationRadar } from './sectorRadar.js';
 import { decisionSettingsKey, isChandelierExitSignal } from './signalActions.js';
-import { getMarketSession, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence } from './tradingClock.js';
+import { getShanghaiTime, getMarketSession, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence } from './tradingClock.js';
 export { parseHolidays } from './tradingClock.js';
 export { computeHoldingPeakCandidate } from './positionRisk.js';
 const ADMITTED_CRON = Symbol('admitted cron');
@@ -26,6 +26,58 @@ const NO_ALERT_DELIVERY = { delivered: [], failed: [], deferred: [] };
  */
 export class MarketScanner {
   #alertRuns = new Map();
+  #intradayEvents = new Map();
+
+  /** 观察记录仅随本次运行保留，交付时按当前持仓周期过滤。 */
+  intradayEvents(watchlist, signals, now) {
+    const day = getShanghaiTime(now).dateStr;
+    const result = [];
+    const byId = new Map(watchlist.map(item => [item.id, item]));
+    for (const [key, event] of this.#intradayEvents) {
+      const item = byId.get(event.watchId);
+      if (event.quoteDate !== day || item?.positionStatus !== 'holding' || item.positionOpenedAt !== event.positionOpenedAt) {
+        this.#intradayEvents.delete(key);
+        continue;
+      }
+      const signal = signals[item.secid];
+      const levels = signal?.levels;
+      const observed = levels?.quoteObservedAt;
+      const comparable = signal?.quoteCurrent && !this.targetDataErrors.has(item.secid) && !levels.dataPausedReason &&
+        levels.watchId === item.id && levels.decisionRevision === item.decisionRevision && levels.quoteDate === day &&
+        observed >= event.quoteObservedAt && signal.price > 0 && !item.valuationBasisPending &&
+        (getShanghaiTime(now).minutesOfDay < 900 || levels.marketHistoryLastDate === day);
+      result.push({ ...event, comparedAt: comparable ? observed : null,
+        changePct: comparable ? +((signal.price / event.triggerPrice - 1) * 100).toFixed(2) : null });
+    }
+    return result;
+  }
+
+  #observeIntraday(item, signal, now) {
+    const status = this.currentIntraday(signal, now);
+    const { quoteDate, quoteObservedAt } = signal.levels;
+    for (const action of ['t_sell', 't_buy']) {
+      const key = JSON.stringify([item.id, item.positionOpenedAt, quoteDate, action]);
+      const event = this.#intradayEvents.get(key);
+      if (status.action !== action) {
+        if (event) event.active = false;
+      } else if (!event) {
+        this.#intradayEvents.set(key, { watchId: item.id, positionOpenedAt: item.positionOpenedAt,
+          quoteDate, action, triggerPrice: signal.price, quoteObservedAt, detectedAt: now, reason: status.reason, active: true, count: 1 });
+      } else if (!event.active) { event.active = true; event.count++; }
+    }
+    return status;
+  }
+
+  currentIntraday(signal, now = this.collector.now?.() ?? Date.now()) {
+    const settings = this.store.settings();
+    const holidays = parseHolidays(settings.holidays);
+    return evaluateIntradayT0Status({ watchItem: this.store.findWatchBySecid(signal.targetKey), signal, now, holidays,
+      targetPause: this.#targetSignalPauseReason(signal, settings, now, holidays) || !this.store.isCurrentSignal(signal) });
+  }
+
+  withIntraday(signal) {
+    return signal?.levels?.watchId ? { ...signal, intradayT0: this.currentIntraday(signal) } : signal;
+  }
   #planRuns = new Map();
   #singleRuns = new Set();
   #ticks = new Set();
@@ -824,6 +876,7 @@ export class MarketScanner {
       return { signal: pausedTargetSignal(recorded ? saved : signal, decisionPause, bundle.verificationRequired),
         sent: false, pausedReason: decisionPause };
     }
+    if (saved && current.positionStatus === 'holding') this.#observeIntraday(current, saved, this.collector.now?.() ?? Date.now());
     const sent = await this.maybeAlert(saved, decisionMarket, { suppressPerSignalAlert });
     return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason: '' };
   }
@@ -919,10 +972,9 @@ export class MarketScanner {
   }
 
   /** 账本写入前，用服务端时钟核对自动填入的那一条实时报价。 */
-  assertPositionPrefillAvailable(item, { signalId, quoteObservedAt, price }) {
+  assertPositionPrefillAvailable(item, { signalId, quoteObservedAt, price }, now = this.collector.now?.() ?? Date.now()) {
     const signal = this.store.getLatestSnapshot(item.secid);
     const settings = this.store.settings();
-    const now = this.collector.now?.() ?? Date.now();
     const holidays = parseHolidays(settings.holidays);
     if (!signal || signal.id !== signalId || signal.levels?.watchId !== item.id ||
         signal.levels.quoteObservedAt !== quoteObservedAt || !(price > 0) || signal.price !== price ||
@@ -1007,7 +1059,7 @@ export class MarketScanner {
     const channels = eligible.map(entry => entry.channel);
     const reasons = new Set(eligible.map(entry => entry.reason));
     const reason = reasons.size === 1 ? eligible[0].reason : '当前信号符合推送条件';
-    const sent = await this.notifier.sendSignal(enriched, marketSignal, reason, { channels });
+    const sent = await this.notifier.sendSignal(this.withIntraday(enriched), marketSignal, reason, { channels });
     const delivered = new Set(sent.channels ?? (sent.sent ? channels : []));
     const confirmed = this.store.signalDeliveryChannels(signal.id);
     const previouslyDelivered = new Set(channels.filter(channel => !delivered.has(channel) && confirmed.includes(channel)));
@@ -1114,4 +1166,30 @@ function marketSignalForTarget(signal, bundle, settings, holidays) {
       !levels.decisionSettingsKey || levels.decisionSettingsKey !== decisionSettingsKey(settings)) return null;
   const now = Date.parse(bundle.capturedAt);
   return Number.isFinite(now) && isMarketQuoteCurrent({ ...levels, price: signal.price }, now, holidays) ? signal : null;
+}
+
+/** 实时观察限于同一连续交易半场，不能改变波段动作。 */
+export function evaluateIntradayT0Status({ watchItem: item, signal, now, holidays = [], marketPause, targetPause }) {
+  const levels = signal?.levels;
+  const wait = pauseReason => ({ available: false, action: 'wait', pauseReason, label: '暂停日内观察' });
+  if (!item?.enabled || item.positionStatus !== 'holding' || item.valuationBasisPending || item.pendingValuationRebaseDate ||
+      levels?.watchId !== item.id || levels.decisionRevision !== item.decisionRevision || marketPause || targetPause ||
+      levels.dataPausedReason || levels.positionQuotePending || levels.quoteTradePending || signal.quoteCurrent === false ||
+      !isMarketQuoteCurrent({ ...levels, price: signal.price }, now, holidays)) return wait('持仓或实时行情待核验');
+  const half = m => m >= 570 && m < 690 ? 1 : m >= 780 && m < 897 ? 2 : 0;
+  const session = getMarketSession(now, holidays);
+  const stamp = getShanghaiTime(levels.quoteObservedAt);
+  if (!session.isTrading || !half(session.time.minutesOfDay) || session.time.dateStr !== stamp.dateStr ||
+      half(session.time.minutesOfDay) !== half(stamp.minutesOfDay)) return wait('等待本半场连续交易报价');
+  const hint = signal.shortTerm?.t0Hint;
+  const defense = levels.effectiveDefense;
+  if (!hint || signal.action !== 'hold' || ['triggered','locked','paused'].includes(defense?.status) ||
+      defense?.close?.status === 'triggered') return wait('优先处理波段风险或等待可卖');
+  if (hint.action === 't_buy' && (defense?.status === 'intraday_breached' || defense?.close?.status === 'intraday_breached' ||
+      signal.price <= levels.chandelierStop?.stopEffectivePrice)) return wait('盘中已触及收盘保护线');
+  if (hint.action === 't_sell' && !(levels.sellableShares > 0)) return wait('暂无已核验可卖底仓');
+  const rb = signal.shortTerm.algorithms?.rBreaker;
+  return { available: true, action: hint.action, label: hint.label, reason: hint.reason,
+    triggerSource: hint.triggerSource ?? null, quoteObservedAt: levels.quoteObservedAt, sellableShares: levels.sellableShares,
+    levels: rb ? { sellSetup: rb.sSetup, sellReversal: rb.sEnter, buyReversal: rb.bEnter, buySetup: rb.bSetup } : null };
 }

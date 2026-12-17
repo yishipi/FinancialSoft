@@ -2391,6 +2391,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
       }
       assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), parent);
       if (view === 'settings') {
+        await page.locator('[data-settings-tab=messages]').click();
         await page.locator('[name="smtp.host"]').fill('smtp.fixture.test');
         await page.locator('[name="smtp.user"]').fill('user@example.test');
         await page.locator('[name="smtp.pass"]').fill('smtp-draft');
@@ -2515,7 +2516,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await openingForm.getByLabel('建仓成交价（元）').fill('10');
     await shares.fill('300');
     await openingForm.getByRole('button', { name: '保存' }).click();
-    await stale.getByRole('button', { name: '更新持仓' }).waitFor();
+    await stale.getByRole('button', { name: /更新持仓/ }).waitFor();
     const opened = app.store.watchItem(watch.id);
     assert.equal(opened.holdingShares, 300);
     assert.equal(opened.lockedShares, 300);
@@ -2532,7 +2533,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.locator('nav [data-view="positions"]').click();
     await stale.getByText('报价已过期', { exact: true }).waitFor();
     assert.equal(await stale.getByText('8.500', { exact: true }).count(), 0);
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
     assert.equal(await page.getByRole('dialog').getByLabel('实际卖出价（元）').inputValue(), '');
     await page.keyboard.press('Escape');
     app.store.recordSignal({ targetKey: watch.secid, targetName: watch.name, targetKind: watch.kind,
@@ -2548,7 +2550,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.route(statePath, route => route.abort());
     await stale.getByText('本机服务离线，实时行情已暂停', { exact: true }).waitFor({ timeout: 12_000 });
     assert.equal(await stale.getByText('8.500', { exact: true }).count(), 0);
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
     assert.equal(await page.getByRole('dialog').getByLabel('实际卖出价（元）').inputValue(), '');
     await page.keyboard.press('Escape');
     await page.unroute(statePath);
@@ -2556,7 +2559,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     const healthPath = '**/api/state?health=1';
     const saleDialog = page.getByRole('dialog');
     const saleInput = saleDialog.getByLabel('实际卖出价（元）');
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
     assert.equal(await saleInput.inputValue(), '8.5');
     await page.route(healthPath, route => route.abort());
     await saleDialog.getByRole('button', { name: '保存', exact: true }).click();
@@ -2571,7 +2575,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.unroute(statePath);
     await stale.getByText('8.500', { exact: true }).waitFor({ timeout: 12_000 });
     await page.getByText(/自动扫描已暂停 ·/).waitFor();
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
     assert.equal(await saleInput.inputValue(), '8.5');
     const positionPath = '**/api/watchlist/position';
     const healthFetched = Promise.withResolvers();
@@ -2596,7 +2601,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.equal(app.store.watchItem(watch.id).positionStatus, 'holding');
     await page.keyboard.press('Escape');
     await stale.getByText('8.500', { exact: true }).waitFor();
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
 
     const beforeSubmit = now;
     let sentProof;
@@ -2615,7 +2621,8 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.unroute(positionPath);
     await page.keyboard.press('Escape');
     await stale.getByText('8.500', { exact: true }).waitFor();
-    await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
+    await stale.getByRole('button', { name: '修正账本为已卖出', exact: true }).click();
     assert.equal(await saleInput.inputValue(), '8.5');
     await saleInput.fill('9.25');
     await stale.evaluate(row => { row.dataset.healthFixture = 'retained'; });
@@ -2641,7 +2648,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await stale.getByText('本机服务离线，实时行情已暂停', { exact: true }).waitFor();
     await page.unroute(statePath);
     await stale.getByText('8.500', { exact: true }).waitFor({ timeout: 12_000 });
-    await stale.locator('details.action-menu summary').click();
+    if (!await stale.locator('details.action-menu').evaluate(el => el.open)) await stale.locator('details.action-menu summary').click();
     const clearPosition = stale.getByRole('button', { name: '清空仓位' });
     page.once('dialog', dialog => dialog.dismiss());
     await clearPosition.click();

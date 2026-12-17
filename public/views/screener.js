@@ -21,6 +21,7 @@ function stocks(items, trend = false) {
         <td>${s.verified ? '双源核验 · ' + esc(s.bollV2Signal || '未共振') : s.status === 'budget_skipped' ? '超时未核验' : '缺独立来源'}</td>`
         : `<td>${fmtPct(s.ret60d)}</td><td>${fmtMoney(s.mainNetInflow)}</td>`}
       <td><div class="actions"><button class="small" data-pick-watch="${esc(s.code)}">加自选</button>
+        <button class="small" data-preview="${esc(s.code)}">预览</button>
         <button class="small" data-pick-bt="${esc(s.code)}">回测</button></div></td>
     </tr>`).join('')}</tbody></table></div>`;
 }
@@ -79,9 +80,10 @@ function trendResult(data) {
     : s.missingCount ? '行情证据不足，暂无通过核验的股票。'
     : s.conflictCount ? '已剔除冲突行情，暂无通过核验的股票。' : '本轮没有符合条件的股票。';
   return `<p class="hint">${scope}${data.hotSectorDegraded ? ' · 未计入热门行业' : data.missingIndustryLists?.length ? ' · 热门行业仅覆盖部分榜单' : ''}</p>
-    <p class="hint">硬条件可核验 ${s.hardChecked} · 不达标 ${s.hardRejected} · 缺市值或换手率 ${s.missingHardFields}</p>
+    <div class="hint">双源核验 ${s.verified} · 冲突 ${s.conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</div>
+    <details><summary>采集与核验详情</summary><p class="hint">硬条件可核验 ${s.hardChecked} · 不达标 ${s.hardRejected} · 缺市值或换手率 ${s.missingHardFields}</p>
     <p class="hint">实收 ${s.received} · 去重有效 ${s.unique} · 精筛 ${s.shortlisted} · 符合 ${s.qualified} · 双源核验 ${s.verified} · 冲突 ${s.conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</p>
-    <p class="hint">${fmtTime(data.capturedAt)} · 相对强度截至 ${esc(data.requiredDate)}${data.benchmarkDegraded ? ' · 上证基准不足，未核验相对强度' : ''}</p>
+    </details><p class="hint">${fmtTime(data.capturedAt)} · 相对强度截至 ${esc(data.requiredDate)}${data.benchmarkDegraded ? ' · 上证基准不足，未核验相对强度' : ''}</p>
     ${[...verifiedItems, ...referenceItems].some(s => s.intraday) ? '<p class="badge warn">盘中参考 · 基于实时价与累计量，尾盘可能变化</p>' : ''}
     ${data.partialBudgetExceeded ? '<p class="badge warn">预算内未完成核验，结果可能不全</p>' : ''}
     ${verifiedItems.length ? '<h2>已核验</h2>' + stocks(verifiedItems, true) : data.partialBudgetExceeded ? '' :
@@ -92,7 +94,8 @@ function trendResult(data) {
 function expire(root) {
   if (Number(root.dataset.screenerExpires) <= Date.now()) {
     delete root.dataset.screenerExpires;
-    root.textContent = '结果已过期，请重新筛选或刷新榜单。';
+    root.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    root.insertAdjacentHTML('afterbegin', '<p class="badge warn">结果已过期，只读展示，请重新筛选或刷新榜单。</p>');
     return true;
   }
   return false;
@@ -106,7 +109,8 @@ globalThis.addEventListener?.('pageshow', checkExpiry);
 globalThis.document?.addEventListener('visibilitychange', checkExpiry);
 
 /** 数据只在本次视图内展示。交互产生的请求按序号交付，切页和断线后丢弃旧响应。 */
-export function renderScreener({ workspace, state, api, runAction, refresh, openBacktest, strategyLabel, render }, active) {
+export function renderScreener({ workspace, state, api, runAction, refresh, openBacktest, strategyLabel, render, openDetail }, active) {
+  const cache = state.screenerCache ??= new Map();
   const tab = state.screenerTab ??= 'sectors';
   const target = state.data.strategies.target;
   let strategy = target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto';
@@ -129,10 +133,10 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         <label>排序 <select name="sort" class="inline-select">${options({ strength: '综合强度', pctChange: '涨幅', mainNetInflow: '主力净流入', upRatio: '上涨占比' }, draft.sort)}</select></label>
         <button class="primary">刷新板块</button></div>` :
         `<h2>强势股主升浪筛选（沪深 A 股榜单粗筛 + 日 K 精筛）</h2>
-        <div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
+        <details><summary>筛选条件</summary><div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
           `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
           <label class="check"><input type="checkbox" name="onlyBollV2" ${draft.onlyBollV2 ? 'checked' : ''}>仅看布林 2.0 共振</label>
-          <button class="primary">开始筛选</button></div>`}</form>
+          </div></details><button class="primary">开始筛选</button>`}</form>
       <div id="screen-detail" aria-live="polite"></div><div id="screen-results" aria-live="polite"></div>
     </section>`}`;
 
@@ -143,9 +147,14 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   for (const btn of workspace.querySelectorAll('[data-screen-tab]')) btn.onclick = () => {
     if (tab !== btn.dataset.screenTab) { state.screenerTab = btn.dataset.screenTab; render(); }
   };
-  function bindActions(root) {
+  function bindActions(root, data = {}) {
+    for (const btn of root.querySelectorAll('[data-preview]')) btn.onclick = () => {
+      if (!active() || expire(root)) return;
+      const stock = [...(data.items || []), ...(data.verifiedItems || []), ...(data.referenceItems || [])].find(s => s.code === btn.dataset.preview);
+      if (stock) openDetail(state.data.watchlist.find(item => item.code === stock.code) || stock, data);
+    };
     for (const button of root.querySelectorAll('[data-pick-watch], [data-radar-watch]')) button.onclick = () => {
-      if (!active()) return;
+      if (!active() || expire(root)) return;
       const code = button.dataset.pickWatch || button.dataset.radarWatch;
       return runAction('saveWatchItem', { code, preferredStrategy: select.value, createOnly: true },
         '已加入自选观察', { button, busyText: '添加中…', refreshAfter: false }).then(ok => {
@@ -154,7 +163,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         });
     };
     for (const button of root.querySelectorAll('[data-pick-bt], [data-radar-bt]')) button.onclick = () =>
-      openBacktest({ code: button.dataset.pickBt || button.dataset.radarBt });
+      active() && !expire(root) && openBacktest({ code: button.dataset.pickBt || button.dataset.radarBt });
   }
   if (tab === 'radar') {
     bindActions(workspace);
@@ -166,6 +175,14 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   const results = workspace.querySelector('#screen-results');
   const detail = workspace.querySelector('#screen-detail');
   let sequence = 0;
+  let debounce;
+  state.checkScreenerContext = health => {
+    if (!active()) return;
+    for (const root of [results, detail]) {
+      if (root.dataset.context && root.dataset.context !== health?.screenerContextVersion) root.dataset.screenerExpires = '0';
+      expire(root);
+    }
+  };
   function updateSort(pctOnly) {
     const sort = form.elements.sort;
     sort.disabled = pctOnly;
@@ -181,28 +198,70 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         root.textContent = '';
       }
       results.textContent = '请刷新板块查看所选榜单。';
+      clearTimeout(debounce);
+      debounce = setTimeout(() => { if (active()) void submit(false); }, 250);
     };
   }
-  async function load(root, request, template) {
+  // 跨页签共用在途请求，仅补发最后一次查询。服务端相同请求仍可共享。
+  async function load(root, route, params, template, force = false) {
     const serial = ++sequence;
+    const intent = state.screenIntent = {};
+    const current = () => active() && intent === state.screenIntent && serial === sequence;
+    const key = JSON.stringify([route, params]);
+    const cached = cache.get(key);
+    const reusable = !force && cached && Date.parse(cached.data.validUntil) > Date.now() &&
+      cached.data.screenerContextVersion && cached.data.screenerContextVersion === state.data.screenerContextVersion;
     delete root.dataset.screenerExpires;
+    delete root.dataset.context;
     root.textContent = '正在采集并核验…';
     try {
-      const data = await request();
-      if (!active() || serial !== sequence) return;
+      let entry = cached;
+      if (!reusable) {
+        if (state.screenPending) await state.screenPending.catch(() => {});
+        if (!current()) return;
+        const request = route === 'sectors' ? api.getSectors({ ...params, force: Number(force) })
+          : route === 'detail' ? api.getSectorStocks(params) : api.runUptrendScreener({ ...params, force });
+        state.screenPending = request;
+        let data;
+        try { data = await request; }
+        finally { if (state.screenPending === request) state.screenPending = null; }
+        if (!current()) return;
+        entry = { data, left: 0, top: 0 };
+        cache.set(key, entry);
+        if (cache.size > 24) cache.delete(cache.keys().next().value);
+      }
+      if (!current()) return;
+      const { data } = entry;
       const expires = Date.parse(data.validUntil);
+      root.dataset.context = data.screenerContextVersion || '';
       root.dataset.screenerExpires = String(Number.isFinite(expires) ? expires : 0);
-      if (expire(root)) return;
       if (root === results && tab === 'sectors') updateSort(data.rankingMode === 'pct_only');
-      root.innerHTML = template(data);
+      const criteria = route === 'uptrend' ? `市值 ≥ ${params.minMarketCapYi} 亿 · 成交额 ≥ ${params.minAmountYi} 亿 · 乖离 ≤ ${params.maxBias20Pct}% · ${params.limit} 条${params.onlyBollV2 ? ' · 仅共振' : ''}`
+        : route === 'sectors' ? [...form.querySelectorAll('select')].map(s => s.selectedOptions[0]?.textContent).join(' · ') : params.code;
+      root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data);
+      const table = root.querySelector('.table-scroll');
+      if (table) {
+        table.scrollLeft = entry.left;
+        table.scrollTop = entry.top;
+        table.onscroll = () => { entry.left = table.scrollLeft; entry.top = table.scrollTop; };
+      }
+      if (state.data.capabilities?.screenerContextVersion && data.screenerContextVersion !== state.data.screenerContextVersion) root.dataset.screenerExpires = '0';
+      if (expire(root)) return;
       setTimeout(() => { if (root.isConnected) expire(root); }, Math.max(0, expires - Date.now()));
-      bindActions(root);
+      bindActions(root, data);
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
+        if (expire(root)) return;
         detail.scrollIntoView({ block: 'start' });
-        void load(detail, () => api.getSectorStocks({ code: btn.dataset.board, source: btn.dataset.boardSource }), data => representatives(data, btn.textContent));
+        const params = { code: btn.dataset.board, source: btn.dataset.boardSource };
+        state.screenBoard = { parent: key, params, label: btn.textContent };
+        void load(detail, 'detail', params, data => representatives(data, btn.textContent), true);
       };
+      const board = state.screenBoard;
+      if (route === 'sectors' && reusable && board?.parent === key) {
+        void load(detail, 'detail', board.params, data => representatives(data, board.label));
+      }
     } catch (error) {
-      if (active() && serial === sequence) root.textContent = error.message;
+      if (current()) root.textContent = error.message;
     }
   }
   form.oninput = () => {
@@ -210,16 +269,18 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     if (tab === 'uptrend') draft.onlyBollV2 = form.elements.onlyBollV2.checked;
   };
   function submit(force) {
+    clearTimeout(debounce);
+    if (!form.checkValidity()) return;
     form.oninput();
     delete detail.dataset.screenerExpires;
     detail.textContent = '';
     if (tab === 'sectors') {
       const sort = draft.source === 'hithink' ? 'pctChange' : draft.sort || 'strength';
-      return load(results, () => api.getSectors({ type: draft.type, source: draft.source, sort, force: force ? 1 : 0 }), boardList);
+      return load(results, 'sectors', { type: draft.type, source: draft.source, sort }, boardList, force);
     }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
-    return load(results, () => api.runUptrendScreener({ ...numbers, onlyBollV2: draft.onlyBollV2, force }), trendResult);
+    return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 }, trendResult, force);
   }
   form.onsubmit = event => { event.preventDefault(); void submit(true); };
-  if (tab === 'sectors') void submit(false);
+  void submit(false);
 }

@@ -1,7 +1,7 @@
 import { esc, fmtPct, fmtPrice, fmtSignedYuan, kindLabel, pctClass } from '../format.js';
 import {
   bindStrategyMigrationActions, currentWatchSignal, hasWatchIssue, decisionReason, referenceQuoteForDisplay,
-  renderHoldingDefense, renderDimBars, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
+  renderHoldingDefense, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
   summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
 
@@ -10,7 +10,7 @@ export function renderWatchlist(context) { renderLedger(context, false); }
 export function renderPositions(context) { renderLedger(context, true); }
 
 /** 共用账本、校验与操作，按仓位状态划分视图。 */
-function renderLedger({ workspace, navigate, state, render, openWatchDialog, openPositionDialog, openBacktest, runAction, strategyLabel, promptMarketVerification }, positions) {
+function renderLedger({ workspace, navigate, state, render, openDetail, openWatchDialog, openPositionDialog, openBacktest, runAction, strategyLabel, promptMarketVerification }, positions) {
   const { watchlist: allItems, latestSignals, settings, enabledChannels, scanner, strategies } = state.data;
   const watchlist = allItems.filter(item => (item.positionStatus !== 'flat') === positions);
   const filterKey = positions ? 'positionsFilter' : 'watchFilter';
@@ -24,6 +24,7 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
   const displayQuote = item => referenceQuoteForDisplay(item, latestSignals[item.secid], { scanner, offline: state.offline });
 
   const portfolio = summarizePortfolio(watchlist, displayQuote);
+  const verified = summarizePortfolio(watchlist, liveSignal);
   const filter = state[filterKey] || 'all';
   const sort = state[sortKey] || 'default';
 
@@ -31,7 +32,7 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
     const paused = pauseReason(item);
     const sig = liveSignal(item);
     const quote = displayQuote(item);
-    const weightInfo = portfolio.weightsById.get(item.id) || null;
+    const weightInfo = verified.weightsById.get(item.id) || null;
     const profitPct = item.valuationBasisPending ? null : item.positionStatus === 'holding' && item.costPrice > 0 && quote?.price > 0
       ? +(((quote.price - item.costPrice) / item.costPrice) * 100).toFixed(2)
       : (sig?.levels?.profitPct ?? null);
@@ -68,72 +69,61 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
   const table = visible => `
     <section class="section">
       <div class="table-scroll">
-        <table>
-          <thead><tr><th>标的 / 专属策略</th>${positions ? '<th>仓位账本与保护线</th>' : ''}<th>实时价格</th><th>建议与依据</th><th>详情</th><th>操作</th></tr></thead>
+        <table class="compact-ledger">
+          <thead><tr><th>标的与策略</th><th>${positions ? '仓位与风险' : '实时价格'}</th><th>建议与依据</th><th>操作</th></tr></thead>
           <tbody>
             ${visible.length ? visible.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction }) => {
               const currentPosition = sig?.levels;
               const peak = item.peakNeedsReview ? null : currentPosition?.peakPrice ?? item.peakPrice;
-              const buyLabel = item.positionStatus === 'holding' ? '更新持仓'
+              const buyLabel = item.positionStatus === 'holding' ? (state.data.capabilities?.positionTrades ? '更新持仓 / 记一笔' : '更新持仓')
                 : positions ? '标记买入' : '我买了';
               const curStrat = item.preferredStrategy || 'auto';
               return `
                 <tr>
                   <td>
-                    <strong>${esc(item.name)}</strong>
+                    <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
                     <span class="muted">${esc(item.market)}.${esc(item.code)} · ${esc(kindLabel(item.kind))}</span>
                     <div class="chip-row">
                       <span class="badge ${item.enabled ? 'ok' : ''}">${item.enabled ? '监控中' : '已停用'}</span>
-                      <select class="inline-select" data-quick-strategy="${esc(item.id)}" aria-label="${esc(item.name)}专属实盘策略" title="切换该标的专属实盘策略">
-                        ${strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>策略：${esc(strategyLabel(id))}</option>`).join('')}
-                      </select>
+                      <span class="hint">${esc(strategyLabel(curStrat === 'auto' ? settings.strategyMode : curStrat))}</span>
                     </div>
                     ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}
                   </td>
-                  ${positions ? `<td class="num">
+                  <td class="num">${positions ? `
                     ${renderPositionBadge(item)}
                     ${item.positionStatus === 'holding' ? `
                       <div class="hint mt-4">${item.valuationBasisPending ? '原账本成本（待确认）' : '成本'}：${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</div>
-                      ${weightInfo ? `<div class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占 ${weightInfo.weightPct}%` : ''}</div>` : ''}
+                      ${weightInfo ? `<div class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占已核验持仓市值 ${weightInfo.weightPct}%` : ''}</div>` : ''}
                       <div class="hint">最高价：${fmtPrice(peak)}</div>
                       ${renderHoldingDefense(item, sig, options)}` : ''}
                     ${item.positionStatus === 'sold_watch' ? `
                       <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>` : ''}
-                  </td>` : ''}
-                  <td class="num ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
+                  ` : ''}
+                  <div class="num ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
                     ${quote ? `<strong>${fmtPrice(quote.price)}</strong><br>${fmtPct(quote.pctChange)}${quote.unverified ? '<br><span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}
-                    ${profitPct != null ? `<br><small class="${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)}</small>` : ''}
+                    ${profitPct != null ? `<br><small class="${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)} ${weightInfo && item.costPrice > 0 ? fmtSignedYuan((quote.price - item.costPrice) * item.holdingShares) : ''}</small>` : ''}
+                  </div>
                   </td>
                   <td>
                     ${sig ? `<span class="badge ${sig.action}">${esc(sig.actionLabel)}</span><div class="hint mt-4">${esc(decisionReason(sig))}</div>`
                       : paused ? `<span class="badge warn">行情判断已暂停</span><div class="hint mt-4">${esc(paused)}</div>` : '<span class="muted">待扫描</span>'}
                     ${quickAction ? `<div class="quick-fix-row"><button type="button" class="mini-btn" data-quick-fix="${esc(quickAction.type)}" data-fix-watch="${esc(item.id)}">${esc(quickAction.label)}</button></div>` : ''}
                   </td>
-                  <td class="dim-cell">
-                    <details data-detail-id="watch-${esc(item.id)}">
-                      <summary>价格与策略详情</summary>
-                      <div class="hint mt-4">买目标：${fmtPrice(item.targetBuyPrice)} · 卖目标：${fmtPrice(item.targetSellPrice)} · 止损线：${fmtPrice(item.stopLossPrice)}</div>
-                      ${currentPosition?.reentryHint ? `<div class="pos-banner"><strong>${esc(currentPosition.reentryHint.label)}</strong><br>${esc(currentPosition.reentryHint.reason)}</div>` : ''}
-                      ${currentPosition?.positionAdvice ? `<div class="pos-banner sell">${esc(currentPosition.positionAdvice)}</div>` : ''}
-                      ${sig ? `
-                        ${sig.dimensions?.length ? `<div class="hint mt-4">评分 ${sig.score}/100 · 置信 ${sig.confidence}%</div>
-                          <div class="dim-list mt-8">${renderDimBars(sig.dimensions)}</div>` : '<span class="muted">个股保护线触发</span>'}
-                        <ul class="reason-list">${sig.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
-                        ${sig.risks?.length ? `<ul class="risk-list">${sig.risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
-                        ${sig.llmReview ? `<div class="llm-card"><strong>AI复核（${esc(sig.llmReview.verdict)}）：</strong>${esc(sig.llmReview.summary)}<div class="hint">${esc(sig.llmReview.caution)}</div></div>` : ''}
-                      ` : '<span class="muted">暂无快照</span>'}
-                    </details>
-                  </td>
                   <td>
                     <div class="actions">
-                      <button class="small" data-scan-one="${esc(item.id)}" ${item.enabled ? '' : 'disabled'}>扫盘</button>
-                      <button class="small" data-bt-one="${esc(item.id)}">回测</button>
+                      <button class="small" data-detail-watch="${esc(item.id)}">详情</button>
                       <button class="small ${positions ? '' : 'primary'}" data-mark-buy="${esc(item.id)}">${buyLabel}</button>
-                      ${positions ? `<button class="small" data-mark-sell="${esc(item.id)}">${item.positionStatus === 'holding' ? '标记卖出' : '确认卖出基准'}</button>` : ''}
                       <details class="action-menu" data-detail-id="more-${esc(item.id)}">
                         <summary class="small">更多 ▾</summary>
                         <div class="action-menu-pop">
+                          <button class="small" data-scan-one="${esc(item.id)}" ${item.enabled ? '' : 'disabled'}>扫盘</button>
+                          <button class="small" data-bt-one="${esc(item.id)}">回测</button>
+                          <select class="inline-select" data-quick-strategy="${esc(item.id)}" aria-label="专属实盘策略">
+                            ${strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>策略：${esc(strategyLabel(id))}</option>`).join('')}
+                          </select>
+                          ${positions ? `<button class="small" data-mark-sell="${esc(item.id)}">${item.positionStatus === 'holding' ? '修正账本为已卖出' : '确认卖出基准'}</button>` : ''}
+                          ${item.positionStatus === 'holding' ? `<button class="small" data-correct-watch="${esc(item.id)}">修正账本</button>` : ''}
                           <button class="small" data-edit-watch="${esc(item.id)}">编辑</button>
                           ${item.positionStatus !== 'flat' ? `<button class="small" data-mark-flat="${esc(item.id)}">${item.positionStatus === 'sold_watch' ? '移回观察' : '清空仓位'}</button>` : ''}
                           ${sig && settings.llm.enabled ? `<button class="small" data-review="${esc(sig.id)}">AI复核</button>` : ''}
@@ -144,7 +134,7 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
                     </div>
                   </td>
                 </tr>`;
-            }).join('') : `<tr><td colspan="${positions ? 6 : 5}" class="empty">${positions ? '暂无符合条件的持仓。' : watchlist.length ? '当前筛选条件下暂无标的。' : '还没有自选标的，点击右上角「+ 添加标的」。'}</td></tr>`}
+            }).join('') : `<tr><td colspan="4" class="empty">${positions ? '暂无符合条件的持仓。' : watchlist.length ? '当前筛选条件下暂无标的。' : '还没有自选标的，点击右上角「+ 添加标的」。'}</td></tr>`}
           </tbody>
         </table>
       </div>
@@ -167,7 +157,7 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
         <div class="stat">
           <dt>${portfolio.valuedCount < portfolio.holdingCount ? '已估值市值' : '持仓总市值'}</dt>
           <dd>${portfolio.valuedCount ? `¥${portfolio.totalMarketValue.toLocaleString()}` : '--'}</dd>
-          <small>已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只持仓估值待核验` : ''}${portfolio.hasUnverifiedPrice ? ' · 含待定稿参考价' : ''}</small>
+          <small>已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只 · 占比未计 ${verified.holdingCount - verified.valuedCount} 只${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只持仓估值待核验` : ''}${portfolio.hasUnverifiedPrice ? ' · 含待定稿参考价' : ''}</small>
         </div>
         <div class="stat">
           <dt>今日预估盈亏</dt>
@@ -214,6 +204,9 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
     </details>` : ''}
   `;
 
+  workspace.querySelectorAll('[data-detail-watch]').forEach(btn => {
+    btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.detailWatch));
+  });
   bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   document.getElementById('btn-add-watch').onclick = () => openWatchDialog(null, positions);
   const scanAllBtn = document.getElementById('btn-scan-all');
@@ -263,6 +256,9 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
       const item = watchlist.find(w => w.id === btn.dataset.markBuy);
       if (item) openPositionDialog(item, 'holding', positionQuote(item));
     };
+  });
+  workspace.querySelectorAll('[data-correct-watch]').forEach(btn => {
+    btn.onclick = () => openPositionDialog(watchlist.find(w => w.id === btn.dataset.correctWatch), 'holding', null, { correct: true });
   });
   workspace.querySelectorAll('[data-mark-sell]').forEach(btn => {
     btn.onclick = () => {

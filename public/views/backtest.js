@@ -1,3 +1,4 @@
+import { renderIntradayObservation } from './shared.js';
 import { esc, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import { destroyActiveCharts, mountBacktestKlineChart, mountEquityCompareChart } from '../components/klineChart.js';
 import { currentWatchSignal, infoTip, OFFLINE_QUOTE_REASON, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
@@ -9,7 +10,7 @@ export function backtestBusy(state) {
   return state.backtestRunning || state.rotationRunning || state.batchBacktest?.running;
 }
 
-/** 风格基准失效仅撤回第 9 套凭据。 */
+/** 风格基准失效仅撤回ATR 波动吊灯凭据。 */
 export function invalidateAtrBacktest(data) {
   if (!data) return;
   data.styleHistoryVersion = null;
@@ -18,13 +19,13 @@ export function invalidateAtrBacktest(data) {
   if (atr) {
     atr.styleHistoryVersion = null;
     atr.bindingToken = null;
-    atr.comparisonUnavailableReason = '风格基准配置或日 K 已更新，请重新回测以绑定第 9 套策略';
+    atr.comparisonUnavailableReason = '风格基准配置或日 K 已更新，请重新回测以绑定ATR 波动吊灯策略';
     atr.inSampleUnavailableReason = atr.comparisonUnavailableReason;
     if (data.bestStrategyId === atr.strategyId || !data.bestStrategyId) {
       const [first, second] = data.results.filter(row => !row.inSampleUnavailableReason && Number.isFinite(row.inSampleRankScore))
         .sort((a, b) => b.inSampleRankScore - a.inSampleRankScore);
       data.bestStrategyId = first && second && first.inSampleRankScore !== second.inSampleRankScore ? first.strategyId : null;
-      data.diagnosis = '第 9 套风格基准已变更，旧统计仅供查看。';
+      data.diagnosis = 'ATR 波动吊灯风格基准已变更，旧统计仅供查看。';
     }
   }
 }
@@ -233,7 +234,7 @@ function renderMatrixSection({ watchlist, batch, strategyLabel, offline, running
                             ? `<span class="badge busy">实盘：${esc(STRATEGY_SHORT_NAMES[watchItem.preferredStrategy] || strategyLabel(watchItem.preferredStrategy))}</span>`
                             : ''}
                           ${row.stale ? '<span class="badge warn">行情已更新</span>' : ''}
-                          ${!row.stale && row.atrStale ? '<span class="badge warn">第 9 套基准已更新</span>' : ''}
+                          ${!row.stale && row.atrStale ? '<span class="badge warn">ATR 波动吊灯基准已更新</span>' : ''}
                         </div>
                         ${btData ? `
                           <div class="hint mt-4">${esc(btData.period.startDate)}~${esc(btData.period.endDate)} (${btData.period.tradingDays}日)</div>
@@ -402,7 +403,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
             <strong>${esc(activeSig.targetName)}</strong> · 现价 <strong>${fmtPrice(activeSig.price)}</strong> (${fmtPct(activeSig.pctChange)}) ·
             短线自适应评分 <strong>${st.score}/100</strong> <span class="badge ${st.action}">${esc(st.actionLabel)}</span> ·
             HMM 状态：<strong>${esc(st.regime.label)}</strong>（涨 ${(st.regime.probabilities.trend_up * 100).toFixed(0)}% / 震 ${(st.regime.probabilities.range * 100).toFixed(0)}% / 跌 ${(st.regime.probabilities.downtrend * 100).toFixed(0)}%）
-            <div class="mt-4"><strong>日内做T建议：</strong><span class="badge ${st.t0Hint.action === 't_buy' ? 'buy' : st.t0Hint.action === 't_sell' ? 'sell' : 'hold'}">${esc(st.t0Hint.label)}</span> — ${esc(st.t0Hint.reason)}</div>
+            ${renderIntradayObservation(activeSig?.intradayT0)}
             <div class="hint mt-4">${esc(st.regime.strategyAdvice)}</div>
           </div>
 
@@ -531,7 +532,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
           <div class="bt-diagnosis mt-12">
             <strong>回测适配诊断 · ${esc(bt.name)} (${esc(bt.symbol.code)})</strong> <span class="badge busy">${esc(bt.timeframeLabel || '日K')}</span>（${esc(bt.period.startDate)} ~ ${esc(bt.period.endDate)}，共 ${bt.period.tradingDays} 个交易日，卖出印花税 ${bt.costs.stampDutyRate === 0 ? '免征(ETF)' : '0.05%'}）
             <div class="mt-4">${esc(bt.diagnosis)}</div>
-            <div class="hint mt-4 bt-result-costs">初始资金 ¥${bt.costs.initialCapital.toLocaleString()} · 佣金万${+(bt.costs.commissionRate * 10000).toFixed(4)} · 最低佣金 ¥${bt.costs.minCommission ?? 5}${bt.costs.minCommission === 0 ? ' (免五)' : ''} · 滑点 ${+(bt.costs.slippageRate * 100).toFixed(4)}%${bt.styleBenchmark?.effectiveCode ? ` · 第9套风格基准：${esc(bt.styleBenchmark.name)} (${esc(bt.styleBenchmark.effectiveCode)}${bt.styleBenchmark.fallbackUsed ? '，已自动回退' : ''})` : ''}</div>
+            <div class="hint mt-4 bt-result-costs">初始资金 ¥${bt.costs.initialCapital.toLocaleString()} · 佣金万${+(bt.costs.commissionRate * 10000).toFixed(4)} · 最低佣金 ¥${bt.costs.minCommission ?? 5}${bt.costs.minCommission === 0 ? ' (免五)' : ''} · 滑点 ${+(bt.costs.slippageRate * 100).toFixed(4)}%${bt.styleBenchmark?.effectiveCode ? ` · ATR 波动吊灯风格基准：${esc(bt.styleBenchmark.name)} (${esc(bt.styleBenchmark.effectiveCode)}${bt.styleBenchmark.fallbackUsed ? '，已自动回退' : ''})` : ''}</div>
             ${bt.stale ? '<div class="hint mt-4">行情已更新，此结果仅供查看，请重新回测后绑定。</div>' : ''}
           </div>
 

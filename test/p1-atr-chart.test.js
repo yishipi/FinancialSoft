@@ -620,6 +620,16 @@ test('M1-5: 第 9 套实盘显式隔离经典 atrStopPct 与 trailingStopPrice �
   }, null, {});
   assert.notEqual(intradaySig.action, 'sell');
   assert.notEqual(intradaySig.action, 'strong_sell');
+  assert.equal(intradaySig.levels.effectiveDefense.status, 'intraday_breached');
+  const combined = analyzeTarget({ ...baseBundle, watchItem: { ...watchItem, stopLossPrice: 9.9 },
+    chandelierState: { status: 'active', stopEffectivePrice: 10, triggered: false } }, null, {});
+  assert.equal(combined.levels.effectiveDefense.type, 'manual_stop');
+  assert.equal(combined.levels.effectiveDefense.close.status, 'intraday_breached');
+  for (const preferredStrategy of ['vp_mean_reversion','asymmetric_reentry']) {
+    const dynamic = analyzeTarget({ ...baseBundle, watchItem: { ...watchItem, peakPrice: 11, preferredStrategy } }, null, {});
+    assert.equal(dynamic.levels.effectiveDefense.type, 'dynamic_atr_stop');
+    assert.ok(dynamic.levels.effectiveDefense.price > 9.7);
+  }
   assert.ok(intradaySig.risks.some(r => r.includes('盘中风控提示')));
   assert.ok(!intradaySig.reasons.some(r => r.includes('触发绑定策略动态止损') || r.includes('触发移动追踪止盈')));
 

@@ -1,3 +1,5 @@
+import { weightedTradeCost } from '../public/format.js';
+import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -23,7 +25,7 @@ import { SandboxMarketCollector, requireLegacyMarketEngine } from './marketData.
 import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret, SECRET_MASK } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
-import { MarketScanner } from './scanner.js';
+import { MarketScanner, evaluateIntradayT0Status } from './scanner.js';
 import { evaluateSignalScorecard, summarizeScorecard } from './scorecard.js';
 import { isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from './sectorRadar.js';
@@ -32,7 +34,7 @@ import { DailyReviewService } from './dailyReview.js';
 import { resolveAiEndpointConfig } from './llm.js';
 import { DATA_ENGINES, FinancialStore } from './store.js';
 import { LEGACY_STRATEGY_LABELS } from './legacyStrategies.js';
-import { DEFAULT_REVIEW_TIME, filterCompletedDailyBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes } from './tradingClock.js';
+import { DEFAULT_REVIEW_TIME, getMarketSession, filterCompletedDailyBars, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes } from './tradingClock.js';
 export { filterCompletedDailyBars };
 
 const GLOBAL_STRATEGY_LABELS = {
@@ -405,11 +407,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const marketGateway = gatewayStatus(settings.marketMode);
         const engine = dataEngineStatus(settings.dataEngine);
         const params = new URL(request.url, origin).searchParams;
-        if (params.get('health') === '1') {
-          return sendJson(response, 200, { scanner: status, watchlist, latestSignals, marketGateway, ...engine });
-        }
-        const sandboxes = simple ? [] : store.listSandboxes();
-        const marketSnapshot = currentMarketSnapshot(store.latestMarketSnapshot(), now, holidays);
+        const features = {
+          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true },
+          screenerContextVersion: screener.contextVersion(),
+          serverDate: getShanghaiTime(now).dateStr
+        };
         const today = getShanghaiTime(now).dateStr;
         const displaySignals = Object.fromEntries(Object.entries(latestSignals).map(([key, signal]) => [key, {
           ...signal,
@@ -418,11 +420,29 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
             ...signal.levels, price: signal.price, quoteUnverified: false
           }, now, holidays)
         }]));
+        for (const item of watchlist) {
+          const signal = displaySignals[item.secid];
+          if (!signal) continue;
+          const targetPause = status.targetDataErrors?.[item.secid];
+          const marketPause = status.marketDataError || status.marketDecisionError;
+          signal.intradayT0 = evaluateIntradayT0Status({ watchItem: item, signal, now, holidays, marketPause, targetPause });
+          if (signal.quoteCurrent && !targetPause && (!marketPause || isChandelierExitSignal(signal)) &&
+              signal.levels.watchId === item.id && signal.levels.decisionRevision === item.decisionRevision) {
+            item.effectiveDefense = signal.levels.effectiveDefense;
+          }
+        }
+        if (params.get('health') === '1') {
+          return sendJson(response, 200, { ...features, scanner: status, watchlist, latestSignals: displaySignals, marketGateway, ...engine });
+        }
+        const sandboxes = simple ? [] : store.listSandboxes();
+        const marketSnapshot = currentMarketSnapshot(store.latestMarketSnapshot(), now, holidays);
         return sendJson(response, 200, {
+          ...features,
           scanner: status,
           marketGateway,
           ...engine,
           currentMarketSignal,
+          intradayT0Events: scanner.intradayEvents(watchlist, displaySignals, now),
           marketSnapshot,
           watchlist,
           latestSignals: displaySignals,
@@ -637,6 +657,12 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       holdingShares: integer(input.holdingShares, '建仓股数', 1, 1e9)
     })],
     ['/api/watchlist/position', input => {
+      if (Object.hasOwn(input, 'operation')) {
+        return recordTrade(input, store, scanner, collector.now?.() ?? Date.now());
+      }
+      if (['executionPrice', 'executionShares', 'expectedTradeDate'].some(key => Object.hasOwn(input, key))) {
+        throw new AppError('成交登记必须指定操作类型');
+      }
       const id = text(input.id, '标的ID');
       const expectedRevision = readWatchRevision(input);
       const positionStatus = text(input.positionStatus, '持仓状态');
@@ -793,7 +819,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       scanner.assertSignalAvailable(signal);
       store.pinSignalToHistory(signal);
       const latestMarket = isChandelierExitSignal(signal) ? null : scanner.marketDecision().currentMarketSignal;
-      const result = await notifier.sendSignal(signal, latestMarket, '手动推送');
+      const result = await notifier.sendSignal(scanner.withIntraday(signal), latestMarket, '手动推送');
       if (!result.sent) throw new AppError(`推送失败：${result.error}`, { status: 502 });
       store.updateSignalEmail(signal.id, { emailed: true, emailStatus: `手动${result.summary || '已推送'}` });
       return result;
@@ -1182,6 +1208,57 @@ function readBenchmarkConfig(input) {
   const value = (text(input, '风格基准', { optional: true, max: 20 }) || 'auto').toLowerCase();
   if (!ALLOWED_BENCHMARK_CODES.includes(value)) throw new AppError('风格基准配置无效');
   return value;
+}
+
+/** 只登记当前上海交易日已发生成交，旧账本校正仍走独立分支。 */
+function recordTrade(input, store, scanner, now) {
+  const { operation, expectedTradeDate } = input;
+  const fields = ['id', 'operation', 'decisionRevision', 'executionShares', 'executionPrice', 'expectedTradeDate',
+    'prefilledSignalId', 'prefilledQuoteObservedAt'];
+  if (operation === 'close') fields.push('stopLossSale');
+  if (operation === 'reduce') fields.push('trimmedOnce');
+  if (!['add', 'reduce', 'close'].includes(operation) || Object.keys(input).some(k => !fields.includes(k)) ||
+      ['stopLossSale', 'trimmedOnce'].some(k => k in input && typeof input[k] !== 'boolean')) {
+    throw new AppError('成交操作或字段无效，不可混用账本校正');
+  }
+  const id = text(input.id, '标的ID');
+  const expectedRevision = readWatchRevision(input);
+  const item = store.watchItem(id);
+  if (item.decisionRevision !== expectedRevision) throw busyError('持仓已变化，请重新核对', 'watch_revision_changed');
+  const qty = integer(input.executionShares, '成交股数', 1, 1e9);
+  const price = decimal(input.executionPrice, '成交价', { min: 0.001, max: 100000 });
+  if (!/^\d+(?:\.\d{1,3})?$/.test(String(input.executionPrice))) throw new AppError('成交价最多三位小数');
+  const session = getMarketSession(now, parseHolidays(store.settings({ strict: true }).holidays));
+  const date = session.time.dateStr;
+  if (!isBarDate(expectedTradeDate)) throw new AppError('请核对成交日期');
+  if (date !== expectedTradeDate || ['weekend', 'holiday'].includes(session.phase) || session.time.minutesOfDay < 570) {
+    throw busyError('仅可在交易日 09:30 后登记当日成交。跨日请重新核对或修正账本', 'trade_date_changed');
+  }
+  const total = item.holdingShares;
+  if (item.positionStatus !== 'holding' || !(total > 0) || (operation !== 'close' && !(item.costPrice > 0)) ||
+      !store.tradeBasisReady(item, date)) {
+    throw busyError('请先核验持仓股数、成本及行情口径，必要时修正账本', 'trade_basis_pending');
+  }
+  if ('prefilledSignalId' in input || 'prefilledQuoteObservedAt' in input) {
+    scanner.assertPositionPrefillAvailable(item, {
+      signalId: text(input.prefilledSignalId, '参考信号 ID', { max: 80 }),
+      quoteObservedAt: integer(input.prefilledQuoteObservedAt, '报价时间', 1, Number.MAX_SAFE_INTEGER), price
+    }, now);
+  }
+  const patch = { expectedRevision, positionStatus: 'holding' };
+  if (operation === 'add') {
+    patch.holdingShares = integer(total + qty, '总股数', 1, 1e9);
+    patch.costPrice = weightedTradeCost(item.costPrice, total, price, qty);
+    if (!(patch.costPrice > 0)) throw new AppError('原持仓成本无效，请先修正');
+  } else {
+    const available = holdingSaleAvailability(item, date).shares;
+    if (!(available >= qty) || (operation === 'reduce' ? qty >= total : qty !== total)) {
+      throw new AppError('请核对成交类型和可卖股数，锁定份额不可卖出');
+    }
+    if (operation === 'close') Object.assign(patch, { positionStatus: 'sold_watch', lastSellPrice: price, stopLossSale: input.stopLossSale });
+    else Object.assign(patch, { holdingShares: total - qty, trimmedOnce: input.trimmedOnce });
+  }
+  return store.updateWatchPosition(id, patch, now);
 }
 
 function readWatchRevision(input) {

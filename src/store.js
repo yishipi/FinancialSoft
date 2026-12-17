@@ -770,10 +770,10 @@ export class FinancialStore {
   }
 
   /** 更新持仓/卖出账本状态，并保留既有建仓记录。 */
-  updateWatchPosition(id, patch) {
+  updateWatchPosition(id, patch, nowMs = Date.now()) {
     const item = this.watchItem(id);
     checkWatchRevision(item, patch.expectedRevision);
-    const now = new Date().toISOString();
+    const now = new Date(nowMs).toISOString();
     const reset = patch.confirmCurrentBasis === true;
     let acknowledgedBreakKey = null;
     if (reset && patch.positionStatus === 'holding') {
@@ -980,6 +980,15 @@ export class FinancialStore {
           (check.invalidate || check.conflicts.some(({ date }) => date >= first))) return true;
     }
     return false;
+  }
+
+  /** 成交不能把历史缺失、在途撤销或持仓后的价格争议当作已确认。 */
+  tradeBasisReady(item, date) {
+    const history = this.readMarketHistory(item.tencentCode);
+    if (!history?.valid || holdingValuationStatus(item, history, date).valuationBasisPending) return false;
+    const since = toShanghaiDateStr(positionBasisTimestamp(item));
+    return !this.marketPriceConflicts(item.tencentCode, history.sourceDomain)
+      .some(conflict => conflict.date >= since && conflict.date <= date);
   }
 
   marketPriceConflicts(symbol, sourceDomain) {

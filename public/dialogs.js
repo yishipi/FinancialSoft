@@ -1,9 +1,97 @@
-import { esc, fmtPrice, fmtTime } from './format.js';
-import { canOpenInitialPosition, currentWatchSignal, renderChandelierRisk } from './views/shared.js';
+import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
+import { canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
-export function createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel }) {
+export function createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
   let positionPrefill = null;
+  let detail = null;
+  const save = editorForm?.querySelector('[type="submit"]');
+
+  function closeDetail() {
+    if (!detail) return;
+    detail.chart?.destroy();
+    clearTimeout(detail.timer);
+    detail = null;
+    save.hidden = false;
+    editor.classList.remove('stock-drawer');
+  }
+
+  /** 每次打开独立持有请求、图表和原自选身份，轮询只替换实时区域。 */
+  function openDetail(item, source = null) {
+    if (!item) return;
+    closeDetail();
+    const view = detail = { item, source };
+    positionPrefill = null;
+    state.dialogSubmit = null;
+    editorTitle.textContent = `${item.name} · ${item.code}`;
+    editorError.hidden = true;
+    editor.classList.add('stock-drawer');
+    editorFields.innerHTML = `<section class="detail-band" data-live></section>
+      <section class="detail-band" data-study></section>
+      <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>`;
+    save.hidden = true;
+    editorFields.querySelector('[data-full-backtest]').onclick = () => {
+      editor.close();
+      openBacktest(item, { autoRun: false });
+    };
+    showDialog();
+    updateDetail(state.offline ? null : state.data);
+    if (source) view.timer = setTimeout(() => {
+      if (detail === view && !item.id) updateDetail(null);
+    }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
+  }
+
+  function updateDetail(health) {
+    const view = detail;
+    if (!view) return;
+    const root = editorFields.querySelector('[data-live]');
+    const { item, source } = view;
+    const current = item.id && health?.watchlist.find(w => w.id === item.id);
+    view.health = health;
+    view.current = current;
+    const changed = item.id && (!current || current.decisionRevision !== item.decisionRevision);
+    const expired = !item.id && (!source || Date.parse(source.validUntil) <= Date.now() ||
+      source.screenerContextVersion !== health?.screenerContextVersion);
+    view.blocked = !health || changed || expired;
+    editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
+    if (view.blocked) {
+      root.textContent = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
+      return;
+    }
+    if (!current) {
+      const joined = health.watchlist.some(w => w.code === item.code);
+      root.innerHTML = `<h3>选股候选 · ${esc(source.source || source.candidateScope || '选股中心')}</h3>
+        <p>采集于 ${fmtTime(source.capturedAt)} · ${fmtPrice(item.price)} · ${fmtPct(item.pctChange)}</p>
+        <button type="button" data-join ${joined ? 'disabled' : ''}>${joined ? '已加入自选' : '一键加自选'}</button>`;
+      const join = root.querySelector('[data-join]');
+      join.onclick = async () => {
+        if (Date.parse(source.validUntil) <= Date.now()) return updateDetail(null);
+        const preferredStrategy = document.querySelector('#pick-strategy')?.value || 'auto';
+        const ok = await runAction('saveWatchItem', { code: item.code, preferredStrategy, createOnly: true }, '已加入自选观察', { button: join });
+        if (ok && detail === view) editor.close();
+      };
+      return;
+    }
+    const raw = health.latestSignals[item.secid];
+    const pause = watchSignalPauseReason(current, raw, { scanner: health.scanner });
+    const sig = pause ? null : currentWatchSignal(current, raw);
+    const held = current.positionStatus === 'holding';
+    const pnl = held && !current.valuationBasisPending && current.costPrice > 0 && current.holdingShares && sig
+      ? fmtSignedYuan((sig.price - current.costPrice) * current.holdingShares) : '';
+    root.innerHTML = `<h3>${sig ? fmtPrice(sig.price) + ' · ' + fmtPct(sig.pctChange) : esc(pause || '待扫描')} ${pnl}</h3>
+      ${renderHoldingDefense(current, sig, {})}
+      ${held ? renderIntradayObservation(sig?.intradayT0) : ''}
+      <p>买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>
+      ${sig ? `<strong>${esc(sig.actionLabel)}</strong> ${esc(sig.levels.positionAdvice || sig.levels.reentryHint?.reason || '')}
+        <ul>${[...sig.reasons, ...sig.risks].map(r => `<li>${esc(r)}</li>`).join('')}</ul>
+        ${sig.llmReview ? `<p>AI 复核 · ${esc(sig.llmReview.summary)} ${esc(sig.llmReview.caution)}</p>` : ''}` : ''}
+      <p class="hint">${esc(sig?.levels.announcementTitles?.join(' · ') || '暂无可核验公告')}</p>
+      <button type="button" data-entry>${held ? '更新持仓 / 记一笔' : '我买了'}</button>`;
+    root.querySelector('[data-entry]').onclick = () => {
+      closeDetail();
+      openPositionDialog(current, 'holding', sig);
+    };
+  }
   const showDialog = () => {
     editorForm.querySelector('[type="submit"]').disabled = false;
     editor.showModal();
@@ -11,6 +99,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
 
   /** 刷新保护线和自动预填行情，保留用户手动填写的成交价。 */
   function checkPositionPrefill(health) {
+    if (detail) updateDetail(health);
     const protection = editorFields.querySelector('[data-chandelier-watch-id]');
     if (protection) {
       const watchlist = health ? health.watchlist : state.data?.watchlist;
@@ -31,7 +120,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       field.hidden = true;
       return true;
     }
-    if (!prefill.edited) field.value = '';
+    if (!prefill.edited) { field.value = ''; field.oninput?.(); }
     editorError.textContent = prefill.edited ? '行情已失效，已保留手动填写的成交价。' : '参考行情已失效，请填写实际成交价。';
     editorError.hidden = false;
     return prefill.edited;
@@ -179,7 +268,66 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
   }
 
   /** 首次建仓记录实际成交价和股数，其余状态沿用持仓账本操作。 */
-  function openPositionDialog(item, targetStatus, quote, { focusBasis = false } = {}) {
+  /** 单笔登记与账本校正分开，日期及原持仓版本在打开时固定。 */
+  function openTradeDialog(item, quote) {
+    const expectedTradeDate = state.data.serverDate;
+    const shares = item.holdingShares;
+    const f = editorForm.elements;
+    editorTitle.textContent = `记一笔 · ${item.name}`;
+    editorError.hidden = true;
+    editorFields.innerHTML = `<p class="hint">${esc(expectedTradeDate)} 上海交易日 · 仅更新最新持仓，不保存逐笔流水。现持 ${shares ?? '—'} 股，已核验可卖 ${quote?.levels.sellableShares ?? '—'} 股。</p>
+      <div data-chandelier-watch-id="${esc(item.id)}">${renderChandelierRisk(item, quote, { offline: state.offline })}</div>
+      <label>本次操作<select name="operation"><option value="add">加仓买入</option><option value="reduce">部分减仓</option><option value="close">清仓卖出，转待接回</option></select></label>
+      <label>本次成交价<input name="executionPrice" type="number" step="0.001" min="0.001" max="100000" required value="${quote?.price ?? ''}"></label>
+      <label>成交股数<input name="executionShares" type="number" min="1" max="1000000000" step="1" required></label>
+      <label data-reduce hidden><input name="trimmedOnce" type="checkbox" ${item.trimmedOnce ? 'checked' : ''}>已执行减半止盈</label>
+      ${item.preferredStrategy === 'atr_vol_trend' ? '<label data-close hidden><input name="stopLossSale" type="checkbox">本次是 ATR 止损清仓，启动 5 个交易日冷却</label>' : ''}
+      <p class="hint" data-preview-trade></p>
+      <button type="button" data-correct>修正账本 / 确认当前基准</button>`;
+    positionPrefill = quote?.price > 0 ? { item, quote, field: f.executionPrice, edited: false } : null;
+    const preview = () => {
+      const op = f.operation.value;
+      const qty = Number(f.executionShares.value);
+      const price = Number(f.executionPrice.value);
+      const remain = shares - qty;
+      let text = '请核对实际成交，未计费用';
+      if (!shares || item.valuationBasisPending || (!(item.costPrice > 0) && op !== 'close')) text = '请先修正账本或确认当前持仓基准';
+      else if (op === 'close') text = '清仓后进入卖后观察';
+      else if (price > 0 && qty > 0) {
+        if (op === 'add') text = `加仓后 ${shares + qty} 股 · 均价 ${fmtPrice(weightedTradeCost(item.costPrice, shares, f.executionPrice.value, qty))}（按已保存成本递推，未计费用）`;
+        else {
+          const simulated = (item.costPrice * shares - price * qty) / remain;
+          text = remain <= 0 ? '部分减仓应保留底仓' : `剩余 ${remain} 股 · 风险成本仍为 ${fmtPrice(item.costPrice)}。回收现金后参考成本 ${simulated <= 0 ? '已收回本金' : fmtPrice(simulated)}（模拟未计费用，不用于风控）`;
+        }
+      }
+      editorFields.querySelector('[data-preview-trade]').textContent = text;
+    };
+    f.executionPrice.oninput = () => { if (positionPrefill) positionPrefill.edited = true; preview(); };
+    f.executionShares.oninput = preview;
+    f.operation.onchange = () => {
+      const close = f.operation.value === 'close';
+      f.executionShares.readOnly = close;
+      f.executionShares.value = close ? shares ?? '' : '';
+      editorFields.querySelector('[data-reduce]').hidden = f.operation.value !== 'reduce';
+      if (f.stopLossSale) editorFields.querySelector('[data-close]').hidden = !close;
+      preview();
+    };
+    editorFields.querySelector('[data-correct]').onclick = () => openPositionDialog(item, 'holding', null, { correct: true });
+    preview();
+    state.dialogSubmit = async () => {
+      const operation = f.operation.value;
+      await api.updatePosition({ id: item.id, decisionRevision: item.decisionRevision, expectedTradeDate, operation,
+        executionShares: Number(f.executionShares.value), executionPrice: f.executionPrice.value,
+        ...automaticPositionQuote(), ...(operation === 'reduce' ? { trimmedOnce: f.trimmedOnce.checked } : {}),
+        ...(operation === 'close' && f.stopLossSale ? { stopLossSale: f.stopLossSale.checked } : {}) });
+      notify('已登记成交，最新持仓已更新');
+    };
+    showDialog();
+  }
+
+  function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false } = {}) {
+    if (!focusBasis && !correct && item.positionStatus === 'holding' && targetStatus === 'holding' &&
+        state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote);
     const latestPrice = quote?.price;
     const isBuy = targetStatus === 'holding';
     const firstPosition = isBuy && canOpenInitialPosition(item);
@@ -202,7 +350,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       </div>
     ` : isBuy ? `
       <p class="hint">${usesChandelier
-        ? '第 9 套按定稿日 K 推进吊灯保护线。暂停时可确认当前持仓基准恢复。'
+        ? 'ATR 波动吊灯按定稿日 K 推进保护线。暂停时可确认当前持仓基准恢复。'
         : item.preferredStrategy === 'boll_top_bottom_v2' ? '布林顶底 2.0 使用成本下方 6.5% 的固定止损线。'
         : '登记实际建仓成本后，系统会在盘中追踪持仓最高价，浮盈达到 +8% 后启用移动止盈。'}</p>
       <div class="field-grid">
@@ -214,10 +362,10 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         ${alreadyHolding ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 确认当前持仓基准，重新计算保护线，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
       </div>
     ` : `
-      <p class="hint">${usesChandelier ? '登记实际卖出成交后，按第 9 套策略继续观察。'
+      <p class="hint">${usesChandelier ? '登记实际卖出成交后，按ATR 波动吊灯策略继续观察。'
         : '记录卖出价后，系统关注折价企稳和右侧突破两种回接机会。'}</p>
       <label>实际卖出价（元）<input name="lastSellPrice" type="number" step="0.001" required value="${defaultPrice}"></label>
-      ${canRecordStopLoss ? '<label class="check full"><input name="stopLossSale" type="checkbox"> 本次实际成交是止损清仓，启动第 9 套 5 个交易日冷却</label>' : ''}
+      ${canRecordStopLoss ? '<label class="check full"><input name="stopLossSale" type="checkbox"> 本次实际成交是止损清仓，启动ATR 波动吊灯 5 个交易日冷却</label>' : ''}
       ${alreadySold ? '<label class="check full"><input name="confirmCurrentBasis" type="checkbox"> 以当前价格重新确认卖出基准，并清空原目标买入价、目标卖出价与止损价</label>' : ''}
     `;
 
@@ -277,7 +425,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
           confirmCurrentBasis: Boolean(f.confirmCurrentBasis?.checked)
         });
         notify('已标记卖出 ' + item.name + '（卖价 ' + lastSellPrice + '）' +
-          (f.stopLossSale?.checked ? '，第 9 套止损冷却已开始' : ''));
+          (f.stopLossSale?.checked ? '，ATR 波动吊灯止损冷却已开始' : ''));
       }
     };
     showDialog();
@@ -311,11 +459,15 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     `;
 
     const cronInput = editorForm.elements.cronExpression;
+    const frequency = document.createElement('strong');
+    cronInput.before(frequency);
     const previewBox = document.getElementById('cron-preview-box');
     let previewSequence = 0;
     const updatePreview = async () => {
       const sequence = ++previewSequence;
       const expression = cronInput.value.trim();
+      const common = /^([0-5]?\d) ([01]?\d|2[0-3]) \* \* (1-5|\*)$/.exec(expression);
+      frequency.textContent = common ? `${common[3] === '*' ? '每天' : '每周一至周五'} ${common[2].padStart(2, '0')}:${common[1].padStart(2, '0')} · 实际执行按交易日历核对` : expression;
       const isCurrent = () => editor.open && previewBox.isConnected && sequence === previewSequence;
       try {
         const res = await api.previewCron({ expression, count: 3 });
@@ -347,5 +499,5 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     void updatePreview();
   }
 
-  return { openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
+  return { openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
 }

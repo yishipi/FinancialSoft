@@ -387,6 +387,10 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     await page.locator('[data-board=BK1234]').click();
     assert.equal(await page.locator('#pick-strategy').inputValue(), 'boll_top_bottom_v2');
     await page.locator('#pick-strategy').selectOption('atr_vol_trend');
+    await page.locator('[data-preview="600100"]').click();
+    await page.locator('[data-join]').waitFor();
+    assert.ok(!app.store.findWatchBySecid(stock.secid));
+    await page.keyboard.press('Escape');
     const stateRead = page.waitForResponse('**/api/state');
     await page.locator('[data-pick-watch="600100"]').click();
     await stateRead;
@@ -398,6 +402,7 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     await page.getByLabel('建仓股数').fill('200');
     await page.locator('#editor-submit').click();
     await page.locator('nav [data-view=positions][aria-current]').waitFor();
+    await page.locator('[data-detail-id="more-' + item.id + '"] summary').click();
     await page.locator('[data-mark-sell="' + item.id + '"]').waitFor();
     assert.equal(app.store.watchItem(item.id).holdingShares, 200);
     await nav('screener');
@@ -414,7 +419,7 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     await page.getByText(/结果已过期/).waitFor();
     await page.locator('#screen-form button').click();
     await page.getByText(/结果已过期/).waitFor();
-    assert.equal(await page.locator('[data-pick-watch]').count(), 0);
+    assert.equal(await page.locator('[data-pick-watch]:enabled').count(), 0);
     await page.clock.setFixedTime(new Date(now));
     const disabled = app.store.saveWatchItem({ ...stock, code: '600199', secid: '1.600199', tencentCode: 'sh600199',
       enabled: false, preferredStrategy: 'boll_top_bottom_v2', benchmarkCode: 'sh000300',

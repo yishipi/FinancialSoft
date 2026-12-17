@@ -28,7 +28,7 @@ const offlineStatus = document.getElementById('offline-status');
 
 const state = {
   view: 'dashboard',
-  signalFilter: 'all',
+  signalFilter: 'trades',
   watchFilter: 'all',
   watchSort: 'default',
   backtestTab: 'single',
@@ -173,6 +173,7 @@ function backtestHealthKey(data, view) {
   return JSON.stringify([data?.scanner.marketDataError, data?.scanner.marketDecisionError, data?.scanner.targetDataErrors,
     data?.scanner.radarError, data?.currentMarketSignal?.capturedAt, data?.radar?.capturedAt, data?.radar?.rankedCount,
     data?.latestSignals?.[state.shortTermTargetKey]?.capturedAt,
+    data?.latestSignals?.[state.shortTermTargetKey || data?.watchlist?.[0]?.secid]?.intradayT0,
     watchlist, data?.settings?.tradingCosts]);
 }
 
@@ -310,7 +311,7 @@ const views = {
   sandboxes: renderSandboxes,
   settings: renderSettings
 };
-const dialogs = createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel });
+const dialogs = createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction });
 const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, openBacktest, promptMarketVerification, saveBacktestDraft, ...dialogs };
 
 function saveBacktestDraft() {
@@ -331,6 +332,7 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     const wasOffline = state.offline;
     state.data = data;
+    state.checkScreenerContext?.(data);
     if (state.view === 'sandboxes' && data.dataEngine !== 'legacy') state.view = 'settings';
     document.querySelector('nav [data-view="screener"]').hidden = data.marketGateway?.mode === 'native';
     if (data.marketGateway?.mode === 'native' && state.view === 'screener') state.view = 'dashboard';
@@ -416,6 +418,7 @@ async function refreshDialogHealth(pollSignal) {
     updateOfflineStatus();
     connection.classList.add('online');
     updateConnectionText(health);
+    state.checkScreenerContext?.(health);
     return dialogs.checkPositionPrefill(health);
   } catch (error) {
     if (!stillActive()) return false;
@@ -701,8 +704,9 @@ editor.querySelector('.close').onclick = () => editor.close();
 editor.querySelector('.cancel').onclick = () => editor.close();
 editor.addEventListener('close', () => {
   if (editor.open) return;
+  dialogs.closeDetail();
   if (state.offline) render();
-  void refresh(true);
+  void refresh(true, state.view === 'screener');
 });
 editorForm.onsubmit = async event => {
   event.preventDefault();
@@ -713,7 +717,7 @@ editorForm.onsubmit = async event => {
   submit.disabled = true;
   try {
     if (dialogs.hasAutomaticPositionPrice() && !await refreshDialogHealth()) return;
-    if (!stillActive() || !editorForm.reportValidity()) return;
+    if (!submitDialog || !stillActive() || !editorForm.reportValidity()) return;
     const nextView = await submitDialog?.();
     if (stillActive()) {
       editor.close();

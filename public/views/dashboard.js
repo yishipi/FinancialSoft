@@ -11,7 +11,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
     ? (quote.price / item.costPrice - 1) * 100 : null;
   const notices = secondaryNotices.filter(text => text !== paused);
   return `<div class="decision-row">
-    <div><strong>${esc(item.name)}</strong> <small class="muted">${esc(item.code)}</small>
+    <div><button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button> <small class="muted">${esc(item.code)}</small>
       <div class="mt-4">${todo ? `<span class="badge ${priority === 'P1' ? 'sell' : priority === 'P3' ? 'buy' : 'warn'}">${label}</span>` : renderPositionBadge(item)}</div>
     </div>
     <div class="num">
@@ -26,7 +26,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
       ${todo ? renderStrategyMigrationNotice(item, strategyLabel, offline) : ''}
       ${!todo && sig ? `<div class="hint">${item.preferredStrategy && item.preferredStrategy !== 'auto' ? esc(strategyLabel(item.preferredStrategy)) : '跟随全局策略'} · 止损参考 ${fmtPrice(sig.levels.suggestedStopLoss)} · 目标 ${fmtPrice(sig.levels.suggestedTakeProfit)}</div>
         ${sig.dimensions?.length ? `<div class="dim-list mt-8">${renderDimBars(sig.dimensions)}</div>` : ''}
-        <div class="hint">${esc([sig.shortTerm?.t0Hint?.label, ...(sig.reasons ?? []), ...(sig.risks ?? [])].filter(Boolean).join(' · '))}</div>` : ''}
+        <div class="hint">${esc([...(sig.reasons ?? []), ...(sig.risks ?? [])].filter(Boolean).join(' · '))}</div>` : ''}
     </div>
     <div class="actions">
       ${quickAction ? `<button type="button" class="mini-btn" data-dash-fix="${esc(quickAction.type)}" data-dash-watch="${esc(item.id)}">${esc(quickAction.label)}</button>` : ''}
@@ -36,7 +36,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
 }
 
 /** 渲染市场总览、本地 AI 盘后复盘卡片和最新自选摘要。 */
-export function renderDashboard({ workspace, state, api, notify, refresh, navigate, openBacktest, openPositionDialog, runAction, strategyLabel, promptMarketVerification }) {
+export function renderDashboard({ workspace, openDetail, state, api, notify, refresh, navigate, openBacktest, openPositionDialog, runAction, strategyLabel, promptMarketVerification }) {
   const { scanner, marketSnapshot, watchlist, latestSignals, settings } = state.data;
   const marketPause = state.offline ? OFFLINE_QUOTE_REASON : scanner.marketDataError || scanner.marketDecisionError;
   const payload = marketPause ? null : marketSnapshot?.payload;
@@ -49,7 +49,7 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
   const breadthStatus = breadth?.coverage?.sh ? '仅收到沪市家数' : breadth?.coverage?.sz ? '仅收到深市家数' : '等待沪深两市数据';
   const amountYi = payload?.totalAmount ? (payload.totalAmount / 1e8).toFixed(0) : '--';
   const rowOptions = { strategyLabel, offline: state.offline };
-  const { rows: targetSignals, todos, counts, total, status } = buildDashboardTodos(watchlist, latestSignals,
+  const { rows: targetSignals, todos, intradayT0, counts, total, status } = buildDashboardTodos(watchlist, latestSignals,
     { scanner, offline: state.offline, marketPause });
   const quotesById = new Map(targetSignals.map(({ item, quote }) => [item.id, quote]));
   const portfolio = summarizePortfolio(watchlist, item => quotesById.get(item.id));
@@ -143,6 +143,11 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
       ${todos.map(row => dashboardRow(row, rowOptions, true)).join('')}
     </section>
 
+    ${intradayT0.length || (!state.offline && state.data.intradayT0Events?.length) ? `<details class="section section-body" data-detail-id="intraday">
+      <summary>日内做 T 参考 · 当前 ${intradayT0.length} 只 · 本次运行内记录</summary>
+      ${intradayT0.map(({item,sig}) => `<p><button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>${esc(sig.intradayT0.label)} · ${esc(sig.intradayT0.reason)}</p>`).join('')}
+      ${(state.data.intradayT0Events || []).map(event => `<p class="hint">${esc(watchlist.find(w => w.id === event.watchId)?.name)} · ${event.action === 't_sell' ? '高抛' : '低吸'}观察 ${fmtTime(event.quoteObservedAt)} ${fmtPrice(event.triggerPrice)} · 触发 ${event.count} 次 · ${event.changePct == null ? '待核验' : '截至 ' + fmtTime(event.comparedAt) + ' 价差 ' + fmtPct(event.changePct)}</p>`).join('')}
+    </details>` : ''}
     ${reviewFirst ? reviewCard : ''}
 
     <dl class="stats">
@@ -252,6 +257,9 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
     ${reviewFirst ? '' : reviewCard}
   `;
 
+  workspace.querySelectorAll('[data-detail-watch]').forEach(btn => {
+    btn.onclick = () => openDetail(watchlist.find(item => item.id === btn.dataset.detailWatch));
+  });
   bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   const loadReviewDate = async details => {
     if (!details.isConnected || !details.open || !selectedReviewDate || state.offline || loadedReview?.markdown) return;

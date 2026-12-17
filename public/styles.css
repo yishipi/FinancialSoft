@@ -480,3 +480,25 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .decision-row > .actions { grid-column: 1 / -1; }
   .workspace-tabs .seg-btn { padding-inline: 10px; min-height: 42px; }
 }
+
+/* 账本与个股详情 */
+.settings-grid[hidden], #editor-submit[hidden] { display:none; }
+.stock-name { display:block; background:none; border:0; padding:0; color:inherit; font-weight:700; font-size:inherit; text-align:left; }
+.stock-name:hover { text-decoration:underline; }
+.compact-ledger td { white-space:normal; vertical-align:top; }
+.compact-ledger td:first-child { min-width:125px; }
+.compact-ledger td:nth-child(2) { min-width:165px; }
+.compact-ledger td:nth-child(3) { min-width:160px; max-width:360px; }
+.compact-ledger .action-menu-pop select { width:100%; min-width:0; }
+#editor.stock-drawer { width:min(900px,96vw); }
+.stock-drawer .form-fields { display:block; }
+.detail-band { border-bottom:1px solid var(--line,#d8dee6); padding:12px 0; }
+.detail-band h3 { margin: 0 0 8px; }
+.detail-band p { margin:6px 0; }
+@media(max-width:720px) {
+  table.compact-ledger, .compact-ledger tbody { display:block; min-width:0; }
+  .compact-ledger thead { display:none; }
+  .compact-ledger tr { display:grid; grid-template-columns: 1fr 1.3fr; border-bottom:1px solid var(--line,#d8dee6); }
+  .compact-ledger tr td:nth-child(n) { min-width:0; max-width:none; border:none; padding:8px; }
+  .compact-ledger tr td:nth-child(n+3), .compact-ledger tr td.empty { grid-column:1/-1; }
+}

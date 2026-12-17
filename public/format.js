@@ -58,3 +58,16 @@ export function fmtTime(input) {
 export function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+
+/** 新成交限定毫元，保留旧账本更高精度，最后一次除法按半入舍入。 */
+export function weightedTradeCost(cost, shares, price, quantity) {
+  const old = /^(\d+)(?:\.(\d+))?$/.exec(String(cost));
+  const add = /^(\d+)(?:\.(\d{1,3}))?$/.exec(String(price));
+  if (!old || !add || !(Number(cost) > 0 && Number(price) > 0) ||
+      !Number.isSafeInteger(shares) || shares <= 0 || !Number.isSafeInteger(quantity) || quantity <= 0) return null;
+  const places = Math.max(3, old[2]?.length || 0);
+  const scaled = match => BigInt(match[1] + (match[2] || '').padEnd(places, '0'));
+  const value = scaled(old) * BigInt(shares) + scaled(add) * BigInt(quantity);
+  const units = BigInt(shares + quantity) * 10n ** BigInt(places - 3);
+  return Number((value + units / 2n) / units) / 1000;
+}

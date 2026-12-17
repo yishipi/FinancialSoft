@@ -1355,6 +1355,7 @@ test('Chrome 在同日报告重新发布后更新展开的正文，并显示部�
     assert.equal(await page.locator('#btn-run-daily-review').count(), 0);
     await page.locator('nav [data-view="settings"]').click();
     assert.equal(await page.locator('[name="dailyReview.hideExactAmounts"]').isChecked(), true);
+    await page.locator('[data-settings-tab=sources]').click();
     await page.locator('[name="llm.apiKey"]').fill('draft-only');
     await page.locator('[name="dailyReview.model"]').fill('draft-review');
     await page.getByRole('button', { name: '测试 AI 复盘连通性' }).click();

@@ -267,7 +267,7 @@ test('DAILY_STRATEGY_IDS, STRATEGY_SHORT_NAMES, and GLOSSARY stay in sync with B
   assert.match(strategyTip('unknown', '新策略', '策略自身说明'), /策略自身说明/);
 });
 
-test('失效风格证据同时撤销第 9 套绑定和最优高亮，即使旧对象已无 token', () => {
+test('失效风格证据同时撤销ATR 波动吊灯绑定和最优高亮，即使旧对象已无 token', () => {
   const atr = { strategyId: 'atr_vol_trend', bindingToken: null, inSampleRankScore: 100 };
   const best = { strategyId: 'asymmetric_reentry', bindingToken: 'keep', inSampleRankScore: 90 };
   const next = { strategyId: 'vp_mean_reversion', inSampleRankScore: 70 };
@@ -505,6 +505,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('nav [data-view="watchlist"]').click();
     const etfRow = page.getByRole('row', { name: /证券ETF/ });
     assert.equal(await etfRow.getByText('成本价：').count(), 0);
+    await etfRow.locator('details.action-menu summary').click();
     const stratSelect = etfRow.locator('[data-quick-strategy]');
     await page.route('**/api/watchlist/strategy', route => route.fulfill({
       status: 400, json: { code: 'invalid_request', error: '受控保存失败' }
@@ -810,9 +811,9 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('[data-subview="matrix"]').click();
     app.store.invalidateMarketHistory('sh000300');
     await page.clock.fastForward(8000);
-    await page.getByText('第 9 套基准已更新').waitFor();
+    await page.getByText('ATR 波动吊灯基准已更新').waitFor();
     await page.locator('[data-matrix-retry="' + etfItem.id + '"]').waitFor();
-    const reason = '风格基准配置或日 K 已更新，请重新回测以绑定第 9 套策略';
+    const reason = '风格基准配置或日 K 已更新，请重新回测以绑定ATR 波动吊灯策略';
     assert.equal(await styleCell.getByText(reason, { exact: true }).count(), 1);
     assert.equal(await styleCell.locator('[data-matrix-bind-strat]').count(), 0);
     assert.ok(await page.locator('[data-matrix-bind-secid="1.512880"]').count() > 0);
@@ -831,7 +832,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await updatedWatchState;
     const more = page.locator(`[data-detail-id="more-${etfItem.id}"]`);
     await page.locator('tr').filter({ has: more }).getByText('持仓中', { exact: true }).waitFor();
-    await more.locator('summary').click();
+    if (!await more.evaluate(el => el.open)) await more.locator('summary').click();
     await more.getByRole('button', { name: '编辑', exact: true }).click();
     const holdingShares = page.locator('#editor-form [name="holdingShares"]');
     await holdingShares.fill('-100');
@@ -848,6 +849,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('#editor').waitFor({ state: 'hidden' });
 
     await page.locator('nav [data-view="settings"]').click();
+    await page.locator('[data-settings-tab=messages]').click();
     await page.locator('[data-smtp-preset="qq"]').click();
     assert.equal(await page.locator('#settings-dirty-tag').isVisible(), true);
     const confirmation = page.waitForEvent('dialog').then(async dialog => {
@@ -859,6 +861,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     assert.equal(await page.locator('#settings-dirty-tag').isVisible(), true);
 
     // 保存等待期间的新输入是下一份草稿，只在下一次保存时提交。
+    await page.locator('[data-settings-tab=general]').click();
     const settingsMinimum = page.locator('#settings-form [name="tradingCosts.minCommission"]');
     const saveButton = page.locator('#btn-save-settings');
     const saveStarted = Promise.withResolvers();

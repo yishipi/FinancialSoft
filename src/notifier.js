@@ -49,8 +49,8 @@ export class NotificationService {
     const bodyLines = [
       reasonNote ? `触发：${reasonNote}` : '',
       `理由：${(signal.reasons || []).slice(0, 2).join('；')}`,
-      signal.shortTerm?.t0Hint && signal.shortTerm.t0Hint.action !== 'wait'
-        ? `做T：${signal.shortTerm.t0Hint.label}（${signal.shortTerm.t0Hint.reason}）`
+      signal.intradayT0?.available && signal.intradayT0.action !== 'wait'
+        ? `做T：${signal.intradayT0.label}（${signal.intradayT0.reason}）`
         : '',
       signal.levels?.trailingStopPrice
         ? `移动止盈线：${signal.levels.trailingStopPrice}`

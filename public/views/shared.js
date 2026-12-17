@@ -128,7 +128,8 @@ export function buildDashboardTodos(watchlist, latestSignals, { scanner = {}, of
     : marketPause || scanner.lastError || enabled.some(row => row.secondaryNotices.length) ? '部分行情暂停或异常'
     : enabled.some(row => !row.sig) ? '尚未完成扫描或暂无启用标的'
     : todos.length ? '' : '已核验，暂无待办';
-  return { rows, todos, counts, total: todos.length, status };
+  const intradayT0 = rows.filter(row => row.sig?.intradayT0?.available && ['t_buy','t_sell'].includes(row.sig.intradayT0.action));
+  return { rows, todos, counts, total: todos.length, status, intradayT0 };
 }
 
 /** 15:00 调整布局；是否允许复盘和日线定稿仍由服务端分别核验。 */
@@ -151,6 +152,17 @@ export function decisionReason(sig) {
 /** 持仓的专属策略优先于通用移动止盈，未核验的保护价不参与展示。 */
 export function renderHoldingDefense(item, sig, options) {
   if (item.positionStatus !== 'holding') return '';
+  const primary = sig?.levels?.effectiveDefense;
+  if (primary && !options?.offline && !item.valuationBasisPending) {
+    const describe = rule => {
+      const status = { triggered: '已触发退出', intraday_breached: '盘中已触及，待收盘确认', locked: '锁仓暂不可卖',
+        active: rule.requiresCloseConfirm ? '收盘确认' : '', paused: '已暂停', pending: '等待初始化' }[rule.status];
+      const distance = rule.distancePct;
+      const gap = !rule.active || distance == null ? '' : distance < 0 ? `已低于 ${-distance}%` : distance === 0 ? '已到线' : `距离 ${distance}%`;
+      return `<div class="hint">${esc(rule.label)} ${fmtPrice(rule.price)} · ${esc([status, gap, rule.pauseReason].filter(Boolean).join(' · '))}</div>`;
+    };
+    return describe(primary) + (primary.close ? describe(primary.close) : '');
+  }
   if (item.preferredStrategy === 'atr_vol_trend') return renderChandelierRisk(item, sig, options);
   if (item.valuationBasisPending) return '<span class="hint">成本待确认</span>';
   if (item.preferredStrategy === 'boll_top_bottom_v2') {
@@ -197,7 +209,7 @@ export const GLOSSARY = {
   volTargeting: '波动率目标定仓（Volatility Targeting）：近 20 日年化波动率越高、单笔建仓比例越低，反过来低波标的仓位更高，防止高波动品种单次大幅回撤。',
   breakevenStop: '成本保护线：按当前实际持仓股数、含买费总成本及双边佣金/最低佣金/印花税反推的保本卖出价（向上取整到分），浮盈脱离成本区后自动激活。',
   chandelierExit: '吊灯移动止盈（Chandelier Exit）：浮盈充分展开后，以建仓后真实最高价减去 2.2 倍当前 ATR 作为追踪保护线，且在同一核验历史内只上移不下移。',
-  styleBenchmark: '风格分基准大盘闸门（专供第 9 套）：沪深主板看沪深300、创业板看创业板指、科创板看科创50（不可用时自动回退中证1000）、中小盘看中证1000，并保留沪指放量暴跌熔断兜底。',
+  styleBenchmark: '风格分基准大盘闸门（专供ATR 波动吊灯）：沪深主板看沪深300、创业板看创业板指、科创板看科创50（不可用时自动回退中证1000）、中小盘看中证1000，并保留沪指放量暴跌熔断兜底。',
   etfRotation: '18 只 ETF 极简轮动（Top 1 · 5 日调仓）：每 5 个交易日从 18 只主线 ETF 中按 20 日平滑动量（斜率×R²）选出最强 1 只持有；上证大盘转空或全池走势不达标时清仓转现金，数据缺失时暂停选优不误平已有持仓。',
 };
 
@@ -464,4 +476,14 @@ export function renderSafeMarkdown(markdown = '') {
     out.push(`<p>${para.join('<br>')}</p>`);
   }
   return out.join('');
+}
+
+/** 服务端负责交易资格，页面只呈现已核验观察条件。 */
+export function renderIntradayObservation(status) {
+  if (!status) return '';
+  if (!status.available) return `<div class="hint">日内观察 · ${esc(status.pauseReason)}</div>`;
+  const r = status.levels;
+  return `<div class="detail-band"><strong>${esc(status.label)}</strong> · 可卖 ${status.sellableShares ?? '—'} 股
+    <p>${esc(status.reason)}</p>${r ? `<div class="hint">上方观察位 ${fmtPrice(r.sellSetup)} · 回落确认位 ${fmtPrice(r.sellReversal)}<br>
+      下方观察位 ${fmtPrice(r.buySetup)} · 反抽确认位 ${fmtPrice(r.buyReversal)}</div>` : ''}</div>`;
 }

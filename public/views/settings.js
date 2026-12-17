@@ -18,11 +18,17 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
       </div>
       <div class="actions">
         <span id="settings-dirty-tag" class="dirty-tag" hidden>有未保存更改</span>
-        <button class="primary" id="btn-save-settings">保存全部设置</button>
+        <button class="primary" id="btn-save-settings" type="submit" form="settings-form">保存全部设置</button>
       </div>
     </div>
 
-    <form id="settings-form" class="settings-grid">
+    <div class="filter-bar" role="group" aria-label="设置分类">
+      <button type="button" class="seg-btn" data-settings-tab="general">常规与交易</button>
+      <button type="button" class="seg-btn" data-settings-tab="messages">消息与推送</button>
+      <button type="button" class="seg-btn" data-settings-tab="sources">AI 与数据源</button>
+    </div>
+    <form id="settings-form" novalidate>
+      <div data-settings-group="general" class="settings-grid">
       <section class="section">
         <div class="section-header"><h2>扫描与行情设置</h2></div>
         <div class="section-body field-grid">
@@ -94,6 +100,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
         </div>
       </section>
 
+      </div><div data-settings-group="messages" class="settings-grid" hidden>
       <section class="section col-span-all">
         <div class="section-header">
           <div>
@@ -185,7 +192,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
           <div class="field-grid">
             <label class="check full"><input name="smtp.enabled" type="checkbox" ${s.smtp.enabled ? 'checked' : ''}> 启用邮件自动通知</label>
             <label>SMTP 服务器<input name="smtp.host" value="${esc(s.smtp.host)}"></label>
-            <label>端口<input name="smtp.port" type="number" value="${s.smtp.port}"></label>
+            <label>端口<input name="smtp.port" type="number" min="1" max="65535" value="${s.smtp.port}"></label>
             <label class="check full"><input name="smtp.secure" type="checkbox" ${s.smtp.secure ? 'checked' : ''}> 使用 SSL/TLS 加密连接（465 端口勾选）</label>
             <label>发件邮箱账号<input name="smtp.user" value="${esc(s.smtp.user)}" placeholder="you@qq.com"></label>
             <label>发件人名称或地址<input name="smtp.from" value="${esc(s.smtp.from)}"></label>
@@ -195,6 +202,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
         </div>
       </section>
 
+      </div><div data-settings-group="sources" class="settings-grid" hidden>
       <section class="section">
         <div class="section-header"><h2>AI 接口与信号复核</h2></div>
         <div class="section-body field-grid">
@@ -254,7 +262,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
           <label class="check full"><input name="dailyReview.autoPush" type="checkbox" ${dr.autoPush !== false ? 'checked' : ''}> 复盘完毕后自动向已启用通道推送简报与归档路径</label>
         </div>
       </section>
-    </form>
+    </div></form>
   `;
 
   const form = document.getElementById('settings-form');
@@ -360,8 +368,23 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   form.addEventListener('change', markDirty);
 
   const saveBtn = document.getElementById('btn-save-settings');
-  saveBtn.onclick = async () => {
-    if (!form.reportValidity()) return;
+  const tabs = workspace.querySelectorAll('[data-settings-tab]');
+  function selectGroup(key) {
+    state.settingsGroup = key;
+    tabs.forEach(tab => {
+      tab.classList.toggle('active', tab.dataset.settingsTab === key);
+      tab.setAttribute('aria-pressed', String(tab.dataset.settingsTab === key));
+    });
+    form.querySelectorAll('[data-settings-group]').forEach(group => { group.hidden = group.dataset.settingsGroup !== key; });
+  }
+  tabs.forEach(tab => { tab.onclick = () => selectGroup(tab.dataset.settingsTab); });
+  selectGroup(state.settingsGroup || 'general');
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (saveBtn.disabled) return;
+    const invalid = form.querySelector('input:invalid,select:invalid,textarea:invalid');
+    if (invalid) selectGroup(invalid.closest('[data-settings-group]').dataset.settingsGroup);
+    if (!form.reportValidity()) { invalid?.focus(); return; }
     const submittedRevision = state.settingsEditRevision;
     const ok = await runAction('saveSettings', collectSettings(), '系统设置已保存', { button: saveBtn, busyText: '保存中…' });
     if (ok && form.isConnected && submittedRevision === state.settingsEditRevision) {

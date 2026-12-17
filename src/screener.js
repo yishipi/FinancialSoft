@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ScreenerBoards } from './market/screenerBoards.js';
 import { AppError, busyError, decimal, integer } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
@@ -71,6 +72,11 @@ export class ScreenerService {
       useHithink: Boolean(cfg && client && client.throttledUntil <= now && !this.isLiveScanBusy()) };
   }
 
+  /** 对浏览器仅暴露可比较的上下文，不包含配置或密钥。 */
+  contextVersion(stamp = this.#context().stamp) {
+    return createHash('sha256').update(stamp).digest('base64url');
+  }
+
   async run(route, input) {
     const { force, ...params } = paramsFor(route, input);
     const ctx = this.#context();
@@ -90,6 +96,7 @@ export class ScreenerService {
       if (current.stamp !== ctx.stamp || !currentQuotes(quotes, current)) {
         throw busyError('行情时段或基准已变化，请重新筛选', 'screener_changed');
       }
+      result.screenerContextVersion = this.contextVersion(ctx.stamp);
       result.requiredDate = ctx.requiredDate;
       result.capturedAt = new Date(ctx.now).toISOString();
       result.partialBudgetExceeded = signal.aborted;
