@@ -273,7 +273,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       if (root === results && tab === 'sectors') updateSort(data.rankingMode === 'pct_only');
       const criteria = route === 'uptrend' ? `市值 ≥ ${params.minMarketCapYi} 亿 · 成交额 ≥ ${params.minAmountYi} 亿 · 乖离 ≤ ${params.maxBias20Pct}% · ${params.limit} 条${params.onlyBollV2 ? ' · 仅共振' : ''}`
         : route === 'sectors' ? [...form.querySelectorAll('select')].map(s => s.selectedOptions[0]?.textContent).join(' · ') : params.code;
-      root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data);
+      root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data, { reusable });
       const table = root.querySelector('.table-scroll');
       if (table) {
         table.scrollLeft = entry.left;
@@ -323,8 +323,11 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       const sort = draft.source === 'hithink' ? 'pctChange' : draft.sort || 'strength';
       const params = { type: draft.type, source: draft.source, sort };
       const parentKey = JSON.stringify(['sectors', params]);
-      const activeBoard = state.screenBoard?.parent === parentKey ? state.screenBoard.params : null;
-      return load(results, 'sectors', params, data => boardList(data, activeBoard), force);
+      if (force) state.screenBoard = null;
+      return load(results, 'sectors', params, (data, { reusable } = {}) => {
+        const activeBoard = reusable && state.screenBoard?.parent === parentKey ? state.screenBoard.params : null;
+        return boardList(data, activeBoard);
+      }, force);
     }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
     return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 }, trendResult, force);

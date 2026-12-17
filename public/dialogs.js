@@ -569,7 +569,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   }
 
   /** 成交表单只在打开时固定交易日和持仓版本，后续健康轮询不得替用户跨日改账。 */
-  function openTradeDialog(item, quote, expectedTradeDate) {
+  function openTradeDialog(item, quote, expectedTradeDate, defaultOperation = 'add') {
     const shares = item.holdingShares;
     const f = editorForm.elements;
     editorTitle.textContent = `记一笔 · ${item.name}`;
@@ -612,7 +612,12 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       preview();
     };
     editorFields.querySelector('[data-correct]').onclick = () => openPositionDialog(item, 'holding', null, { correct: true });
-    preview();
+    if (['reduce', 'close'].includes(defaultOperation)) {
+      f.operation.value = defaultOperation;
+      f.operation.onchange();
+    } else {
+      preview();
+    }
     state.dialogSubmit = async () => {
       const operation = f.operation.value;
       await api.updatePosition({ id: item.id, decisionRevision: item.decisionRevision, expectedTradeDate, operation,
@@ -625,10 +630,10 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   }
 
   /** 首次建仓、当日成交和账本校正分别处理。 */
-  function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false, serverDate = state.data.serverDate } = {}) {
+  function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false, serverDate = state.data.serverDate, defaultOperation = 'add' } = {}) {
     closeDetail();
     if (!focusBasis && !correct && item.positionStatus === 'holding' && targetStatus === 'holding' &&
-        state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote, serverDate);
+        state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote, serverDate, defaultOperation);
     const latestPrice = quote?.price;
     const isBuy = targetStatus === 'holding';
     const firstPosition = isBuy && canOpenInitialPosition(item);

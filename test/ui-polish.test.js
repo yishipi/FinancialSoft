@@ -51,13 +51,38 @@ test('renderPriceSafetyRuler 与 renderHoldingDefense 纯渲染及零内联样�
   });
   assert.match(breachHtml, /低于防线 3\.26%/);
 
-  // 暂停/待初始化防线不参与安全垫徽章计算，但仍有成本/目标锚点时仍可绘制价格刻度
+  // 暂停/待初始化防线不参与安全垫徽章计算，也不得回退到未核验的 chandelierStop
   const pausedStopHtml = renderPriceSafetyRuler(baseItem, {
     price: 11,
-    levels: { effectiveDefense: { ...baseSig.levels.effectiveDefense, status: 'paused', active: false } }
+    levels: {
+      effectiveDefense: { ...baseSig.levels.effectiveDefense, status: 'paused', active: false },
+      chandelierStop: { status: 'paused_review', stopEffectivePrice: 9.8 }
+    }
   });
   assert.match(pausedStopHtml, /class="price-ruler-svg"/);
   assert.doesNotMatch(pausedStopHtml, /安全垫|防线/);
+
+  // 主防线暂停但次要即时防线 effectiveDefense.immediate 有效时，应采用该即时防线
+  const immediateFallbackHtml = renderPriceSafetyRuler(baseItem, {
+    price: 11,
+    levels: {
+      effectiveDefense: {
+        type: 'chandelier',
+        status: 'paused',
+        active: false,
+        price: null,
+        immediate: { type: 'manual_stop', label: '手设止损', price: 9.9, status: 'active', active: true }
+      }
+    }
+  });
+  assert.match(immediateFallbackHtml, /安全垫 \+10\.00%/);
+
+  // 仅当无 effectiveDefense 且 chandelierProtection.status === 'active' 时才回退 chandelierStop
+  const legacyChandelierHtml = renderPriceSafetyRuler(
+    { ...baseItem, chandelierProtection: { status: 'active' } },
+    { price: 11, levels: { chandelierStop: { status: 'active', stopEffectivePrice: 9.9 } } }
+  );
+  assert.match(legacyChandelierHtml, /安全垫 \+10\.00%/);
 
   // 空仓、估值待确认或锚点不足 2 个时不渲染
   assert.equal(renderPriceSafetyRuler({ ...baseItem, positionStatus: 'flat' }, baseSig), '');
@@ -285,7 +310,16 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
   page.setDefaultTimeout(12000);
   const errors = [];
+  let screenerCtx = '';
   page.on('pageerror', e => errors.push(e.message));
+  page.on('response', async res => {
+    if (res.url().includes('/api/state') && res.ok()) {
+      try {
+        const json = await res.json();
+        if (json.screenerContextVersion) screenerCtx = json.screenerContextVersion;
+      } catch {}
+    }
+  });
   await page.addInitScript(() => {
     window.__cspViolations = [];
     window.addEventListener('securitypolicyviolation', e => {
@@ -306,11 +340,13 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   assert.equal(await p1Trade.innerText(), '记一笔');
   assert.equal(await p3Trade.innerText(), '我买了');
 
-  // 点击 P1 快捷记一笔 -> 打开普通表单模态框（非抽屉），关闭后再验证普通 disabled 与 aria-busy 光标差异
+  // 点击 P1 快捷记一笔 -> 打开普通表单模态框（非抽屉），默认预选「部分减仓」而非加仓买入
   await p1Trade.click();
   await page.locator('#editor').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#editor.stock-drawer').count(), 0);
   assert.match(await page.locator('#editor-title').innerText(), /记一笔 · 贵州茅台/);
+  assert.equal(await page.locator('#editor select[name="operation"]').inputValue(), 'reduce');
+  await page.locator('#editor [data-reduce]').waitFor({ state: 'visible' });
   await page.locator('#editor .cancel').click();
   await page.locator('#editor').waitFor({ state: 'hidden' });
 
@@ -335,9 +371,28 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   assert.equal(await page.locator('tr[data-row-detail]').count(), 2);
 
   const searchBox = page.locator('#watch-search-input');
-  await searchBox.fill('300750');
+  // 模拟中文拼音 IME 组词：compositionstart/input(isComposing) 期间不销毁输入框也不打断组词，compositionend 保留末尾空格并过滤
+  await searchBox.focus();
+  await page.evaluate(() => {
+    const el = document.getElementById('watch-search-input');
+    window.__searchNode = el;
+    el.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+    el.value = 'n';
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'n' }));
+  });
+  assert.equal(await page.locator('tr[data-row-detail]').count(), 2, 'IME 组词中不应提前过滤');
+  assert.equal(await page.evaluate(() => document.getElementById('watch-search-input') === window.__searchNode), true);
+  await page.evaluate(() => {
+    const el = document.getElementById('watch-search-input');
+    el.value = '宁德 ';
+    el.dispatchEvent(new CompositionEvent('compositionend', { data: '宁德 ' }));
+  });
   assert.equal(await page.locator('tr[data-row-detail]').count(), 1);
   assert.match(await page.locator('tr[data-row-detail]').innerText(), /宁德时代/);
+  assert.equal(await searchBox.inputValue(), '宁德 ', '不应吞掉输入中的空格');
+  assert.equal(await page.evaluate(() => document.getElementById('watch-search-input') === window.__searchNode), true);
+  await searchBox.fill('300750');
+  assert.equal(await page.locator('tr[data-row-detail]').count(), 1);
   await searchBox.fill('');
   assert.equal(await page.locator('tr[data-row-detail]').count(), 2);
 
@@ -369,13 +424,80 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   await page.reload();
   await page.locator('#dashboard-todos').waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  // 验证深色模式下语义徽章、HMM 状态框和子页签 hover 变量未被高权重规则覆盖成平灰/白底白字
+  const darkPalette = await page.evaluate(() => {
+    const probe = document.createElement('div');
+    probe.innerHTML = `<span class="badge buy">买</span><span class="badge sell">卖</span>
+      <span class="badge warn">警</span><span class="badge strong_buy">强买</span><span class="badge strong_sell">强卖</span>
+      <div class="regime-box trend_up">涨</div>`;
+    document.body.append(probe);
+    const bg = sel => getComputedStyle(probe.querySelector(sel)).backgroundColor;
+    const result = {
+      buy: bg('.badge.buy'),
+      sell: bg('.badge.sell'),
+      warn: bg('.badge.warn'),
+      strongBuy: bg('.badge.strong_buy'),
+      strongSell: bg('.badge.strong_sell'),
+      regimeUp: bg('.regime-box.trend_up'),
+      subtabHover: getComputedStyle(document.documentElement).getPropertyValue('--subtab-hover').trim()
+    };
+    probe.remove();
+    return result;
+  });
+  assert.equal(darkPalette.buy, 'rgb(54, 23, 29)', '深色买点徽章应保留红底语义');
+  assert.equal(darkPalette.sell, 'rgb(16, 49, 40)', '深色卖点徽章应保留绿底语义');
+  assert.equal(darkPalette.warn, 'rgb(56, 39, 13)', '深色预警徽章应保留琥珀语义');
+  assert.equal(darkPalette.strongBuy, 'rgb(185, 28, 28)', '深色强买徽章应高对比深红底');
+  assert.equal(darkPalette.strongSell, 'rgb(4, 120, 87)', '深色强卖徽章应高对比深绿底');
+  assert.equal(darkPalette.regimeUp, 'rgb(54, 23, 29)', '深色 HMM 上涨框不应被压成中性灰');
+  assert.equal(darkPalette.subtabHover, '#24324b', '深色子页签悬停背景应为深蓝灰');
 
-  // 4. 选股中心宽屏左右分栏与主升浪高频勾选外提
+  // 4. 选股中心宽屏左右分栏、强制刷新清除旧选中高亮与主升浪高频勾选外提
+  await page.route('**/api/screener/sectors*', async route => {
+    await route.fulfill({
+      json: {
+        source: 'eastmoney',
+        rankingMode: 'composite_4factor',
+        capturedAt: new Date().toISOString(),
+        validUntil: new Date(Date.now() + 60000).toISOString(),
+        screenerContextVersion: screenerCtx,
+        items: [
+          { code: 'BK1001', source: 'eastmoney', name: '半导体', drilldownSupported: true, strengthScore: 82.5, pctChange: 3.12, upRatio: 78, mainNetInflow: 1.2e9, leaderName: '北方华创' }
+        ]
+      }
+    });
+  });
+  await page.route('**/api/screener/sector-stocks*', async route => {
+    await route.fulfill({
+      json: {
+        source: 'eastmoney',
+        capturedAt: new Date().toISOString(),
+        validUntil: new Date(Date.now() + 60000).toISOString(),
+        screenerContextVersion: screenerCtx,
+        pioneerLeader: { name: '北方华创', pctChange: 5.2 },
+        coreLeader: { name: '中芯国际', pctChange: 3.4 },
+        items: [
+          { code: '002371', name: '北方华创', industry: '半导体', price: 320.5, pctChange: 5.2, amount: 2.8e9, ret60d: 25.1, mainNetInflow: 3.1e8 }
+        ]
+      }
+    });
+  });
   await page.locator('nav [data-view=screener]').click();
   await page.locator('.screen-layout.screen-split').waitFor();
-  assert.equal(await page.locator('#screen-detail').textContent(), '');
   const splitCols = await page.evaluate(() => getComputedStyle(document.querySelector('.screen-layout.screen-split')).gridTemplateColumns.split(' ').length);
   assert.equal(splitCols, 2);
+  await page.locator('[data-board="BK1001"]').waitFor();
+  assert.equal(await page.locator('#screen-detail').textContent(), '');
+  await page.locator('[data-board="BK1001"]').click();
+  await page.locator('#screen-detail').getByText('北方华创').first().waitFor();
+  assert.equal(await page.locator('#screen-results tr.row-selected').count(), 1);
+  // 点击「刷新板块」强制刷新后，右侧详情清空，左侧不应残留旧的选中高亮
+  await page.locator('#screen-form button').click();
+  await page.locator('[data-board="BK1001"]').waitFor();
+  assert.equal(await page.locator('#screen-detail').textContent(), '');
+  assert.equal(await page.locator('#screen-results tr.row-selected').count(), 0);
+  await page.unroute('**/api/screener/sectors*');
+  await page.unroute('**/api/screener/sector-stocks*');
 
   await page.locator('[data-screen-tab=uptrend]').click();
   await page.locator('#screen-form input[name="onlyBollV2"]').waitFor({ state: 'visible' });

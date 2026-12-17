@@ -488,10 +488,12 @@ export function renderPriceSafetyRuler(item, sig) {
   if (item?.positionStatus !== 'holding' || item.valuationBasisPending || !(Number.isFinite(sig?.price) && sig.price > 0)) return '';
   const def = sig.levels?.effectiveDefense;
   const usableRule = rule => rule && rule.type !== 'reference_only' && rule.status !== 'paused' && rule.status !== 'pending' && Number.isFinite(rule.price) && rule.price > 0;
-  const stopRule = usableRule(def) ? def : usableRule(def?.close) ? def.close : null;
-  const chandelierOk = item.chandelierProtection?.status !== 'unavailable' && item.chandelierProtection?.status !== 'pending_init';
-  const fallbackStop = chandelierOk && Number.isFinite(sig.levels?.chandelierStop?.stopEffectivePrice) && sig.levels.chandelierStop.stopEffectivePrice > 0
-    ? sig.levels.chandelierStop.stopEffectivePrice : null;
+  const stopRule = usableRule(def) ? def : usableRule(def?.close) ? def.close : usableRule(def?.immediate) ? def.immediate : null;
+  const chandelierStop = sig.levels?.chandelierStop;
+  const chandelierOk = !def && item.chandelierProtection?.status === 'active' &&
+    !['needs_review', 'paused_review', 'unavailable', 'pending_init'].includes(chandelierStop?.status);
+  const fallbackStop = chandelierOk && Number.isFinite(chandelierStop?.stopEffectivePrice) && chandelierStop.stopEffectivePrice > 0
+    ? chandelierStop.stopEffectivePrice : null;
   const stop = stopRule ? stopRule.price : fallbackStop;
   const cost = Number.isFinite(item.costPrice) && item.costPrice > 0 ? item.costPrice : null;
   const target = Number.isFinite(item.targetSellPrice) && item.targetSellPrice > 0 ? item.targetSellPrice

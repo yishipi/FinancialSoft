@@ -553,8 +553,16 @@ function applyDynamicStyles() {
 
 function render({ refreshSettings = false } = {}) {
   if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
+  if (state.imeComposing && renderedView === state.view && document.activeElement?.id === 'watch-search-input' &&
+      !state.sessionExpired && !state.refreshingView) {
+    state.deferredRender = true;
+    return;
+  }
+  state.deferredRender = false;
   screenGeneration++;
   state.screenPending?.controller.abort();
+  const activeSearch = renderedView === state.view && document.activeElement?.id === 'watch-search-input'
+    ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
   const tableOffsets = renderedView === state.view
     ? [...workspace.querySelectorAll('.table-scroll')].map(table => table.scrollLeft) : [];
   const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;
@@ -594,6 +602,15 @@ function render({ refreshSettings = false } = {}) {
     if (target) {
       showFloatingTip(target);
       pinnedTip = true;
+    }
+  }
+  if (activeSearch) {
+    const searchEl = document.getElementById('watch-search-input');
+    if (searchEl) {
+      searchEl.focus({ preventScroll: true });
+      if (activeSearch.start != null && activeSearch.end != null) {
+        searchEl.setSelectionRange(activeSearch.start, activeSearch.end);
+      }
     }
   }
 }
@@ -712,6 +729,8 @@ function navigate(view) {
     if (!confirm('系统设置尚未保存，确认离开并放弃未保存的修改？')) return;
     state.settingsDirty = false;
   }
+  state.imeComposing = false;
+  state.deferredRender = false;
   saveBacktestDraft();
   if (view !== 'backtest') {
     state.pendingAutoBacktest = false;

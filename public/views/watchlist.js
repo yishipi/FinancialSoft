@@ -28,8 +28,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   const verified = summarizePortfolio(watchlist, liveSignal);
   const filter = state[filterKey] || 'all';
   const sort = state[sortKey] || 'default';
-  const searchQuery = String(state[searchKey] || '').trim();
-  const searchNeedle = searchQuery.toLowerCase();
+  const searchRaw = String(state[searchKey] ?? '');
 
   const enriched = watchlist.map(item => {
     const paused = pauseReason(item);
@@ -44,41 +43,42 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
     return { item, paused, sig, quote, weightInfo, profitPct, quickAction, hasIssue };
   });
 
-  const filtered = enriched.filter(row => {
-    if (searchNeedle && !`${row.item.name} ${row.item.code} ${row.item.market}${row.item.code}`.toLowerCase().includes(searchNeedle)) {
-      return false;
-    }
-    if (filter === 'buy') return ['buy', 'strong_buy'].includes(row.sig?.action);
-    if (filter === 'holding') return row.item.positionStatus === 'holding';
-    if (filter === 'sold_watch') return row.item.positionStatus === 'sold_watch';
-    if (filter === 'issue') return row.hasIssue;
-    return true;
-  });
-
-  const visible = sort === 'default' ? filtered : filtered.slice().sort((a, b) => {
-    const val = row => {
-      if (sort === 'pctChange') return row.quote?.pctChange;
-      if (sort === 'profitPct') return row.profitPct;
-      if (sort === 'marketValue') return row.weightInfo?.marketValue;
-      return 0;
-    };
-    const av = val(a), bv = val(b);
-    if (!Number.isFinite(av)) return Number.isFinite(bv) ? 1 : 0;
-    return Number.isFinite(bv) ? bv - av : -1;
-  });
+  const buildVisible = raw => {
+    const needle = String(raw || '').trim().toLowerCase();
+    const filtered = enriched.filter(row => {
+      if (needle && !`${row.item.name} ${row.item.code} ${row.item.market}${row.item.code}`.toLowerCase().includes(needle)) {
+        return false;
+      }
+      if (filter === 'buy') return ['buy', 'strong_buy'].includes(row.sig?.action);
+      if (filter === 'holding') return row.item.positionStatus === 'holding';
+      if (filter === 'sold_watch') return row.item.positionStatus === 'sold_watch';
+      if (filter === 'issue') return row.hasIssue;
+      return true;
+    });
+    return sort === 'default' ? filtered : filtered.slice().sort((a, b) => {
+      const val = row => {
+        if (sort === 'pctChange') return row.quote?.pctChange;
+        if (sort === 'profitPct') return row.profitPct;
+        if (sort === 'marketValue') return row.weightInfo?.marketValue;
+        return 0;
+      };
+      const av = val(a), bv = val(b);
+      if (!Number.isFinite(av)) return Number.isFinite(bv) ? 1 : 0;
+      return Number.isFinite(bv) ? bv - av : -1;
+    });
+  };
 
   const issueCount = enriched.filter(r => r.hasIssue).length;
   const holdingCount = enriched.filter(r => r.item.positionStatus === 'holding').length;
   const soldCount = enriched.filter(r => r.item.positionStatus === 'sold_watch').length;
 
-  const sold = visible.filter(r => r.item.positionStatus === 'sold_watch');
-  const table = visible => `
+  const table = rows => `
     <section class="section">
       <div class="table-scroll">
         <table class="compact-ledger">
           <thead><tr><th>标的与策略</th><th>${positions ? '仓位与风险' : '实时价格'}</th><th>建议与依据</th><th>操作</th></tr></thead>
           <tbody>
-            ${visible.length ? visible.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction, hasIssue }) => {
+            ${rows.length ? rows.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction, hasIssue }) => {
               const currentPosition = sig?.levels;
               const peak = item.peakNeedsReview ? null : currentPosition?.peakPrice ?? item.peakPrice;
               const buyLabel = item.positionStatus === 'holding' ? (state.data.capabilities?.positionTrades ? '更新持仓 / 记一笔' : '更新持仓')
@@ -213,7 +213,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         ].map(([k, label]) => `<button type="button" class="seg-btn ${filter === k ? 'active' : ''}" data-watch-filter="${k}">${label}</button>`).join('')}
       </div>
       <div class="actions">
-        <input type="search" id="watch-search-input" class="search-input" placeholder="搜名称 / 代码…" aria-label="按名称或代码筛选" value="${esc(searchQuery)}">
+        <input type="search" id="watch-search-input" class="search-input" placeholder="搜名称 / 代码…" aria-label="按名称或代码筛选" value="${esc(searchRaw)}">
         <label class="hint">排序：
           <select id="watch-sort-select" class="inline-select" aria-label="自选排序">
             <option value="default" ${sort === 'default' ? 'selected' : ''}>默认顺序</option>
@@ -225,36 +225,155 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
       </div>
     </div>
 
-    ${filter === 'sold_watch' ? (sold.length ? '' : '<p class="empty">暂无待接回标的。</p>') : table(visible.filter(r => r.item.positionStatus !== 'sold_watch'))}
-    ${sold.length ? `<details class="section section-body" ${filter === 'sold_watch' ? 'open' : 'data-detail-id="sold-positions"'}>
-      <summary>已清仓 · 待接回 (${sold.length})</summary>${table(sold)}
-    </details>` : ''}
+    <div id="ledger-tables-root"></div>
   `;
 
-  workspace.querySelectorAll('[data-detail-watch]').forEach(btn => {
-    btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.detailWatch));
-  });
-  workspace.querySelectorAll('tr[data-row-detail]').forEach(row => {
-    row.onclick = event => {
-      if (event.target.closest('button, a, input, select, summary, details, label, option')) return;
-      if (window.getSelection?.()?.toString()) return;
-      openDetail(watchlist.find(w => w.id === row.dataset.rowDetail));
-    };
-  });
+  const renderTablesMarkup = raw => {
+    const rows = buildVisible(raw);
+    const sold = rows.filter(r => r.item.positionStatus === 'sold_watch');
+    return `${filter === 'sold_watch' ? (sold.length ? '' : '<p class="empty">暂无待接回标的。</p>') : table(rows.filter(r => r.item.positionStatus !== 'sold_watch'))}
+      ${sold.length ? `<details class="section section-body" ${filter === 'sold_watch' ? 'open' : 'data-detail-id="sold-positions"'}>
+        <summary>已清仓 · 待接回 (${sold.length})</summary>${table(sold)}
+      </details>` : ''}`;
+  };
+
+  const tablesRoot = document.getElementById('ledger-tables-root');
+  const bindTableEvents = root => {
+    root.querySelectorAll('[data-detail-watch]').forEach(btn => {
+      btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.detailWatch));
+    });
+    root.querySelectorAll('tr[data-row-detail]').forEach(row => {
+      row.onclick = event => {
+        if (event.target.closest('button, a, input, select, summary, details, label, option')) return;
+        if (window.getSelection?.()?.toString()) return;
+        openDetail(watchlist.find(w => w.id === row.dataset.rowDetail));
+      };
+    });
+    bindStrategyMigrationActions(root, watchlist, { openBacktest, runAction });
+    root.querySelectorAll('[data-quick-fix]').forEach(btn => {
+      btn.onclick = () => {
+        const item = watchlist.find(w => w.id === btn.dataset.fixWatch);
+        if (!item) return;
+        runPauseQuickAction(btn.dataset.quickFix, item, btn, { openPositionDialog, openBacktest, promptMarketVerification, runAction });
+      };
+    });
+    root.querySelectorAll('[data-quick-strategy]').forEach(sel => {
+      sel.onchange = async () => {
+        const item = watchlist.find(w => w.id === sel.dataset.quickStrategy);
+        if (!item) return;
+        const nextStrat = sel.value;
+        const saved = await runAction('bindWatchStrategy', {
+          id: item.id,
+          decisionRevision: item.decisionRevision,
+          strategy: nextStrat
+        }, `已将 ${item.name} 实盘策略切换为「${strategyLabel(nextStrat)}」`, { button: sel, busyText: null });
+        if (!saved && sel.isConnected) sel.value = item.preferredStrategy || 'auto';
+      };
+    });
+    root.querySelectorAll('[data-scan-one]').forEach(btn => {
+      btn.onclick = () => runAction('scanTarget', { id: btn.dataset.scanOne }, '单标扫盘完成', { button: btn, busyText: '扫盘中…' });
+    });
+    root.querySelectorAll('[data-bt-one]').forEach(btn => {
+      btn.onclick = () => {
+        const item = watchlist.find(w => w.id === btn.dataset.btOne);
+        if (item) openBacktest(item);
+      };
+    });
+    root.querySelectorAll('[data-mark-buy]').forEach(btn => {
+      btn.onclick = () => {
+        const item = watchlist.find(w => w.id === btn.dataset.markBuy);
+        if (item) openPositionDialog(item, 'holding', positionQuote(item));
+      };
+    });
+    root.querySelectorAll('[data-correct-watch]').forEach(btn => {
+      btn.onclick = () => openPositionDialog(watchlist.find(w => w.id === btn.dataset.correctWatch), 'holding', null, { correct: true });
+    });
+    root.querySelectorAll('[data-mark-sell]').forEach(btn => {
+      btn.onclick = () => {
+        const item = watchlist.find(w => w.id === btn.dataset.markSell);
+        if (item) openPositionDialog(item, 'sold_watch', positionQuote(item));
+      };
+    });
+    root.querySelectorAll('[data-mark-flat]').forEach(btn => {
+      const item = watchlist.find(w => w.id === btn.dataset.markFlat);
+      btn.onclick = async () => {
+        if (confirm(`确认将 ${item.name} 重置为空仓观察状态？此操作会清空当前持仓股数、成本与保护线状态。`)) {
+          const saved = await runAction('updatePosition', {
+            id: item.id, decisionRevision: item.decisionRevision, positionStatus: 'flat'
+          }, '已重置为空仓观察状态', { button: btn });
+          if (saved && state.view === 'positions') {
+            state.watchFilter = 'all';
+            navigate('watchlist');
+          }
+        }
+      };
+    });
+    root.querySelectorAll('[data-review]').forEach(btn => {
+      btn.onclick = () => runAction('reviewSignal', { id: btn.dataset.review }, 'AI 二次复核完成', { button: btn, busyText: '复核中…' });
+    });
+    root.querySelectorAll('[data-email]').forEach(btn => {
+      btn.onclick = () => runAction('pushSignal', { id: btn.dataset.email }, '信号已推送至已启用通道', { button: btn, busyText: '推送中…' });
+    });
+    root.querySelectorAll('[data-edit-watch]').forEach(btn => {
+      btn.onclick = () => openWatchDialog(watchlist.find(w => w.id === btn.dataset.editWatch));
+    });
+    root.querySelectorAll('[data-del-watch]').forEach(btn => {
+      const item = watchlist.find(w => w.id === btn.dataset.delWatch);
+      btn.onclick = () => {
+        if (confirm('确认移除该自选标的？')) {
+          runAction('deleteWatchItem', { id: item.id, decisionRevision: item.decisionRevision }, '已删除自选标的', { button: btn, busyText: '删除中…' });
+        }
+      };
+    });
+  };
+  const updateTables = (preserveOpen = true) => {
+    const openIds = preserveOpen
+      ? new Set([...tablesRoot.querySelectorAll('details[data-detail-id][open]')].map(el => el.dataset.detailId))
+      : null;
+    tablesRoot.innerHTML = renderTablesMarkup(state[searchKey]);
+    if (openIds?.size) {
+      tablesRoot.querySelectorAll('details[data-detail-id]').forEach(el => {
+        if (openIds.has(el.dataset.detailId)) el.open = true;
+      });
+    }
+    bindTableEvents(tablesRoot);
+  };
+  updateTables(false);
+
   const searchInput = document.getElementById('watch-search-input');
   if (searchInput) {
-    searchInput.oninput = () => {
-      const pos = searchInput.selectionStart;
+    let composing = false;
+    searchInput.addEventListener('compositionstart', () => {
+      composing = true;
+      state.imeComposing = true;
+    });
+    searchInput.addEventListener('compositionend', () => {
+      composing = false;
+      state.imeComposing = false;
       state[searchKey] = searchInput.value;
-      render();
-      const nextInput = document.getElementById('watch-search-input');
-      if (nextInput) {
-        nextInput.focus();
-        if (pos != null) nextInput.setSelectionRange(pos, pos);
+      if (state.deferredRender) {
+        state.deferredRender = false;
+        render();
+      } else {
+        updateTables();
       }
+    });
+    searchInput.addEventListener('blur', () => {
+      if (composing || state.imeComposing) {
+        composing = false;
+        state.imeComposing = false;
+        if (state.deferredRender) {
+          state.deferredRender = false;
+          render();
+        }
+      }
+    });
+    searchInput.oninput = event => {
+      state[searchKey] = searchInput.value;
+      if (composing || event.isComposing) return;
+      updateTables();
     };
   }
-  bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   document.getElementById('btn-add-watch').onclick = () => openWatchDialog(null, positions);
   const scanAllBtn = document.getElementById('btn-scan-all');
   scanAllBtn.onclick = () => runAction('scanNow', {}, '全量扫盘完成', { button: scanAllBtn, busyText: '扫盘中…' });
@@ -266,82 +385,4 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   if (sortSel) {
     sortSel.onchange = () => { state[sortKey] = sortSel.value; render(); };
   }
-
-  workspace.querySelectorAll('[data-quick-fix]').forEach(btn => {
-    btn.onclick = () => {
-      const item = watchlist.find(w => w.id === btn.dataset.fixWatch);
-      if (!item) return;
-      runPauseQuickAction(btn.dataset.quickFix, item, btn, { openPositionDialog, openBacktest, promptMarketVerification, runAction });
-    };
-  });
-
-  workspace.querySelectorAll('[data-quick-strategy]').forEach(sel => {
-    sel.onchange = async () => {
-      const item = watchlist.find(w => w.id === sel.dataset.quickStrategy);
-      if (!item) return;
-      const nextStrat = sel.value;
-      const saved = await runAction('bindWatchStrategy', {
-        id: item.id,
-        decisionRevision: item.decisionRevision,
-        strategy: nextStrat
-      }, `已将 ${item.name} 实盘策略切换为「${strategyLabel(nextStrat)}」`, { button: sel, busyText: null });
-      if (!saved && sel.isConnected) sel.value = item.preferredStrategy || 'auto';
-    };
-  });
-
-  workspace.querySelectorAll('[data-scan-one]').forEach(btn => {
-    btn.onclick = () => runAction('scanTarget', { id: btn.dataset.scanOne }, '单标扫盘完成', { button: btn, busyText: '扫盘中…' });
-  });
-  workspace.querySelectorAll('[data-bt-one]').forEach(btn => {
-    btn.onclick = () => {
-      const item = watchlist.find(w => w.id === btn.dataset.btOne);
-      if (item) openBacktest(item);
-    };
-  });
-  workspace.querySelectorAll('[data-mark-buy]').forEach(btn => {
-    btn.onclick = () => {
-      const item = watchlist.find(w => w.id === btn.dataset.markBuy);
-      if (item) openPositionDialog(item, 'holding', positionQuote(item));
-    };
-  });
-  workspace.querySelectorAll('[data-correct-watch]').forEach(btn => {
-    btn.onclick = () => openPositionDialog(watchlist.find(w => w.id === btn.dataset.correctWatch), 'holding', null, { correct: true });
-  });
-  workspace.querySelectorAll('[data-mark-sell]').forEach(btn => {
-    btn.onclick = () => {
-      const item = watchlist.find(w => w.id === btn.dataset.markSell);
-      if (item) openPositionDialog(item, 'sold_watch', positionQuote(item));
-    };
-  });
-  workspace.querySelectorAll('[data-mark-flat]').forEach(btn => {
-    const item = watchlist.find(w => w.id === btn.dataset.markFlat);
-    btn.onclick = async () => {
-      if (confirm(`确认将 ${item.name} 重置为空仓观察状态？此操作会清空当前持仓股数、成本与保护线状态。`)) {
-        const saved = await runAction('updatePosition', {
-          id: item.id, decisionRevision: item.decisionRevision, positionStatus: 'flat'
-        }, '已重置为空仓观察状态', { button: btn });
-        if (saved && state.view === 'positions') {
-          state.watchFilter = 'all';
-          navigate('watchlist');
-        }
-      }
-    };
-  });
-  workspace.querySelectorAll('[data-review]').forEach(btn => {
-    btn.onclick = () => runAction('reviewSignal', { id: btn.dataset.review }, 'AI 二次复核完成', { button: btn, busyText: '复核中…' });
-  });
-  workspace.querySelectorAll('[data-email]').forEach(btn => {
-    btn.onclick = () => runAction('pushSignal', { id: btn.dataset.email }, '信号已推送至已启用通道', { button: btn, busyText: '推送中…' });
-  });
-  workspace.querySelectorAll('[data-edit-watch]').forEach(btn => {
-    btn.onclick = () => openWatchDialog(watchlist.find(w => w.id === btn.dataset.editWatch));
-  });
-  workspace.querySelectorAll('[data-del-watch]').forEach(btn => {
-    const item = watchlist.find(w => w.id === btn.dataset.delWatch);
-    btn.onclick = () => {
-      if (confirm('确认移除该自选标的？')) {
-        runAction('deleteWatchItem', { id: item.id, decisionRevision: item.decisionRevision }, '已删除自选标的', { button: btn, busyText: '删除中…' });
-      }
-    };
-  });
 }

@@ -30,7 +30,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
     </div>
     <div class="actions">
       ${quickAction ? `<button type="button" class="mini-btn" data-dash-fix="${esc(quickAction.type)}" data-dash-watch="${esc(item.id)}">${esc(quickAction.label)}</button>` : ''}
-      ${todo && (priority === 'P1' || priority === 'P3') ? `<button type="button" class="small primary" data-dash-trade="${esc(item.id)}" ${offline ? 'disabled' : ''}>${priority === 'P1' ? (positionTrades ? '记一笔' : '更新持仓') : '我买了'}</button>` : ''}
+      ${todo && (priority === 'P1' || priority === 'P3') ? `<button type="button" class="small primary" data-dash-trade="${esc(item.id)}" data-dash-priority="${esc(priority)}" ${offline ? 'disabled' : ''}>${priority === 'P1' ? (positionTrades ? '记一笔' : '标记卖出') : '我买了'}</button>` : ''}
       <button type="button" class="small" data-dash-bt="${esc(item.id)}">回测</button>
     </div>
   </div>`;
@@ -342,7 +342,18 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
   workspace.querySelectorAll('[data-dash-trade]').forEach(btn => {
     btn.onclick = () => {
       const row = targetSignals.find(r => r.item.id === btn.dataset.dashTrade);
-      if (row) openPositionDialog(row.item, 'holding', marketPause ? null : row.sig);
+      if (!row) return;
+      const quote = marketPause ? null : row.sig;
+      if (btn.dataset.dashPriority === 'P1') {
+        if (state.data.capabilities?.positionTrades) {
+          const defaultOperation = row.sig?.levels?.decisionBasis === 'chandelier_exit' || row.sig?.action === 'strong_sell' ? 'close' : 'reduce';
+          openPositionDialog(row.item, 'holding', quote, { defaultOperation });
+        } else {
+          openPositionDialog(row.item, 'sold_watch', quote);
+        }
+        return;
+      }
+      openPositionDialog(row.item, 'holding', quote);
     };
   });
   workspace.querySelectorAll('[data-dash-bt]').forEach(btn => {
