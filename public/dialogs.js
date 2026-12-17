@@ -1,12 +1,13 @@
 import { mountBacktestKlineChart } from './components/klineChart.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
-import { canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, watchSignalPauseReason } from './views/shared.js';
+import { canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
 export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
   let positionPrefill = null;
   let detail = null;
   const save = editorForm?.querySelector('[type="submit"]');
+  const cancel = editorForm?.querySelector('.cancel');
 
   const currentStudyId = () => state.data?.capabilities?.autoBacktest && detail?.item.id;
 
@@ -17,6 +18,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     clearTimeout(detail.timer);
     detail = null;
     save.hidden = false;
+    if (cancel) cancel.textContent = '取消';
     editor.classList.remove('stock-drawer');
   }
 
@@ -61,6 +63,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>`;
     mountIntraday(view);
     save.hidden = true;
+    if (cancel) cancel.textContent = '关闭';
     editorFields.querySelector('[data-full-backtest]').onclick = () => {
       editor.close();
       openBacktest(item, { autoRun: false });
@@ -68,7 +71,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     showDialog();
     if (currentStudyId() && !state.offline) {
       // 打开即用原 ID 重验，避免在两次全页轮询之间展示失效的本地成绩。
-      editorFields.querySelector('[data-live]').textContent = '正在核验最新持仓和体检依据…';
+      editorFields.querySelector('[data-live]').innerHTML = `<p class="muted">正在核验最新持仓和体检依据…</p>
+        <div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>`;
       editorFields.querySelector('[data-run-study]').disabled = true;
       editorFields.querySelector('[data-full-backtest]').disabled = true;
       void refreshDialogHealth();
@@ -240,19 +244,38 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const pause = watchSignalPauseReason(current, raw, { scanner: health.scanner });
     const sig = pause ? null : currentWatchSignal(current, raw);
     const held = current.positionStatus === 'holding';
-    const pnl = held && !current.valuationBasisPending && current.costPrice > 0 && current.holdingShares && sig
-      ? fmtSignedYuan((sig.price - current.costPrice) * current.holdingShares) : '';
-    root.innerHTML = `${view.disabled ? '<p class="badge warn">已停用监控 · 可核对账本和查看回测，自动体检与策略绑定已暂停</p>' : ''}
-      <h3>${sig ? fmtPrice(sig.price) + ' · ' + fmtPct(sig.pctChange) : esc(pause || '待扫描')} ${pnl}</h3>
-      ${held ? `<p>账本持有 ${esc(current.holdingShares ?? '未登记')} 股 · 成本 ${fmtPrice(current.costPrice)}</p>` : ''}
+    const pnlYuan = held && !current.valuationBasisPending && current.costPrice > 0 && current.holdingShares && sig
+      ? (sig.price - current.costPrice) * current.holdingShares : null;
+    const pnlPct = held && !current.valuationBasisPending && current.costPrice > 0 && sig
+      ? ((sig.price - current.costPrice) / current.costPrice) * 100 : null;
+    const pnlCls = pnlPct == null ? '' : pnlPct > 0 ? 'up' : pnlPct < 0 ? 'down' : '';
+    const pctCls = sig?.pctChange > 0 ? 'up' : sig?.pctChange < 0 ? 'down' : '';
+    root.innerHTML = `${view.disabled ? '<p class="badge warn mb-8">已停用监控 · 可核对账本和查看回测，自动体检与策略绑定已暂停</p>' : ''}
+      <div class="drawer-hero">
+        <div class="drawer-hero-price">
+          <strong class="drawer-price ${pctCls}">${sig ? fmtPrice(sig.price) : esc(pause || '待扫描')}</strong>
+          ${sig ? `<span class="drawer-pct ${pctCls}">${fmtPct(sig.pctChange)}</span>` : ''}
+          ${sig ? `<span class="badge ${esc(sig.action)}">${esc(sig.actionLabel)}</span>` : ''}
+        </div>
+        <div class="drawer-hero-actions">
+          <button type="button" class="primary small" data-entry>${held ? '更新持仓 / 记一笔' : '我买了'}</button>
+        </div>
+      </div>
+      ${held ? `<div class="drawer-kv">
+        <span>账本持有 <strong>${esc(current.holdingShares ?? '未登记')} 股</strong></span>
+        <span>成本 <strong>${fmtPrice(current.costPrice)}</strong></span>
+        ${pnlPct != null ? `<span class="${pnlCls}">浮盈 <strong>${fmtPct(pnlPct)}${pnlYuan != null ? ' · ' + fmtSignedYuan(pnlYuan) : ''}</strong></span>` : ''}
+      </div>` : ''}
+      ${held ? renderPriceSafetyRuler(current, sig) : ''}
       ${renderHoldingDefense(current, sig, {})}
       ${held ? renderIntradayObservation(current.intradayT0 ?? sig?.intradayT0) : ''}
-      <p>买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>
-      ${sig ? `<strong>${esc(sig.actionLabel)}</strong> ${esc(sig.levels.positionAdvice || sig.levels.reentryHint?.reason || '')}
-        <ul>${[...sig.reasons, ...sig.risks].map(r => `<li>${esc(r)}</li>`).join('')}</ul>
-        ${sig.llmReview ? `<p>AI 复核 · ${esc(sig.llmReview.summary)} ${esc(sig.llmReview.caution)}</p>` : ''}` : ''}
-      <p class="hint">${esc(sig?.levels.announcementTitles?.join(' · ') || '暂无可核验公告')}</p>
-      <button type="button" data-entry>${held ? '更新持仓 / 记一笔' : '我买了'}</button>`;
+      <div class="drawer-card mt-8">
+        <p class="hint">买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>
+        ${sig ? `<p class="mt-4"><strong>${esc(sig.actionLabel)}</strong> ${esc(sig.levels.positionAdvice || sig.levels.reentryHint?.reason || '')}</p>
+          ${sig.reasons?.length || sig.risks?.length ? `<ul class="reason-list">${[...sig.reasons, ...sig.risks].map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
+          ${sig.llmReview ? `<div class="llm-card"><strong>AI 复核</strong> · ${esc(sig.llmReview.summary)} <span class="hint">${esc(sig.llmReview.caution)}</span></div>` : ''}` : ''}
+        <p class="hint mt-6">${esc(sig?.levels.announcementTitles?.join(' · ') || '暂无可核验公告')}</p>
+      </div>`;
     root.querySelector('[data-entry]').onclick = () => {
       closeDetail();
       openPositionDialog(current, 'holding', sig, { serverDate: health.serverDate });
@@ -321,6 +344,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     if (view.running || view.blocked || view.binding) return;
     const resultBox = editorFields.querySelector('[data-study-run]');
     button.disabled = view.running = true;
+    button.setAttribute('aria-busy', 'true');
     view.chart?.destroy();
     editorFields.querySelector('[data-study-chart]').hidden = true;
     view.revoked = false;
@@ -363,13 +387,14 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (view === detail) resultBox.textContent = error.message;
     } finally {
       view.running = false;
+      button.removeAttribute('aria-busy');
       if (view === detail) button.disabled = view.blocked;
     }
   }
 
   const showDialog = () => {
     editorForm.querySelector('[type="submit"]').disabled = false;
-    editor.showModal();
+    if (!editor.open) editor.showModal();
   };
 
   /** 刷新保护线和自动预填行情，保留用户手动填写的成交价。 */
@@ -413,6 +438,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     };
   }
   function openWatchDialog(item = null, addHolding = false) {
+    closeDetail();
     const native = state.data.marketGateway?.mode === 'native';
     const required = ['enabled', 'preferredStrategy', 'benchmarkCode', 'targetBuyPrice', 'targetSellPrice',
       'stopLossPrice', 'note', 'decisionRevision', 'positionStatus'];
@@ -600,6 +626,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
 
   /** 首次建仓、当日成交和账本校正分别处理。 */
   function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false, serverDate = state.data.serverDate } = {}) {
+    closeDetail();
     if (!focusBasis && !correct && item.positionStatus === 'holding' && targetStatus === 'holding' &&
         state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote, serverDate);
     const latestPrice = quote?.price;
@@ -713,6 +740,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   }
 
   function openPlanDialog(plan = null) {
+    closeDetail();
     editorTitle.textContent = plan ? `编辑计划 · ${plan.label}` : '新增定时汇总邮件计划';
     editorError.hidden = true;
     editorFields.innerHTML = `

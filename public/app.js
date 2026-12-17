@@ -25,6 +25,37 @@ const editorTitle = document.getElementById('editor-title');
 const editorFields = document.getElementById('editor-fields');
 const editorError = document.getElementById('editor-error');
 const offlineStatus = document.getElementById('offline-status');
+const scanPulse = document.getElementById('scan-pulse');
+
+const THEME_STORAGE_KEY = 'finsoft.theme';
+function initTheme() {
+  const media = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+  let preference = 'system';
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (['light', 'dark', 'system'].includes(saved)) preference = saved;
+  } catch { /* 禁用本地存储时跟随系统 */ }
+  const buttons = document.querySelectorAll('[data-theme-mode]');
+  const apply = (mode, persist = false) => {
+    preference = ['light', 'dark', 'system'].includes(mode) ? mode : 'system';
+    if (persist) {
+      try { localStorage.setItem(THEME_STORAGE_KEY, preference); } catch {}
+    }
+    const resolved = preference === 'system' ? (media?.matches ? 'dark' : 'light') : preference;
+    const changed = document.documentElement.dataset.theme !== resolved;
+    document.documentElement.dataset.theme = resolved;
+    buttons.forEach(btn => {
+      const active = btn.dataset.themeMode === preference;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    if (changed) globalThis.dispatchEvent?.(new CustomEvent('finsoft:themechange', { detail: { theme: resolved } }));
+  };
+  buttons.forEach(btn => { btn.onclick = () => apply(btn.dataset.themeMode, true); });
+  media?.addEventListener?.('change', () => { if (preference === 'system') apply('system'); });
+  apply(preference);
+}
+initTheme();
 
 const state = {
   view: 'dashboard',
@@ -158,9 +189,16 @@ function updateConnectionText(data) {
   const sc = data.scanner;
   const gwMode = data.marketGateway?.mode;
   const modeTag = gwMode === 'simple' ? ' · 极简直连' : gwMode === 'gateway' ? ' · 纯网关' : gwMode === 'hybrid' ? ' · 混合网关' : '';
+  connection.classList.toggle('scanning', Boolean(sc.scanning));
   connectionText.textContent = sc.scanning
     ? `正在扫描行情…${modeTag}`
     : `${sc.enabled ? '自动扫描已开启' : '自动扫描已暂停'} · ${sc.session.label}${modeTag}`;
+  if (scanPulse) {
+    scanPulse.hidden = false;
+    scanPulse.textContent = sc.scanning
+      ? '本轮行情采集中…'
+      : sc.lastScanAt ? `上次扫盘 ${fmtTime(sc.lastScanAt)}` : '尚未完成首次扫盘';
+  }
 }
 
 const isBacktestView = view => view === 'backtest' || view === 'matrix';
@@ -386,7 +424,8 @@ function noteConnectionFailure(error) {
   ++backtestVersionSequence;
   state.offline = true;
   if (error.status === 401) state.sessionExpired = true;
-  connection.classList.remove('online');
+  connection.classList.remove('online', 'scanning');
+  if (scanPulse) scanPulse.hidden = true;
   connectionText.textContent = state.sessionExpired ? '控制台授权已失效'
     : error.code === 'invalid_config_file' ? error.message : '未连接本机服务';
   updateNavBadges(null);
@@ -534,7 +573,8 @@ function render({ refreshSettings = false } = {}) {
   if (state.refreshingView) {
     renderedView = null;
     workspace.setAttribute('aria-busy', 'true');
-    workspace.innerHTML = '<p class="muted">正在核验最新行情…</p>';
+    workspace.innerHTML = `<div class="section section-body loading-panel"><p class="muted">正在核验最新行情…</p>
+      <div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div>`;
     return;
   }
   if (!state.data) return;
@@ -571,8 +611,9 @@ function applyPendingControl(action, initial = null) {
   if (!control || action.controls.has(control)) return;
   for (const previous of action.controls.keys()) if (!previous.isConnected) action.controls.delete(previous);
   const text = control.tagName === 'BUTTON' ? control.textContent : null;
-  action.controls.set(control, { disabled: control.disabled, text });
+  action.controls.set(control, { disabled: control.disabled, text, ariaBusy: control.getAttribute('aria-busy') });
   control.disabled = true;
+  control.setAttribute('aria-busy', 'true');
   if (text !== null && action.busyText) control.textContent = action.busyText;
 }
 
@@ -610,6 +651,8 @@ async function runAction(operation, body, okMsg, { refreshAfter = true, button =
     for (const [control, prior] of action.controls) {
       if (!control.isConnected) continue;
       control.disabled = prior.disabled;
+      if (prior.ariaBusy == null) control.removeAttribute('aria-busy');
+      else control.setAttribute('aria-busy', prior.ariaBusy);
       if (prior.text !== null) control.textContent = prior.text;
     }
   }
@@ -716,6 +759,7 @@ editorForm.onsubmit = async event => {
   editorError.hidden = true;
   const submit = document.getElementById('editor-submit');
   submit.disabled = true;
+  submit.setAttribute('aria-busy', 'true');
   try {
     if (dialogs.hasAutomaticPositionPrice() && !await refreshDialogHealth()) return;
     if (!submitDialog || !stillActive() || !editorForm.reportValidity()) return;
@@ -734,7 +778,10 @@ editorForm.onsubmit = async event => {
     editorError.hidden = false;
     if (err.code === 'watch_revision_changed') await refresh(true);
   } finally {
-    if (stillActive() || !editor.open) submit.disabled = false;
+    if (stillActive() || !editor.open) {
+      submit.disabled = false;
+      submit.removeAttribute('aria-busy');
+    }
   }
 };
 
@@ -800,7 +847,8 @@ function startStatePolling() {
   } catch (error) {
     state.sessionExpired = true;
     state.offline = true;
-    connection.classList.remove('online');
+    connection.classList.remove('online', 'scanning');
+  if (scanPulse) scanPulse.hidden = true;
     connectionText.textContent = '控制台未授权';
     workspace.setAttribute('aria-busy', 'false');
     workspace.innerHTML = `<div class="section"><div class="section-body"><h2>控制台未授权</h2><p class="muted mt-8">${esc(error.message)}</p></div></div>`;

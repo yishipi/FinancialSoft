@@ -159,7 +159,11 @@ export function renderHoldingDefense(item, sig, options) {
         active: rule.requiresCloseConfirm ? '收盘确认' : '', paused: '已暂停', pending: '等待初始化' }[rule.status];
       const distance = rule.distancePct;
       const gap = !rule.active || distance == null ? '' : distance < 0 ? `已低于 ${-distance}%` : distance === 0 ? '已到线' : `距离 ${distance}%`;
-      return `<div class="hint">${esc(rule.label)} ${fmtPrice(rule.price)} · ${esc([status, gap, rule.pauseReason].filter(Boolean).join(' · '))}</div>`;
+      const tone = rule.status === 'triggered' || rule.status === 'intraday_breached' || (rule.active && distance != null && distance <= 0)
+        ? 'defense-hit'
+        : rule.active && distance != null && distance <= 3 ? 'defense-near'
+        : rule.status === 'paused' || rule.status === 'locked' ? 'defense-paused' : '';
+      return `<div class="hint defense-line ${tone}">${esc(rule.label)} ${fmtPrice(rule.price)} · ${esc([status, gap, rule.pauseReason].filter(Boolean).join(' · '))}</div>`;
     };
     const secondary = primary.close ?? primary.immediate;
     return describe(primary) + (secondary ? describe(secondary) : '');
@@ -477,6 +481,73 @@ export function renderSafeMarkdown(markdown = '') {
     out.push(`<p>${para.join('<br>')}</p>`);
   }
   return out.join('');
+}
+
+/** 纯 SVG 持仓价位安全垫标尺（零内联 style，严格满足 CSP）。 */
+export function renderPriceSafetyRuler(item, sig) {
+  if (item?.positionStatus !== 'holding' || item.valuationBasisPending || !(Number.isFinite(sig?.price) && sig.price > 0)) return '';
+  const def = sig.levels?.effectiveDefense;
+  const usableRule = rule => rule && rule.type !== 'reference_only' && rule.status !== 'paused' && rule.status !== 'pending' && Number.isFinite(rule.price) && rule.price > 0;
+  const stopRule = usableRule(def) ? def : usableRule(def?.close) ? def.close : null;
+  const chandelierOk = item.chandelierProtection?.status !== 'unavailable' && item.chandelierProtection?.status !== 'pending_init';
+  const fallbackStop = chandelierOk && Number.isFinite(sig.levels?.chandelierStop?.stopEffectivePrice) && sig.levels.chandelierStop.stopEffectivePrice > 0
+    ? sig.levels.chandelierStop.stopEffectivePrice : null;
+  const stop = stopRule ? stopRule.price : fallbackStop;
+  const cost = Number.isFinite(item.costPrice) && item.costPrice > 0 ? item.costPrice : null;
+  const target = Number.isFinite(item.targetSellPrice) && item.targetSellPrice > 0 ? item.targetSellPrice
+    : (Number.isFinite(sig.levels?.suggestedTakeProfit) && sig.levels.suggestedTakeProfit > 0 ? sig.levels.suggestedTakeProfit : null);
+  const now = sig.price;
+  const anchors = [
+    stop && { key: 'stop', label: '防线', value: stop, cls: 'ruler-stop' },
+    cost && { key: 'cost', label: '成本', value: cost, cls: 'ruler-cost' },
+    { key: 'now', label: '现价', value: now, cls: 'ruler-now' },
+    target && { key: 'target', label: '目标', value: target, cls: 'ruler-target' }
+  ].filter(Boolean);
+  if (anchors.length < 2) return '';
+  const values = anchors.map(a => a.value);
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const span = Math.max(maxVal - minVal, now * 0.04);
+  const lo = minVal - span * 0.12;
+  const hi = maxVal + span * 0.12;
+  const toX = v => +(24 + ((v - lo) / (hi - lo)) * 372).toFixed(1);
+  const nowX = toX(now);
+  const stopX = stop ? toX(stop) : null;
+  const cushionPct = stop ? +(((now - stop) / now) * 100).toFixed(2) : null;
+  const cushionBadge = cushionPct == null ? ''
+    : cushionPct < 0 ? `<span class="badge error">低于防线 ${Math.abs(cushionPct).toFixed(2)}%</span>`
+    : cushionPct === 0 ? '<span class="badge error">已触及防线</span>'
+    : cushionPct <= 3 ? `<span class="badge warn">安全垫 ${cushionPct.toFixed(2)}%</span>`
+    : `<span class="badge ok">安全垫 +${cushionPct.toFixed(2)}%</span>`;
+  const placed = anchors.map(a => ({ ...a, x: toX(a.value) })).sort((a, b) => a.x - b.x);
+  let lastTopX = -100;
+  let lastBotX = -100;
+  const marks = placed.map(a => {
+    const preferTop = a.key === 'now' || a.key === 'target';
+    let top = preferTop;
+    if (top && a.x - lastTopX < 54 && a.x - lastBotX >= 54) top = false;
+    else if (!top && a.x - lastBotX < 54 && a.x - lastTopX >= 54) top = true;
+    if (top) lastTopX = a.x; else lastBotX = a.x;
+    const textY = top ? 14 : 49;
+    const r = a.key === 'now' ? 5 : 3.5;
+    return `<g class="${a.cls}">
+      <line class="ruler-tick" x1="${a.x}" y1="${top ? 18 : 28}" x2="${a.x}" y2="${top ? 28 : 38}"></line>
+      <circle class="ruler-dot" cx="${a.x}" cy="28" r="${r}"></circle>
+      <text class="ruler-label" x="${a.x}" y="${textY}" text-anchor="middle">${esc(a.label)}</text>
+    </g>`;
+  }).join('');
+  const cushionLine = stopX != null
+    ? `<line class="${now > stop ? 'ruler-cushion-safe' : 'ruler-cushion-breach'}" x1="${Math.min(stopX, nowX)}" y1="28" x2="${Math.max(stopX, nowX)}" y2="28"></line>`
+    : '';
+  const summary = anchors.map(a => `${a.label} ${fmtPrice(a.value)}`).join(' · ');
+  return `<div class="price-ruler">
+    <div class="price-ruler-head"><span class="hint">${esc(summary)}</span>${cushionBadge}</div>
+    <svg class="price-ruler-svg" viewBox="0 0 420 56" role="img" aria-label="持仓价位标尺：${esc(summary)}">
+      <line class="ruler-rail" x1="24" y1="28" x2="396" y2="28"></line>
+      ${cushionLine}
+      ${marks}
+    </svg>
+  </div>`;
 }
 
 /** 服务端负责交易资格，页面只呈现已核验观察条件。 */

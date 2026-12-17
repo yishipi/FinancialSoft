@@ -15,6 +15,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   const watchlist = allItems.filter(item => (item.positionStatus !== 'flat') === positions);
   const filterKey = positions ? 'positionsFilter' : 'watchFilter';
   const sortKey = positions ? 'positionsSort' : 'watchSort';
+  const searchKey = positions ? 'positionsSearch' : 'watchSearch';
   const options = { scanner, offline: state.offline };
   const hasPush = enabledChannels.length > 0;
   const pauseReason = item => watchSignalPauseReason(item, latestSignals[item.secid], { scanner, offline: state.offline });
@@ -27,6 +28,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   const verified = summarizePortfolio(watchlist, liveSignal);
   const filter = state[filterKey] || 'all';
   const sort = state[sortKey] || 'default';
+  const searchQuery = String(state[searchKey] || '').trim();
+  const searchNeedle = searchQuery.toLowerCase();
 
   const enriched = watchlist.map(item => {
     const paused = pauseReason(item);
@@ -42,6 +45,9 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   });
 
   const filtered = enriched.filter(row => {
+    if (searchNeedle && !`${row.item.name} ${row.item.code} ${row.item.market}${row.item.code}`.toLowerCase().includes(searchNeedle)) {
+      return false;
+    }
     if (filter === 'buy') return ['buy', 'strong_buy'].includes(row.sig?.action);
     if (filter === 'holding') return row.item.positionStatus === 'holding';
     if (filter === 'sold_watch') return row.item.positionStatus === 'sold_watch';
@@ -72,7 +78,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         <table class="compact-ledger">
           <thead><tr><th>标的与策略</th><th>${positions ? '仓位与风险' : '实时价格'}</th><th>建议与依据</th><th>操作</th></tr></thead>
           <tbody>
-            ${visible.length ? visible.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction }) => {
+            ${visible.length ? visible.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction, hasIssue }) => {
               const currentPosition = sig?.levels;
               const peak = item.peakNeedsReview ? null : currentPosition?.peakPrice ?? item.peakPrice;
               const buyLabel = item.positionStatus === 'holding' ? (state.data.capabilities?.positionTrades ? '更新持仓 / 记一笔' : '更新持仓')
@@ -80,13 +86,21 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
               const study = !state.offline && state.data.autoBacktests?.[item.secid];
               const active = study?.strategies?.find(s => s.strategyId === study.activeStrategy);
               const curStrat = item.preferredStrategy || 'auto';
+              const defStatus = currentPosition?.effectiveDefense?.status;
+              const rowTone = item.positionStatus === 'holding' && (defStatus === 'triggered' || currentPosition?.effectiveDefense?.close?.status === 'triggered')
+                ? 'row-risk-hit'
+                : item.positionStatus === 'holding' && ['sell', 'strong_sell'].includes(sig?.action) ? 'row-risk-sell'
+                : hasIssue ? 'row-risk-warn'
+                : item.positionStatus !== 'holding' && ['buy', 'strong_buy'].includes(sig?.action) ? 'row-risk-buy' : '';
               return `
-                <tr>
+                <tr class="ledger-row ${rowTone}" data-row-detail="${esc(item.id)}">
                   <td>
-                    <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
-                    ${state.data.capabilities?.coreIntradayT0 && item.intradayT0?.effectivePolicy === 'core_t0' ? '<span class="badge">底仓T</span>' : ''}
+                    <div class="ledger-title-line">
+                      <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
+                      ${state.data.capabilities?.coreIntradayT0 && item.intradayT0?.effectivePolicy === 'core_t0' ? '<span class="badge core-t0-badge">底仓T</span>' : ''}
+                    </div>
                     ${state.data.capabilities?.coreIntradayT0 && !state.offline && !paused && item.intradayT0Leg?.inTargetZone === true
-                      ? `<div class="hint">回接参考 · 估算净差 ${fmtPct(item.intradayT0Leg.netSpreadPct)}</div>` : ''}
+                      ? `<div class="hint t0-target-hint">回接参考 · 估算净差 ${fmtPct(item.intradayT0Leg.netSpreadPct)}</div>` : ''}
                     <span class="muted">${esc(item.market)}.${esc(item.code)} · ${esc(kindLabel(item.kind))}</span>
                     <div class="chip-row">
                       <span class="badge ${item.enabled ? 'ok' : ''}">${item.enabled ? '监控中' : '已停用'}</span>
@@ -99,20 +113,23 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                     ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}
                   </td>
-                  <td class="num">${positions ? `
-                    ${renderPositionBadge(item)}
-                    ${item.positionStatus === 'holding' ? `
-                      <div class="hint mt-4">${item.valuationBasisPending ? '原账本成本（待确认）' : '成本'}：${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</div>
-                      ${weightInfo ? `<div class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占已核验持仓市值 ${weightInfo.weightPct}%` : ''}</div>` : ''}
-                      <div class="hint">最高价：${fmtPrice(peak)}</div>
-                      ${renderHoldingDefense(item, sig, options)}` : ''}
-                    ${item.positionStatus === 'sold_watch' ? `
-                      <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>` : ''}
-                  ` : ''}
-                  <div class="num ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
-                    ${quote ? `<strong>${fmtPrice(quote.price)}</strong><br>${fmtPct(quote.pctChange)}${quote.unverified ? '<br><span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}
-                    ${profitPct != null ? `<br><small class="${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)} ${weightInfo && item.costPrice > 0 ? fmtSignedYuan((quote.price - item.costPrice) * item.holdingShares) : ''}</small>` : ''}
-                  </div>
+                  <td class="num">
+                    <div class="ledger-price-hero ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
+                      ${quote ? `<strong class="hero-price">${fmtPrice(quote.price)}</strong><span class="hero-pct">${fmtPct(quote.pctChange)}</span>${quote.unverified ? '<span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}
+                    </div>
+                    ${profitPct != null ? `<div class="ledger-pnl ${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)}${weightInfo && item.costPrice > 0 ? ' · ' + fmtSignedYuan((quote.price - item.costPrice) * item.holdingShares) : ''}</div>` : ''}
+                    ${positions ? `
+                      <div class="chip-row mt-4">${renderPositionBadge(item)}</div>
+                      ${item.positionStatus === 'holding' ? `
+                        <div class="ledger-kv mt-4">
+                          <span class="hint">${item.valuationBasisPending ? '原成本(待确认)' : '成本'} ${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</span>
+                          ${weightInfo ? `<span class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占已核验持仓市值 ${weightInfo.weightPct}%` : ''}</span>` : ''}
+                          <span class="hint">最高 ${fmtPrice(peak)}</span>
+                        </div>
+                        ${renderHoldingDefense(item, sig, options)}` : ''}
+                      ${item.positionStatus === 'sold_watch' ? `
+                        <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>` : ''}
+                    ` : ''}
                   </td>
                   <td>
                     ${sig ? `<span class="badge ${sig.action}">${esc(sig.actionLabel)}</span><div class="hint mt-4">${esc(decisionReason(sig))}</div>`
@@ -196,6 +213,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         ].map(([k, label]) => `<button type="button" class="seg-btn ${filter === k ? 'active' : ''}" data-watch-filter="${k}">${label}</button>`).join('')}
       </div>
       <div class="actions">
+        <input type="search" id="watch-search-input" class="search-input" placeholder="搜名称 / 代码…" aria-label="按名称或代码筛选" value="${esc(searchQuery)}">
         <label class="hint">排序：
           <select id="watch-sort-select" class="inline-select" aria-label="自选排序">
             <option value="default" ${sort === 'default' ? 'selected' : ''}>默认顺序</option>
@@ -216,6 +234,26 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   workspace.querySelectorAll('[data-detail-watch]').forEach(btn => {
     btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.detailWatch));
   });
+  workspace.querySelectorAll('tr[data-row-detail]').forEach(row => {
+    row.onclick = event => {
+      if (event.target.closest('button, a, input, select, summary, details, label, option')) return;
+      if (window.getSelection?.()?.toString()) return;
+      openDetail(watchlist.find(w => w.id === row.dataset.rowDetail));
+    };
+  });
+  const searchInput = document.getElementById('watch-search-input');
+  if (searchInput) {
+    searchInput.oninput = () => {
+      const pos = searchInput.selectionStart;
+      state[searchKey] = searchInput.value;
+      render();
+      const nextInput = document.getElementById('watch-search-input');
+      if (nextInput) {
+        nextInput.focus();
+        if (pos != null) nextInput.setSelectionRange(pos, pos);
+      }
+    };
+  }
   bindStrategyMigrationActions(workspace, watchlist, { openBacktest, runAction });
   document.getElementById('btn-add-watch').onclick = () => openWatchDialog(null, positions);
   const scanAllBtn = document.getElementById('btn-scan-all');

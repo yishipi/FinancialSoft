@@ -21,8 +21,16 @@
         <button data-view="backtest"><span aria-hidden="true">❖</span><span class="nav-label">回测与信号</span><span class="tab-label" aria-hidden="true">回测</span><span class="nav-badge" data-nav-badge="signals" hidden></span></button>
         <button data-view="settings"><span aria-hidden="true">⚙</span><span class="nav-label">系统设置</span><span class="tab-label" aria-hidden="true">设置</span><span class="nav-badge" data-nav-badge="sandboxes" hidden></span></button>
       </nav>
-      <div class="connection"><span class="dot"></span><span id="connection-text">正在连接本机服务</span></div>
-      <p id="offline-status" class="offline-status" role="status" hidden></p>
+      <div class="sidebar-footer">
+        <div class="theme-switch" role="group" aria-label="界面主题">
+          <button type="button" data-theme-mode="light" aria-pressed="false" title="浅色模式">浅色</button>
+          <button type="button" data-theme-mode="dark" aria-pressed="false" title="深色盯盘模式">深色</button>
+          <button type="button" data-theme-mode="system" aria-pressed="true" title="跟随系统主题">自动</button>
+        </div>
+        <div class="connection"><span class="dot"></span><span id="connection-text">正在连接本机服务</span></div>
+        <p id="scan-pulse" class="scan-pulse" hidden></p>
+        <p id="offline-status" class="offline-status" role="status" hidden></p>
+      </div>
     </aside>
     <main id="workspace" class="workspace" aria-busy="true">
       <h1>大盘与实时看板</h1>

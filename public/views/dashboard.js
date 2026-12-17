@@ -6,7 +6,7 @@ import {
 } from './shared.js';
 
 /** 待办保留处理入口，完整快照复用同一行并展开查看依据。 */
-function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNotices, quickAction }, { strategyLabel, offline }, todo) {
+function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNotices, quickAction }, { strategyLabel, offline, positionTrades }, todo) {
   const profit = item.positionStatus === 'holding' && !item.valuationBasisPending && item.costPrice > 0 && quote?.price > 0
     ? (quote.price / item.costPrice - 1) * 100 : null;
   const notices = secondaryNotices.filter(text => text !== paused);
@@ -30,6 +30,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
     </div>
     <div class="actions">
       ${quickAction ? `<button type="button" class="mini-btn" data-dash-fix="${esc(quickAction.type)}" data-dash-watch="${esc(item.id)}">${esc(quickAction.label)}</button>` : ''}
+      ${todo && (priority === 'P1' || priority === 'P3') ? `<button type="button" class="small primary" data-dash-trade="${esc(item.id)}" ${offline ? 'disabled' : ''}>${priority === 'P1' ? (positionTrades ? '记一笔' : '更新持仓') : '我买了'}</button>` : ''}
       <button type="button" class="small" data-dash-bt="${esc(item.id)}">回测</button>
     </div>
   </div>`;
@@ -48,7 +49,7 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
   const estimatedBreadth = !bothMarkets && breadth?.estimated === true && breadth.upRatio != null;
   const breadthStatus = breadth?.coverage?.sh ? '仅收到沪市家数' : breadth?.coverage?.sz ? '仅收到深市家数' : '等待沪深两市数据';
   const amountYi = payload?.totalAmount ? (payload.totalAmount / 1e8).toFixed(0) : '--';
-  const rowOptions = { strategyLabel, offline: state.offline };
+  const rowOptions = { strategyLabel, offline: state.offline, positionTrades: Boolean(state.data.capabilities?.positionTrades) };
   const { rows: targetSignals, todos, intradayT0, counts, total, status } = buildDashboardTodos(watchlist, latestSignals,
     { scanner, offline: state.offline, marketPause });
   const quotesById = new Map(targetSignals.map(({ item, quote }) => [item.id, quote]));
@@ -118,8 +119,7 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
         <p><strong>${marketPause ? '大盘判断已暂停' : mSig ? `大盘 ${esc(mSig.actionLabel)} · ${mSig.score} 分` : '等待大盘扫描'}</strong> · ${esc(scanner.session.label)}（${esc(scanner.session.time.label)}） · 最近扫描：${scanner.lastScanAt ? fmtTime(scanner.lastScanAt) : '尚未扫描'}</p>
       </div>
       <div class="actions">
-        <button class="primary" id="btn-scan-now" ${scanner.scanning ? 'disabled' : ''}>${scanner.scanning ? '扫盘中…' : '立即全量扫盘'}</button>
-        ${state.data.marketGateway?.mode !== 'native' ? '<button class="secondary" id="btn-go-screener">去选股中心</button>' : ''}
+        <button class="primary" id="btn-scan-now" ${scanner.scanning ? 'disabled aria-busy="true"' : ''}>${scanner.scanning ? '扫盘中…' : '立即全量扫盘'}</button>
         <button class="secondary" id="btn-toggle-scan">${scanner.enabled ? '暂停自动扫描' : '恢复自动扫描'}</button>
         <button class="secondary" id="btn-send-summary">推送即时简报</button>
         ${scanner.verificationRequired ? '<button class="secondary" id="btn-dash-verification">打开行情验证</button>' : ''}
@@ -179,12 +179,14 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
       </div>
     </dl>
 
-    <div class="index-grid">
+    <div class="index-grid index-ticker">
       ${indices.length ? indices.map(idx => `
         <div class="index-card">
           <div class="name">${esc(idx.name)} <span class="muted">${esc(idx.code)}</span></div>
-          <div class="price ${pctClass(idx.pctChange)}">${fmtPrice(idx.price)}</div>
-          <div class="chg ${pctClass(idx.pctChange)}">${fmtPct(idx.pctChange)} (${idx.change >= 0 ? '+' : ''}${fmtPrice(idx.change)})</div>
+          <div class="ticker-nums">
+            <span class="price ${pctClass(idx.pctChange)}">${fmtPrice(idx.price)}</span>
+            <span class="chg ${pctClass(idx.pctChange)}">${fmtPct(idx.pctChange)}</span>
+          </div>
         </div>`).join('') : `<div class="section col-span-all"><div class="empty">${marketPause
           ? '大盘行情已暂停' : '尚未抓取有效大盘指数，请点击右上角「立即全量扫盘」。'}</div></div>`}
     </div>
@@ -336,11 +338,13 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
     }
   };
   document.getElementById('btn-go-positions').onclick = () => navigate('positions');
-  document.getElementById('btn-go-screener')?.addEventListener('click', () => {
-    state.screenerTab = 'sectors';
-    navigate('screener');
-  });
   document.getElementById('btn-go-watch').onclick = () => navigate('watchlist');
+  workspace.querySelectorAll('[data-dash-trade]').forEach(btn => {
+    btn.onclick = () => {
+      const row = targetSignals.find(r => r.item.id === btn.dataset.dashTrade);
+      if (row) openPositionDialog(row.item, 'holding', marketPause ? null : row.sig);
+    };
+  });
   workspace.querySelectorAll('[data-dash-bt]').forEach(btn => {
     btn.onclick = () => {
       const item = watchlist.find(w => w.id === btn.dataset.dashBt);

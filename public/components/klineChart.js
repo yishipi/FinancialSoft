@@ -11,6 +11,28 @@ import {
 
 const activeDestroyers = new Set();
 
+function chartThemeOptions() {
+  const dark = globalThis.document?.documentElement?.dataset?.theme === 'dark';
+  const bg = dark ? '#111827' : '#ffffff';
+  const textColor = dark ? '#cbd5e1' : '#334155';
+  const gridColor = dark ? '#1e293b' : '#f1f5f9';
+  const borderColor = dark ? '#334155' : '#e2e8f0';
+  return {
+    layout: {
+      attributionLogo: false,
+      background: { type: ColorType.Solid, color: bg },
+      textColor,
+      fontSize: 12
+    },
+    grid: {
+      vertLines: { color: gridColor },
+      horzLines: { color: gridColor }
+    },
+    rightPriceScale: { borderColor },
+    timeScale: { borderColor, timeVisible: false }
+  };
+}
+
 /** 视图切换或重绘前销毁全部轻量图表实例与 ResizeObserver，避免残留 Canvas 内存泄漏。 */
 export function destroyActiveCharts() {
   for (const destroy of [...activeDestroyers]) {
@@ -67,8 +89,16 @@ function mountChart(stage, options, setup) {
     }
   };
   try {
-    chart = createChart(stage, options);
+    const themeOpts = chartThemeOptions();
+    chart = createChart(stage, { ...themeOpts, ...options, layout: { ...themeOpts.layout, ...options.layout },
+      grid: { ...themeOpts.grid, ...options.grid }, rightPriceScale: { ...themeOpts.rightPriceScale, ...options.rightPriceScale },
+      timeScale: { ...themeOpts.timeScale, ...options.timeScale } });
     const focusDate = setup(chart, cleanups);
+    const onThemeChange = () => {
+      if (!destroyed) chart.applyOptions(chartThemeOptions());
+    };
+    globalThis.addEventListener?.('finsoft:themechange', onThemeChange);
+    cleanups.push(() => globalThis.removeEventListener?.('finsoft:themechange', onThemeChange));
     if (typeof ResizeObserver === 'function') {
       const observer = new ResizeObserver(entries => {
         const width = entries[0]?.contentRect?.width;
@@ -108,19 +138,7 @@ export function mountBacktestKlineChart(container, { chartData, strategyResult }
   return mountChart(stageEl, {
     width: stageEl.clientWidth || 320,
     height: 360,
-    layout: {
-      attributionLogo: false,
-      background: { type: ColorType.Solid, color: '#ffffff' },
-      textColor: '#334155',
-      fontSize: 12
-    },
-    grid: {
-      vertLines: { color: '#f1f5f9' },
-      horzLines: { color: '#f1f5f9' }
-    },
-    crosshair: { mode: CrosshairMode.Normal },
-    rightPriceScale: { borderColor: '#e2e8f0' },
-    timeScale: { borderColor: '#e2e8f0', timeVisible: false }
+    crosshair: { mode: CrosshairMode.Normal }
   }, (chart, cleanups) => {
     const bars = chartData.bars;
     const barsByTime = new Map(bars.map(b => [b.time, b]));
@@ -263,19 +281,7 @@ export function mountEquityCompareChart(container, { seriesList = [], inSampleEn
   if (!stageEl) return null;
   return mountChart(stageEl, {
     width: stageEl.clientWidth || 320,
-    height: 280,
-    layout: {
-      attributionLogo: false,
-      background: { type: ColorType.Solid, color: '#ffffff' },
-      textColor: '#334155',
-      fontSize: 12
-    },
-    grid: {
-      vertLines: { color: '#f1f5f9' },
-      horzLines: { color: '#f1f5f9' }
-    },
-    rightPriceScale: { borderColor: '#e2e8f0' },
-    timeScale: { borderColor: '#e2e8f0', timeVisible: false }
+    height: 280
   }, (chart, cleanups) => {
     for (const item of seriesList) {
       if (!item?.data?.length) continue;

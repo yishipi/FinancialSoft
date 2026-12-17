@@ -16,9 +16,11 @@ function stocks(items, trend = false) {
       <td><strong>${esc(s.name)}</strong><div class="hint">${esc(s.code)} · ${esc(s.industry || '—')}</div></td>
       <td>${fmtPrice(s.price)}</td><td class="${pctClass(s.pctChange)}">${fmtPct(s.pctChange)}</td><td>${fmtMoney(s.amount)}</td>
       ${trend ? `<td><strong>${score(s.uptrendScore)}</strong> · ${stage[s.stageTag] || '待确认'}
+        <progress class="score-progress" value="${Math.max(0, Math.min(100, Math.round(s.uptrendScore || 0)))}" max="100" aria-hidden="true"></progress>
         <div class="hint">均线多头 · 趋势拟合 ${score(s.r2 * 100)}% · 量比 ${score(s.volRatio20)}</div></td>
         <td>${s.rs20Pct == null ? '未核验' : fmtPct(s.rs20Pct)} / ${percent(s.bias20Pct)}</td>
-        <td>${s.verified ? '双源核验 · ' + esc(s.bollV2Signal || '未共振') : s.status === 'budget_skipped' ? '超时未核验' : '缺独立来源'}</td>`
+        <td>${s.verified ? (s.bollV2Signal ? `<span class="badge buy">双源核验 · ${esc(s.bollV2Signal)}</span>` : '双源核验 · 未共振')
+          : s.status === 'budget_skipped' ? '<span class="badge warn">超时未核验</span>' : '<span class="badge">缺独立来源</span>'}</td>`
         : `<td>${fmtPct(s.ret60d)}</td><td>${fmtMoney(s.mainNetInflow)}</td>`}
       <td><div class="actions"><button class="small" data-pick-watch="${esc(s.code)}">加自选</button>
         <button class="small" data-preview="${esc(s.code)}">预览</button>
@@ -33,7 +35,7 @@ function coverage(data) {
   return missing.length ? ' · 东财缺少' + missing.join('、') : '';
 }
 
-function boardList(data) {
+function boardList(data, activeBoard = null) {
   const pctOnly = data.rankingMode === 'pct_only';
   let summary = `东财 · 涨幅榜与主力净流入榜并集 · 有效板块 ${data.items.length}${coverage(data)}`;
   if (pctOnly) summary = `同花顺板块 · 按涨幅排序（缺广度与主力净流入） · 有效快照 ${data.items.length}/${data.catalogCount}`;
@@ -41,11 +43,14 @@ function boardList(data) {
   return `<p class="hint">${summary} · 开始采集 ${fmtTime(data.capturedAt)}</p>
     <div class="table-scroll"><table><thead><tr><th>板块</th>${pctOnly ? '<th>涨跌幅</th><th>批次时间</th>'
       : '<th>强度</th><th>涨跌幅</th><th>上涨占比</th><th>主力净流入</th><th>领涨股</th>'}</tr></thead>
-    <tbody>${data.items.map(b => `<tr><td>${b.drilldownSupported ?
-      `<button class="small" data-board="${esc(b.code)}" data-board-source="${esc(b.source)}">${esc(b.name)}</button>` : esc(b.name)}</td>
+    <tbody>${data.items.map(b => {
+      const selected = activeBoard && activeBoard.code === b.code && activeBoard.source === b.source;
+      return `<tr class="${selected ? 'row-selected' : ''}"><td>${b.drilldownSupported ?
+        `<button class="small ${selected ? 'primary' : ''}" data-board="${esc(b.code)}" data-board-source="${esc(b.source)}">${esc(b.name)}</button>` : esc(b.name)}</td>
       ${pctOnly ? '' : `<td>${score(b.strengthScore)}</td>`}<td class="${pctClass(b.pctChange)}">${fmtPct(b.pctChange)}</td>
       ${pctOnly ? `<td>${fmtTime(b.batchObservedAt)}</td>` :
-        `<td>${percent(b.upRatio)}</td><td>${fmtMoney(b.mainNetInflow)}</td><td>${esc(b.leaderName || '—')}</td>`}</tr>`).join('')}</tbody></table></div>`;
+        `<td>${percent(b.upRatio)}</td><td>${fmtMoney(b.mainNetInflow)}</td><td>${esc(b.leaderName || '—')}</td>`}</tr>`;
+    }).join('')}</tbody></table></div>`;
 }
 
 /** 成分目录仅供查看。只有通过实时报价核验的股票才显示排名与操作。 */
@@ -140,11 +145,17 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         <label>排序 <select name="sort" class="inline-select">${options({ strength: '综合强度', pctChange: '涨幅', mainNetInflow: '主力净流入', upRatio: '上涨占比' }, draft.sort)}</select></label>
         <button class="primary">刷新板块</button></div>` :
         `<h2>强势股主升浪筛选（沪深 A 股榜单粗筛 + 日 K 精筛）</h2>
-        <details><summary>筛选条件</summary><div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
-          `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
+        <div class="actions mt-8">
+          <button class="primary">开始筛选</button>
           <label class="check"><input type="checkbox" name="onlyBollV2" ${draft.onlyBollV2 ? 'checked' : ''}>仅看布林 2.0 共振</label>
-          </div></details><button class="primary">开始筛选</button>`}</form>
-      <div id="screen-detail" aria-live="polite"></div><div id="screen-results" aria-live="polite"></div>
+        </div>
+        <details class="mt-8"><summary>筛选条件 <span class="hint" data-uptrend-summary>（市值≥${esc(draft.minMarketCapYi ?? 50)}亿 · 成交额≥${esc(draft.minAmountYi ?? 3)}亿 · 乖离≤${esc(draft.maxBias20Pct ?? 15)}% · ${esc(draft.limit ?? 20)}条）</span></summary><div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
+          `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
+          </div></details>`}</form>
+      <div class="screen-layout ${tab === 'sectors' ? 'screen-split' : ''}">
+        <div id="screen-results" aria-live="polite"></div>
+        <div id="screen-detail" aria-live="polite"></div>
+      </div>
     </section>`}`;
 
   const select = workspace.querySelector('#pick-strategy');
@@ -223,7 +234,8 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       root.textContent = '可先调整筛选条件，点击「开始筛选」后再采集。';
       return;
     }
-    root.textContent = '正在采集并核验…';
+    root.innerHTML = `<div class="loading-panel"><p class="muted">正在采集并核验…</p>
+      <div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div>`;
     try {
       let entry = cached;
       if (!reusable) {
@@ -274,7 +286,11 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       bindActions(root, data);
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
         if (expire(root)) return;
-        detail.scrollIntoView({ block: 'start' });
+        root.querySelectorAll('tr.row-selected').forEach(tr => tr.classList.remove('row-selected'));
+        root.querySelectorAll('[data-board].primary').forEach(b => b.classList.remove('primary'));
+        btn.closest('tr')?.classList.add('row-selected');
+        btn.classList.add('primary');
+        if (window.innerWidth < 1100) detail.scrollIntoView({ block: 'start' });
         const params = { code: btn.dataset.board, source: btn.dataset.boardSource };
         state.screenBoard = { parent: key, params, label: btn.textContent };
         void load(detail, 'detail', params, data => representatives(data, btn.textContent), true);
@@ -289,7 +305,13 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   }
   form.oninput = () => {
     Object.assign(draft, Object.fromEntries(new FormData(form)));
-    if (tab === 'uptrend') draft.onlyBollV2 = form.elements.onlyBollV2.checked;
+    if (tab === 'uptrend') {
+      draft.onlyBollV2 = form.elements.onlyBollV2.checked;
+      const summaryEl = form.querySelector('[data-uptrend-summary]');
+      if (summaryEl) {
+        summaryEl.textContent = `（市值≥${draft.minMarketCapYi || 50}亿 · 成交额≥${draft.minAmountYi || 3}亿 · 乖离≤${draft.maxBias20Pct || 15}% · ${draft.limit || 20}条）`;
+      }
+    }
   };
   function submit(force) {
     clearTimeout(debounce);
@@ -299,7 +321,10 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     detail.textContent = '';
     if (tab === 'sectors') {
       const sort = draft.source === 'hithink' ? 'pctChange' : draft.sort || 'strength';
-      return load(results, 'sectors', { type: draft.type, source: draft.source, sort }, boardList, force);
+      const params = { type: draft.type, source: draft.source, sort };
+      const parentKey = JSON.stringify(['sectors', params]);
+      const activeBoard = state.screenBoard?.parent === parentKey ? state.screenBoard.params : null;
+      return load(results, 'sectors', params, data => boardList(data, activeBoard), force);
     }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
     return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 }, trendResult, force);
