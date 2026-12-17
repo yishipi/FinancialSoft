@@ -579,6 +579,34 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 .detail-band:first-child { padding-top: 2px; }
 .detail-band h3 { margin: 0 0 8px; }
 .detail-band p { margin: 6px 0; }
+
+#quick-chart { display:flex; gap:6px; margin:0 0 18px; }
+#quick-chart input { min-width:0; flex:1; padding:7px 10px; }
+#quick-chart button { padding:6px 10px; }
+#editor.stock-drawer.drawer-wide { width:min(1180px, 96vw); }
+.market-tabs, .market-tools, .market-periods { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.market-tabs { border-bottom:1px solid var(--border); padding-bottom:10px; }
+.market-tabs button, .market-periods button { color:var(--muted); border:1px solid transparent; background:transparent; padding:6px 9px; }
+.market-tabs button[aria-pressed="true"], .market-periods button[aria-pressed="true"] {
+  color:var(--accent); background:var(--accent-soft); border-color:var(--accent-border); font-weight:600;
+}
+.market-periods { margin-right:auto; gap:2px; }
+.market-tools { margin:12px 0; }
+.market-tools select { width:auto; padding:4px 8px; }
+.market-caption { margin:12px 0 4px; font-size:12px; line-height:1.6; }
+[data-market-panel] .kline-readout { min-height:2.4em; white-space:normal; font-variant-numeric:tabular-nums; }
+[data-market-panel] .kline-canvas:empty { min-height:0; }
+[data-market-panel] .kline-canvas { overflow:hidden; }
+@media (max-width:768px) {
+  #quick-chart { margin:4px 0 8px; }
+  #editor.stock-drawer.drawer-wide { width:100%; }
+  [data-market-wide] { display:none; }
+  .market-periods { flex-basis:100%; justify-content:space-between; }
+  [data-market-join] { margin-left:auto; }
+  .market-tabs button, .market-periods button { padding:6px 5px; font-size:13px; }
+  .market-tools { gap:4px; }
+  .market-tools select, .market-tools .small { padding:5px; font-size:12px; }
+}
 .drawer-hero { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .drawer-hero-price { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .drawer-price { font-size: 26px; font-weight: 750; font-variant-numeric: tabular-nums; line-height: 1.15; }

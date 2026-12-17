@@ -2,6 +2,7 @@ import { weightedTradeCost } from '../public/format.js';
 import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
 import { IntradayArchive } from './intradayArchive.js';
+import { intradayChart } from './intradayChart.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
@@ -78,7 +79,7 @@ export async function startApp({
   autoSchedule = true,
   autoDailyReview = autoSchedule,
   sandboxOptions,
-  collectorFactory, screenerFetch,
+  collectorFactory, screenerFetch, intradayFetch,
   dataEngine,
   marketMode,
   gatewayOptions,
@@ -98,7 +99,7 @@ export async function startApp({
       autoSchedule,
       autoDailyReview,
       sandboxOptions,
-      collectorFactory, screenerFetch,
+      collectorFactory, screenerFetch, intradayFetch,
       dataEngine,
       marketMode,
       gatewayOptions,
@@ -138,7 +139,7 @@ async function startLocalServer(directory, options) {
   }
 }
 
-async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, screenerFetch, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
+async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, screenerFetch, intradayFetch, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
   const savedSettings = store.settings({ strict: false });
   const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim().toLowerCase() || '';
@@ -320,6 +321,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
 
   try {
     runtime.intraday = new IntradayArchive(join(directory, 'finsoft-intraday.sqlite'), store, {
+      now: () => collector.now?.() ?? Date.now(), fetchImpl: intradayFetch,
       holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now),
       busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
     });
@@ -376,6 +378,15 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      if (request.method === 'GET' && urlPath === '/api/intraday/chart') {
+        if (!runtime.intraday) throw new AppError('分钟归档不可用', { status: 503 });
+        assertMarketAvailable();
+        const cancel = new AbortController();
+        response.once('close', () => cancel.abort());
+        const params = Object.fromEntries(new URL(request.url, origin).searchParams);
+        const chart = await intradayChart(runtime.intraday, params, cancel.signal);
+        return sendJson(response, 200, chart);
+      }
       const uptrend = request.method === 'POST' && urlPath === '/api/screener/uptrend';
       if (uptrend || (request.method === 'GET' && ['/api/screener/sectors', '/api/screener/sector-stocks'].includes(urlPath))) {
         if (uptrend) requireConsoleOrigin(request, origin);
@@ -431,7 +442,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const params = new URL(request.url, origin).searchParams;
         const features = {
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
-          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
+          capabilities: { intradayCharts: Boolean(runtime.intraday), screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };

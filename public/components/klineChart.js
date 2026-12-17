@@ -74,7 +74,7 @@ function addSampleDivider(stage, chart, date) {
 }
 
 /** 初始化失败时释放图表，避免影响表单和交易明细。 */
-function mountChart(stage, options, setup) {
+function mountChart(stage, options, setup, drawer = false) {
   const cleanups = [];
   let chart;
   let destroyed = false;
@@ -93,28 +93,35 @@ function mountChart(stage, options, setup) {
     chart = createChart(stage, { ...themeOpts, ...options, layout: { ...themeOpts.layout, ...options.layout },
       grid: { ...themeOpts.grid, ...options.grid }, rightPriceScale: { ...themeOpts.rightPriceScale, ...options.rightPriceScale },
       timeScale: { ...themeOpts.timeScale, ...options.timeScale } });
-    const focusDate = setup(chart, cleanups);
+    const result = setup(chart, cleanups);
     const onThemeChange = () => {
-      if (!destroyed) chart.applyOptions(chartThemeOptions());
+      if (!destroyed) {
+        const theme = chartThemeOptions();
+        theme.timeScale.timeVisible = options.timeScale?.timeVisible ?? false;
+        chart.applyOptions(theme);
+      }
     };
     globalThis.addEventListener?.('finsoft:themechange', onThemeChange);
     cleanups.push(() => globalThis.removeEventListener?.('finsoft:themechange', onThemeChange));
     if (typeof ResizeObserver === 'function') {
       const observer = new ResizeObserver(entries => {
         const width = entries[0]?.contentRect?.width;
-        if (!destroyed && width > 120) chart.applyOptions({ width: Math.floor(width) });
+        if (!destroyed && width > 120) {
+          chart.applyOptions({ width: Math.floor(width) });
+          if (drawer) result.resize?.();
+        }
       });
       observer.observe(stage);
       cleanups.push(() => observer.disconnect());
     }
-    activeDestroyers.add(destroy);
-    return { destroy, focusDate };
+    if (!drawer) activeDestroyers.add(destroy);
+    return { destroy, ...(drawer ? result : { focusDate: result }) };
   } catch {
     try { destroy(); } catch {}
     stage.replaceChildren();
     const note = document.createElement('div');
     note.className = 'hint';
-    note.textContent = '图表加载失败，回测统计和交易明细仍可查看。';
+    note.textContent = drawer ? '图表加载失败，请刷新重试。' : '图表加载失败，回测统计和交易明细仍可查看。';
     stage.append(note);
     return null;
   }
@@ -296,4 +303,144 @@ export function mountEquityCompareChart(container, { seriesList = [], inSampleEn
     chart.timeScale().fitContent();
     cleanups.push(addSampleDivider(stageEl, chart, inSampleEnd));
   });
+}
+
+const stamp = (date, minute) => Date.parse(date + 'T00:00:00+08:00') / 1000 + minute * 60;
+const shanghaiLabel = time => new Date((time + 28800) * 1000).toISOString().slice(5, 16).replace('T', ' ');
+const dateLabel = time => typeof time === 'string' ? time : time?.year
+  ? [time.year, String(time.month).padStart(2, '0'), String(time.day).padStart(2, '0')].join('-') : '';
+const margins = { top: 0.08, bottom: 0.22 };
+const signed = n => (n > 0.00001 ? '+' : '') + (Math.abs(n) < 0.00001 ? 0 : n).toFixed(2) + '%';
+
+/** 鼠标拖动和触控缩放不触发历史钻取。 */
+function drilldown(stage, chart, dates, onDay, cleanups) {
+  let start, tap;
+  const down = e => {
+    tap = false;
+    start = e.isPrimary && e.button === 0 ? [e.clientX, e.clientY] : null;
+  };
+  const up = e => {
+    tap = start && Math.hypot(e.clientX - start[0], e.clientY - start[1]) < 5;
+    start = null;
+  };
+  stage.addEventListener('pointerdown', down, true);
+  stage.addEventListener('pointerup', up, true);
+  chart.subscribeClick(param => {
+    const d = dateLabel(param.time);
+    if (tap && dates.has(d)) onDay(d);
+    tap = false;
+  });
+  cleanups.push(() => {
+    stage.removeEventListener('pointerdown', down, true);
+    stage.removeEventListener('pointerup', up, true);
+  });
+}
+
+/** 抽屉持有自己的生命周期。分时每次仅更新 240 个槽，日 K 与分钟 K 共享蜡烛图。 */
+export function mountIntradayTimelineChart(panel, data, onDay) {
+  const stage = panel.querySelector('.kline-canvas');
+  const readout = panel.querySelector('.kline-readout');
+  const daily = data.timeframe === '1d', timeline = data.timeframe === 'timeline';
+  const precision = data.kind === 'etf' ? 3 : 2;
+  const priceFormat = { type: 'price', precision, minMove: 10 ** -precision };
+  const fmt = n => Number.isFinite(n) ? n.toFixed(precision) : '—';
+  const base = data.prevClose;
+  const symmetric = timeline && base > 0;
+  const timeLabel = t => timeline ? shanghaiLabel(t).slice(-5) : shanghaiLabel(t);
+  const dates = new Set(data.archivedMinuteDates);
+  return mountChart(stage, {
+    width: stage.clientWidth || 320, height: 332, crosshair: { mode: CrosshairMode.Normal },
+    leftPriceScale: { visible: symmetric, scaleMargins: margins },
+    rightPriceScale: { scaleMargins: margins },
+    localization: daily ? {} : { timeFormatter: timeLabel },
+    timeScale: daily ? {} : { timeVisible: true, secondsVisible: false, tickMarkFormatter: timeLabel,
+      minBarSpacing: 0.25, rightOffset: 0 },
+    handleScroll: !timeline, handleScale: !timeline
+  }, (chart, cleanups) => {
+    let extent = base * 0.005;
+    const range = symmetric ? { autoscaleInfoProvider: () => ({ priceRange: {
+      minValue: base - extent, maxValue: base + extent
+    } }) } : {};
+    const line = { priceLineVisible: false, lastValueVisible: false, priceFormat, ...range };
+    const series = timeline ? chart.addSeries(LineSeries, { ...line, lineWidth: 2, color: '#4383ed' }) :
+      chart.addSeries(CandlestickSeries, { ...line, upColor: '#d93025', downColor: '#159567',
+        wickUpColor: '#d93025', wickDownColor: '#159567', borderVisible: false });
+    const volume = chart.addSeries(HistogramSeries, { priceScaleId: '', priceFormat: { type: 'volume' },
+      lastValueVisible: false, priceLineVisible: false });
+    volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    const average = timeline && chart.addSeries(LineSeries, { ...line, color: '#df931d', lineWidth: 2 });
+    if (timeline) {
+      const anchor = chart.addSeries(LineSeries, { ...line, visible: false });
+      anchor.setData(Array.from({ length: 240 }, (_, i) => ({ time: stamp(data.date, i + (i < 120 ? 571 : 661)) })));
+    }
+    if (symmetric) {
+      const mirror = chart.addSeries(LineSeries, { ...line, priceScaleId: 'left', color: 'transparent',
+        crosshairMarkerVisible: false, priceFormat: { type: 'custom', minMove: priceFormat.minMove,
+          formatter: p => signed((p / base - 1) * 100) } });
+      mirror.setData([571, 900].map(m => ({ time: stamp(data.date, m), value: base })));
+      series.createPriceLine({ price: base, lineWidth: 1, lineStyle: LineStyle.Dashed, color: '#8492a6', title: '昨收' });
+      mirror.createPriceLine({ price: base, lineVisible: false, color: '#64748b', axisLabelVisible: true });
+    }
+    if (daily) drilldown(stage, chart, dates, onDay, cleanups);
+    const byTime = new Map();
+    let last, previous = [], rules = [], overlayKey;
+    function show(time) {
+      const b = byTime.get(time) ?? last;
+      if (!b) { readout.textContent = '等待首根收柱'; return; }
+      const label = daily ? b.time : timeLabel(b.time);
+      if (b.missing) { readout.textContent = label + ' · 数据缺失'; return; }
+      const price = timeline ? `价 ${fmt(b.close)}  均 ${fmt(b.vwap)}` :
+        `开 ${fmt(b.open)}  高 ${fmt(b.high)}  低 ${fmt(b.low)}  收 ${fmt(b.close)}`;
+      readout.textContent = `${label}  ${price}  量 ${b.volumeLots?.toLocaleString('zh-CN') ?? '—'} 手` +
+        (b.missingMinutes ? ' · 缺 ' + b.missingMinutes + ' 分钟' : '') +
+        (daily && dates.has(b.time) ? ' · 已归档，点击查看分时' : '');
+    }
+    chart.subscribeCrosshairMove(p => show(daily ? dateLabel(p.time) : p.time));
+    function layers({ vwap, lines }) {
+      if (average) average.applyOptions({ visible: vwap });
+      const next = JSON.stringify(lines);
+      if (overlayKey === next) return;
+      overlayKey = next;
+      for (const rule of rules) series.removePriceLine(rule);
+      rules = lines.map(([title, price, color]) => series.createPriceLine({
+        price, color, title, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true
+      }));
+    }
+    function update(payload) {
+      const rows = (timeline ? payload.timeline : payload.bars).map(b => ({
+        ...b, time: daily ? b.date : stamp(b.tradeDate ?? payload.date, b.minute)
+      }));
+      if (symmetric) extent = Math.max(base * 0.005, ...rows.flatMap(b => [b.close, b.vwap])
+        .filter(Number.isFinite).map(v => Math.abs(v - base)));
+      byTime.clear();
+      for (const b of rows) byTime.set(b.time, b);
+      last = rows.findLast(b => !b.missing);
+      const points = rows.map(b => timeline ? b.close == null ? { time: b.time } : { time: b.time, value: b.close } :
+        { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close });
+      const vols = rows.map(b => b.volumeLots == null ? { time: b.time } : {
+        time: b.time, value: b.volumeLots, color: b.close >= (b.open ?? base) ? '#d9302577' : '#15956777'
+      });
+      const incremental = !daily && !timeline && previous.length && rows.length >= previous.length &&
+        rows[previous.length - 1].time === previous.at(-1).time && previous.slice(0, -1).every((p, i) =>
+          ['time','open','high','low','close','volumeLots'].every(k => p[k] === rows[i][k]));
+      if (incremental) {
+        for (let i = previous.length - 1; i < rows.length; i++) {
+          series.update(points[i]);
+          volume.update(vols[i]);
+        }
+      } else {
+        series.setData(points);
+        volume.setData(vols);
+      }
+      if (average) average.setData(rows.map(b => b.vwap == null ? { time: b.time } : { time: b.time, value: b.vwap }));
+      if (!previous.length || timeline) chart.timeScale().fitContent();
+      previous = rows;
+      show();
+    }
+    update(data);
+    if (daily) createSeriesMarkers(series, data.bars.filter(b => dates.has(b.date)).map(b => ({
+      time: b.date, position: 'belowBar', shape: 'circle', size: 0.5, color: '#4383ed'
+    })));
+    return { update, layers, resize: () => { if (timeline) chart.timeScale().fitContent(); } };
+  }, true);
 }

@@ -28,7 +28,7 @@ export class IntradayArchive {
   #window = '';
   #attempts = new Map();
 
-  constructor(path, store, { holidays, busy, now = Date.now, sources = new IntradaySources({ now }) }) {
+  constructor(path, store, { holidays, busy, now = Date.now, fetchImpl, sources = new IntradaySources({ now, fetchImpl }) }) {
     this.minutes = new IntradayStore(path);
     this.store = store;
     this.holidays = holidays;
@@ -44,6 +44,18 @@ export class IntradayArchive {
   context(sym) {
     const now = this.now();
     return minuteContext(this.store, sym, now, this.holidays(now));
+  }
+
+  /** 看盘和补档共用同一逐日质量判据，进行中的交易日允许返回盘中截面。 */
+  collectDays(sym, dates, context, signal, mode = 'archive', refresh = false) {
+    return this.sources.collect(sym, { dates, holidays: this.holidays(context.now), signal, mode, refresh,
+      accept(day, date) {
+        const meta = inspectMinuteDay(sym, date, day, context);
+        if (date > context.last || meta.finalized || ['proof_pending', 'daily_pending'].includes(meta.reason)) return true;
+        if (meta.reason === 'daily_mismatch') return false;
+        return meta.barCount + (meta.sampledOhlc ? 0 : 240);
+      }
+    });
   }
 
   /** 主库刚完成收盘核验，直接重用本地完整分钟，无额外网络访问。 */
@@ -78,14 +90,7 @@ export class IntradayArchive {
     }
     const missing = pending.filter(date => !candidates.has(date));
     if (missing.length) {
-      const selected = await this.sources.collect(sym, { dates: missing, holidays: this.holidays(before.now), signal,
-        accept(day, date) {
-          const meta = inspectMinuteDay(sym, date, day, before);
-          if (meta.finalized || ['proof_pending', 'daily_pending'].includes(meta.reason)) return true;
-          if (meta.reason === 'daily_mismatch') return false;
-          return meta.barCount + (meta.sampledOhlc ? 0 : 240);
-        }
-      });
+      const selected = await this.collectDays(sym, missing, before, signal);
       for (const [date, day] of selected) candidates.set(date, day);
     }
     signal.throwIfAborted();

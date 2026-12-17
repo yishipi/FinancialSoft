@@ -483,9 +483,9 @@ export function renderSafeMarkdown(markdown = '') {
   return out.join('');
 }
 
-/** 纯 SVG 持仓价位安全垫标尺（零内联 style，严格满足 CSP）。 */
-export function renderPriceSafetyRuler(item, sig) {
-  if (item?.positionStatus !== 'holding' || item.valuationBasisPending || !(Number.isFinite(sig?.price) && sig.price > 0)) return '';
+/** 图表和安全垫标尺共用同一条生效防线。 */
+export function activeStopPrice(item, sig) {
+  if (item?.positionStatus !== 'holding' || item.valuationBasisPending || !(Number.isFinite(sig?.price) && sig.price > 0)) return null;
   const def = sig.levels?.effectiveDefense;
   const usableRule = rule => rule && rule.type !== 'reference_only' && rule.status !== 'paused' && rule.status !== 'pending' && Number.isFinite(rule.price) && rule.price > 0;
   const stopRule = usableRule(def) ? def : usableRule(def?.close) ? def.close : usableRule(def?.immediate) ? def.immediate : null;
@@ -494,7 +494,13 @@ export function renderPriceSafetyRuler(item, sig) {
     !['needs_review', 'paused_review', 'unavailable', 'pending_init'].includes(chandelierStop?.status);
   const fallbackStop = chandelierOk && Number.isFinite(chandelierStop?.stopEffectivePrice) && chandelierStop.stopEffectivePrice > 0
     ? chandelierStop.stopEffectivePrice : null;
-  const stop = stopRule ? stopRule.price : fallbackStop;
+  return stopRule ? stopRule.price : fallbackStop;
+}
+
+/** 纯 SVG 持仓价位安全垫标尺（零内联 style，严格满足 CSP）。 */
+export function renderPriceSafetyRuler(item, sig) {
+  if (item?.positionStatus !== 'holding' || item.valuationBasisPending || !(Number.isFinite(sig?.price) && sig.price > 0)) return '';
+  const stop = activeStopPrice(item, sig);
   const cost = Number.isFinite(item.costPrice) && item.costPrice > 0 ? item.costPrice : null;
   const target = Number.isFinite(item.targetSellPrice) && item.targetSellPrice > 0 ? item.targetSellPrice
     : (Number.isFinite(sig.levels?.suggestedTakeProfit) && sig.levels.suggestedTakeProfit > 0 ? sig.levels.suggestedTakeProfit : null);

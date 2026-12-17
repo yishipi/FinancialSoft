@@ -183,6 +183,9 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     }
   }
   return {
+    getIntradayChart(params, { signal } = {}) {
+      return request('GET', queryPath('/api/intraday/chart', new URLSearchParams(params)), undefined, signal);
+    },
     getSectors(params, { signal } = {}) {
       return request('GET', queryPath('/api/screener/sectors', new URLSearchParams(params)), undefined, signal);
     },

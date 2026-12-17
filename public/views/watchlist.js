@@ -139,6 +139,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                   <td>
                     <div class="actions">
                       <button class="small" data-detail-watch="${esc(item.id)}">详情</button>
+                      ${state.data.capabilities?.intradayCharts ? `<button class="small" data-chart-watch="${esc(item.id)}">看图</button>` : ''}
                       <button class="small ${positions ? '' : 'primary'}" data-mark-buy="${esc(item.id)}">${buyLabel}</button>
                       <details class="action-menu" data-detail-id="more-${esc(item.id)}">
                         <summary class="small">更多 ▾</summary>
@@ -239,6 +240,9 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
 
   const tablesRoot = document.getElementById('ledger-tables-root');
   const bindTableEvents = root => {
+    root.querySelectorAll('[data-chart-watch]').forEach(btn => {
+      btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.chartWatch), null, true);
+    });
     root.querySelectorAll('[data-detail-watch]').forEach(btn => {
       btn.onclick = () => openDetail(watchlist.find(w => w.id === btn.dataset.detailWatch));
     });

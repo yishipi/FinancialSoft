@@ -77,6 +77,7 @@ export function inspectMinuteDay(sym, date, day, context, proof = []) {
     finalized: !reason, verifiedDailyOpen: bar?.open, verifiedDailyClose: bar?.close,
     verifiedDailyHigh: bar?.high, verifiedDailyLow: bar?.low, verifiedDailyVolumeLots: volume,
     verifiedSourceDomain: context.domain, fingerprint, vendors: ids, prevClose: prevClose ?? null,
+    referenceObserved: Boolean(quote?.prevClose > 0 || (day.referenceObserved ?? (day.prevClose > 0))),
     limitUp, limitDown, limitsEstimated: outside || !limited, minuteVersion: digest(bars.map(b =>
       [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]))
   };
@@ -121,6 +122,12 @@ export class IntradayStore {
   }
 
   close() { this.db.close(); }
+
+  /** 日线钻取只返回真实归档日期，不从交易日历推测。 */
+  dates(symbol) {
+    return this.db.prepare('SELECT tradeDate FROM minute_day_meta WHERE symbol=? ORDER BY tradeDate')
+      .all(symbol).map(row => row.tradeDate);
+  }
 
   #write(fn) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -178,7 +185,8 @@ export class IntradayStore {
           meta.verifiedDailyOpen ?? null, meta.verifiedDailyClose ?? null, meta.verifiedDailyHigh ?? null,
           meta.verifiedDailyLow ?? null, meta.verifiedDailyVolumeLots, context.domain, meta.prevClose,
           meta.limitUp, meta.limitDown, +meta.limitsEstimated, capturedAt, context.now,
-          JSON.stringify({ firstMinute, lastMinute, missingMinutes, forming, reason, fingerprint, vendors, minuteVersion }));
+          JSON.stringify({ firstMinute, lastMinute, missingMinutes, forming, reason, fingerprint, vendors, minuteVersion,
+            referenceObserved: meta.referenceObserved, name: day.name }));
       this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(key, date);
     });
     return true;

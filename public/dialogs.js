@@ -1,6 +1,6 @@
-import { mountBacktestKlineChart } from './components/klineChart.js';
+import { mountBacktestKlineChart, mountIntradayTimelineChart } from './components/klineChart.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
-import { canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, watchSignalPauseReason } from './views/shared.js';
+import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
 export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
@@ -13,20 +13,23 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
 
   function closeDetail() {
     if (!detail) return;
+    detail.market?.destroy();
     detail.chart?.destroy();
     detail.abort?.abort();
     clearTimeout(detail.timer);
     detail = null;
     save.hidden = false;
     if (cancel) cancel.textContent = '取消';
-    editor.classList.remove('stock-drawer');
+    editor.classList.remove('stock-drawer', 'drawer-wide');
   }
 
   /** 每次打开独立持有请求、图表和原自选身份，轮询只替换实时区域。 */
-  function openDetail(item, source = null) {
+  function openDetail(item, source = null, showChart = false) {
     if (!item) return;
     closeDetail();
-    const view = detail = { item, source,
+    const mode = item.id ? 'watch' : source ? 'screener' : 'lookup';
+    const charts = state.data.capabilities?.intradayCharts;
+    const view = detail = { item, source, mode,
       identity: item.id ? { expectedWatchId: item.id, expectedDecisionRevision: item.decisionRevision } : {},
       code: item.tencentCode || item.code };
     positionPrefill = null;
@@ -34,7 +37,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     editorTitle.textContent = `${item.name} · ${item.code}`;
     editorError.hidden = true;
     editor.classList.add('stock-drawer');
-    editorFields.innerHTML = `<section class="detail-band" data-live></section>
+    editorFields.innerHTML = `${charts ? chartPanelMarkup(mode) : ''}
+      <div data-detail-body>
+      <section class="detail-band" data-live></section>
       ${state.data.capabilities?.coreIntradayT0 && item.positionStatus === 'holding' ? `<fieldset class="detail-band t0-panel" data-t0-panel disabled>
         <legend>日内做 T</legend>
         <label>单只模式 <select data-t0-policy><option value="">跟随默认</option><option value="off">关闭</option>
@@ -60,7 +65,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         <button type="button" data-run-study>运行完整回测与 K 线（可能联网）</button>
         <div data-study-run></div><div data-study-chart hidden><div class="kline-readout"></div><div class="kline-canvas"></div></div>
       </section>` : ''}
-      <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>`;
+      <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div></div>`;
     mountIntraday(view);
     save.hidden = true;
     if (cancel) cancel.textContent = '关闭';
@@ -69,6 +74,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       openBacktest(item, { autoRun: false });
     };
     showDialog();
+    if (charts) view.market = mountMarketPanel(view, showChart || mode === 'lookup');
     if (currentStudyId() && !state.offline) {
       // 打开即用原 ID 重验，避免在两次全页轮询之间展示失效的本地成绩。
       editorFields.querySelector('[data-live]').innerHTML = `<p class="muted">正在核验最新持仓和体检依据…</p>
@@ -79,9 +85,173 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     } else updateDetail(state.offline ? null : state.data);
     const run = editorFields.querySelector('[data-run-study]');
     if (run) run.onclick = () => runStudy(view, run);
-    if (source) view.timer = setTimeout(() => {
+    if (mode === 'screener') view.timer = setTimeout(() => {
       if (detail === view && !item.id) updateDetail(null);
     }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
+  }
+
+  /** 看盘与实时持仓区相互独立，健康轮询只同步资格与图层。 */
+  function mountMarketPanel(view, initial) {
+    const panel = editorFields.querySelector('[data-market-panel]');
+    const body = editorFields.querySelector('[data-detail-body]');
+    const tabs = editorFields.querySelectorAll('[data-detail-tab]');
+    const find = name => panel.querySelector('[data-market-' + name + ']');
+    const periods = panel.querySelectorAll('[data-period]');
+    const message = find('status'), join = find('join'), dates = find('dates');
+    let selected = initial, timeframe = 'timeline', date = '', timer, controller, chart, payload, mountedKey;
+    const visible = () => detail === view && selected && editor.open && !document.hidden && !state.offline &&
+      !view.blocked && (view.health ?? state.data)?.capabilities?.intradayCharts;
+
+    function clearChart() {
+      chart?.destroy();
+      chart = payload = null;
+      panel.querySelector('.kline-readout').textContent = '';
+      panel.querySelector('.kline-canvas').replaceChildren();
+      find('summary').textContent = '';
+      find('layers').hidden = join.hidden = true;
+    }
+    function stop() {
+      clearTimeout(timer);
+      timer = null;
+      controller?.abort();
+      controller = null;
+      clearChart();
+    }
+    function layers() {
+      if (!chart) return;
+      const { current, health } = view;
+      const raw = health?.latestSignals?.[current?.secid];
+      const sig = current?.enabled && raw?.quoteCurrent && !watchSignalPauseReason(current, raw, { scanner: health.scanner })
+        ? currentWatchSignal(current, raw) : null;
+      const holding = current?.positionStatus === 'holding' && !current.valuationBasisPending &&
+        !date && sig?.levels?.quoteDate === payload.date && payload.date === health?.serverDate && !payload.cached && timeframe !== '1d';
+      const lines = [];
+      find('holding').parentElement.hidden = !holding;
+      if (holding && find('holding').checked) {
+        if (current.costPrice > 0) lines.push(['成本', current.costPrice, '#8b5cf6']);
+        const price = activeStopPrice(current, sig);
+        if (price) lines.push(['防线', price, '#d93025']);
+      }
+      find('rb').parentElement.hidden = !payload.rBreaker;
+      if (payload.rBreaker && find('rb').checked) {
+        for (const [key, label] of [['bBreak','突破买'],['sSetup','观察卖'],['sEnter','反转卖'],
+          ['pivot','中轴'],['bEnter','反转买'],['bSetup','观察买'],['sBreak','突破卖']]) {
+          lines.push([label, payload.rBreaker[key], '#0d9488']);
+        }
+      }
+      find('vwap').parentElement.hidden = timeframe !== 'timeline';
+      find('layers').hidden = timeframe !== 'timeline' && !holding;
+      chart.layers({ vwap: find('vwap').checked, lines });
+    }
+
+    function render(data) {
+      const key = [timeframe, data.date, data.prevClose, data.source, data.basis].join('|');
+      if (chart && mountedKey === key && timeframe !== '1d') chart.update(data);
+      else {
+        clearChart();
+        chart = mountIntradayTimelineChart(panel, data, d => select('timeline', d));
+        mountedKey = key;
+      }
+      payload = data;
+      if (view.mode === 'lookup') {
+        editorTitle.textContent = data.name === data.symbol ? data.symbol : data.name + ' · ' + data.symbol;
+        join.hidden = data.kind === 'index' || view.health?.watchlist.some(w => w.tencentCode === data.symbol);
+      }
+      const source = { eastmoney: '东方财富', sina: '新浪', tencent: '腾讯', local: '本地日线' }[data.source] || data.source;
+      const notes = [data.date, source, data.basis === 'qfq' ? '前复权' : '原价'];
+      if (data.historicalUpstreamOnly) notes.push('上游只读 · 未定稿');
+      else if (data.finalized) notes.push('已核验');
+      else notes.push(data.reason === 'daily_changed' ? '日线已变更 · 待复核' : '未定稿 · 仅供看图');
+      if (data.cached) notes.push('上次采集 ' + fmtTime(data.capturedAt));
+      if (data.sampledOhlc) notes.push('高低价为抽样值');
+      if (data.vwapEstimated) notes.push('均价为估算');
+      if (data.exRightTruncatedAt) notes.push('口径断点，已从 ' + data.exRightTruncatedAt + ' 截取');
+      if (timeframe === 'timeline' && data.timeline.some(b => b.missing)) notes.push('部分分钟缺失');
+      find('summary').textContent = notes.join(' · ');
+      message.textContent = '';
+      const days = data.archivedMinuteDates;
+      const idx = days.indexOf(data.date);
+      dates.replaceChildren(new Option('最新', ''), ...days.slice().reverse().map(d => new Option(d, d)));
+      dates.value = date;
+      find('prev').disabled = idx <= 0;
+      find('next').disabled = idx < 0 || idx >= days.length - 1;
+      find('history').hidden = timeframe === '1d' || !days.length;
+      layers();
+    }
+
+    async function load(refresh = false) {
+      if (!visible()) return;
+      clearTimeout(timer);
+      timer = null;
+      controller?.abort();
+      const request = controller = new AbortController();
+      message.textContent = payload ? '正在刷新…' : '正在加载行情…';
+      try {
+        const data = await api.getIntradayChart({ code: view.code, timeframe, ...(date ? { date } : {}),
+          refresh: refresh ? 1 : 0 }, { signal: request.signal });
+        if (controller === request && visible()) render(data);
+      } catch (error) {
+        if (controller !== request || !visible()) return;
+        clearChart();
+        message.textContent = error.message;
+      } finally {
+        if (controller === request) {
+          controller = null;
+          if (visible() && !date && timeframe !== '1d') timer = setTimeout(() => load(true), 20000);
+        }
+      }
+    }
+    function select(next, day = '') {
+      stop();
+      timeframe = next;
+      date = day;
+      find('history').hidden = true;
+      for (const button of periods) button.setAttribute('aria-pressed', String(button.dataset.period === timeframe));
+      void load();
+    }
+    function sync() {
+      if (!visible()) {
+        stop();
+        message.textContent = state.offline ? '服务离线，行情图表已暂停' : '行情已暂停，请重新核验';
+      } else if (payload) layers();
+      else if (!controller && !timer) void load();
+    }
+    function switchTab(active) {
+      selected = active;
+      body.hidden = active;
+      panel.hidden = !active;
+      editor.classList.toggle('drawer-wide', active && find('wide').getAttribute('aria-pressed') === 'true');
+      for (const button of tabs) button.setAttribute('aria-pressed', String(active === (button.dataset.detailTab === 'chart')));
+      sync();
+    }
+    for (const button of tabs) button.onclick = () => switchTab(button.dataset.detailTab === 'chart');
+    for (const button of periods) button.onclick = () => select(button.dataset.period, button.dataset.period === '1d' ? '' : date);
+    dates.onchange = () => select('timeline', dates.value);
+    for (const [direction, offset] of [['prev', -1], ['next', 1]]) find(direction).onclick = () => {
+      const days = payload?.archivedMinuteDates;
+      const to = days?.[days.indexOf(payload.date) + offset];
+      if (to) select('timeline', to);
+    };
+    find('wide').onclick = () => {
+      const wide = editor.classList.toggle('drawer-wide');
+      find('wide').setAttribute('aria-pressed', String(wide));
+      find('wide').textContent = wide ? '恢复宽度' : '宽屏看图';
+    };
+    find('refresh').onclick = () => load(true);
+    find('layers').onchange = layers;
+    join.onclick = async () => {
+      if (!visible() || !payload || payload.kind === 'index') return;
+      const code = payload.symbol;
+      const ok = await runAction('saveWatchItem', { code, preferredStrategy: 'auto', createOnly: true }, '已加入自选观察', { button: join });
+      const item = state.data?.watchlist.find(w => w.tencentCode === code);
+      if (ok && item && detail === view) openDetail(item, null, true);
+    };
+    document.addEventListener('visibilitychange', sync);
+    switchTab(initial);
+    return { sync, destroy() {
+      document.removeEventListener('visibilitychange', sync);
+      stop();
+    } };
   }
 
   /** 抽屉轮询只更新只读输出。首次编辑时锁定原登记和日期，避免跨窗口覆盖。 */
@@ -215,10 +385,12 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     view.health = health;
     view.current = current;
     const changed = item.id && (!current || current.decisionRevision !== item.decisionRevision);
-    const expired = !item.id && (!source || Date.parse(source.validUntil) <= Date.now() ||
+    const expired = view.mode === 'screener' && (!source || Date.parse(source.validUntil) <= Date.now() ||
       source.screenerContextVersion !== health?.screenerContextVersion);
     view.blocked = !health || changed || expired;
     view.disabled = current && !current.enabled;
+    view.market?.sync();
+    if (view.mode === 'lookup') return;
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
     view.updateIntraday?.();
     updateStudy(view, health);
@@ -807,4 +979,37 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   }
 
   return { currentStudyId, openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
+}
+
+function chartPanelMarkup(mode) {
+  return `<div class="market-tabs" role="group" aria-label="详情内容" ${mode === 'lookup' ? 'hidden' : ''}>
+    <button type="button" data-detail-tab="watch">持仓做 T 与体检</button>
+    <button type="button" data-detail-tab="chart">行情图表与历史做 T</button>
+  </div>
+  <section data-market-panel hidden>
+    <div class="market-tools">
+      <div class="market-periods" role="group" aria-label="图表周期">
+        ${Object.entries({ timeline:'分时', '1m':'1分', '5m':'5分', '15m':'15分', '30m':'30分', '60m':'60分', '1d':'日 K' })
+          .map(([id, label]) => `<button type="button" data-period="${id}" aria-pressed="${id === 'timeline'}">${label}</button>`).join('')}
+      </div>
+      <button class="small" type="button" data-market-wide aria-pressed="false">宽屏看图</button>
+      <button class="small" type="button" data-market-refresh>刷新</button>
+      <button type="button" class="primary small" data-market-join hidden>一键加自选</button>
+    </div>
+    <div class="market-tools" data-market-history hidden>
+      <button type="button" class="small" data-market-prev>上一归档日</button>
+      <select data-market-dates aria-label="历史分时日期"></select>
+      <button type="button" class="small" data-market-next>下一归档日</button>
+    </div>
+    <div class="market-caption muted" data-market-summary></div>
+    <div class="hint" data-market-status role="status"></div>
+    <div class="kline-readout"></div>
+    <div class="kline-canvas"></div>
+    <div class="market-tools" data-market-layers hidden>
+      <label class="chart-layer"><input type="checkbox" data-market-vwap checked>均价线</label>
+      <label class="chart-layer"><input type="checkbox" data-market-holding checked>成本和防线</label>
+      <label class="chart-layer"><input type="checkbox" data-market-rb>R-Breaker 做 T 线</label>
+    </div>
+    <div class="kline-attribution">Chart powered by TradingView Lightweight Charts™</div>
+  </section>`;
 }

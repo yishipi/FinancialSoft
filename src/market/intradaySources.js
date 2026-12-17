@@ -14,15 +14,15 @@ export function rawDailyLots(sym, vendor, volume) {
   return vendor === 'tencent' && sym.kind === 'stock' && sym.code.startsWith('688') ? volume / 100 : volume;
 }
 
-function endpoint(id, sym, multi) {
+function endpoint(id, sym, multi, width = 1) {
   if (id === 'eastmoney') return [EM_HEADERS, 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' +
     sym.secid + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=' + (multi ? 5 : 1) + '&iscr=0'];
   if (id === 'sina') return [SINA_HEADERS, 'https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData?symbol=' +
-    sym.tencentCode + '&scale=1&ma=no&datalen=' + (multi ? 1024 : 250)];
-  return [QQ_HEADERS, 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param=' + sym.tencentCode + ',m1,,320'];
+    sym.tencentCode + '&scale=' + width + '&ma=no&datalen=' + (multi ? 1024 : 250)];
+  return [QQ_HEADERS, 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param=' + sym.tencentCode + ',m' + width + ',,320'];
 }
 
-function decodeRows(id, sym, body) {
+function decodeRows(id, sym, body, width) {
   if (id === 'sina') {
     const match = body.match(/(?:^|\n)\s*var\s+_x\s*=\s*\(([\s\S]*?)\)\s*;?\s*$/);
     const data = match && JSON.parse(match[1]);
@@ -31,15 +31,16 @@ function decodeRows(id, sym, body) {
   const { data, code, rc } = JSON.parse(body);
   if (id === 'eastmoney') {
     if (rc !== 0 || !matchesEastmoneySecurity(data, sym.secid)) return {};
-    return { rows: data.trends?.map(row => row.split(',')), preClose: toNum(data.preClose) };
+    return { rows: data.trends?.map(row => row.split(',')), preClose: toNum(data.preClose), name: data.name };
   }
   if (code !== 0) return {};
-  return { rows: data?.[sym.tencentCode]?.m1 };
+  const node = data?.[sym.tencentCode];
+  return { rows: node?.['m' + width], name: node?.qt?.[sym.tencentCode]?.[1] };
 }
 
 /** 单个坏日不影响相邻交易日。重复、越界、残缺字段整日退回下一源。 */
-export function parseMinuteDays(id, sym, body, now, holidays = []) {
-  const { rows, preClose } = decodeRows(id, sym, body);
+export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
+  const { rows, preClose, name } = decodeRows(id, sym, body, width);
   const result = new Map();
   if (!Array.isArray(rows)) return result;
   const clock = getShanghaiTime(now);
@@ -59,7 +60,9 @@ export function parseMinuteDays(id, sym, body, now, holidays = []) {
     const amount = id === 'tencent' ? null : toNum(amt);
     const volume = toNum(v);
     const prices = { open: toNum(o), high: toNum(h), low: toNum(l), close: toNum(c) };
-    if ((!SLOTS.includes(minute) && (minute !== 570 || id === 'sina')) || day.has(minute) ||
+    const start = minute <= 690 ? 570 : 780;
+    const validSlot = SLOTS.includes(minute) && (minute - start) % width === 0;
+    if ((!validSlot && (minute !== 570 || id === 'sina' || width !== 1)) || day.has(minute) ||
         !hasValidOhlc(prices) || volume == null || volume < 0 || (id !== 'tencent' && (amount == null || amount < 0))) {
       rejected.add(date);
       continue;
@@ -88,10 +91,11 @@ export function parseMinuteDays(id, sym, body, now, holidays = []) {
     const end = bars.at(-1);
     if (!end) continue;
     if (date === clock.dateStr && end.minute > clock.minutesOfDay) {
-      if (end.minute !== clock.minutesOfDay + 1) continue;
+      if (end.minute - clock.minutesOfDay > width) continue;
       end.forming = true;
     }
-    result.set(date, { source: id, bars, capturedAt: now, prevClose: date === latest && preClose > 0 ? preClose : null });
+    result.set(date, { source: id, bars, capturedAt: now, name: typeof name === 'string' ? name : '',
+      prevClose: date === latest && preClose > 0 ? preClose : null });
   }
   return result;
 }
@@ -100,6 +104,7 @@ export function parseMinuteDays(id, sym, body, now, holidays = []) {
 export class IntradaySources {
   #pending = new Map();
   #refresh = new Map();
+  #windows = new Map();
 
   constructor({ fetchImpl = fetch, now = Date.now } = {}) {
     this.now = now;
@@ -131,10 +136,56 @@ export class IntradaySources {
     }
   }
 
+  async #read(id, sym, multi, width, holidays, signal) {
+    const [headers, url] = endpoint(id, sym, multi, width);
+    const started = this.now();
+    try {
+      const response = await this.get(url, { headers, signal });
+      try {
+        if (response.ok()) return parseMinuteDays(id, sym, await response.text(), started, holidays, width);
+      } finally { await response.dispose(); }
+    } catch { signal.throwIfAborted(); }
+    return new Map();
+  }
+
+  /** 图表专用只读窗口。每次只返回一家完整来源，不经过主库采集器。 */
+  async chartWindow(sym, { timeframe, holidays, signal, through }) {
+    const key = [sym.tencentCode, timeframe, through, holidays.join()].join('|');
+    const now = this.now();
+    for (const [code, job] of this.#windows) if (job.until <= now) this.#windows.delete(code);
+    if (this.#windows.has(key)) return this.#windows.get(key).result;
+    const result = await this.#shared(key, async shared => {
+      if (timeframe === '1d') {
+        const ctx = { request: { get: (url, options) => this.get(url, { ...options, signal: shared }) } };
+        const mode = sym.kind === 'index' ? 'raw' : 'qfq';
+        for (const source of dailySources.slice(0, 2)) {
+          shared.throwIfAborted();
+          const rows = await source.bars(ctx, sym, { mode, limit: 260 }).catch(() => []);
+          const calendar = tradingDateEvidence([], holidays);
+          const bars = rows.filter(b => b.date <= through);
+          if (bars.length && bars.every(b => tradingDateState(b.date, calendar) !== 'closed')) {
+            return { source: source.id, bars: bars.map(b => ({ ...b, volumeLots: rawDailyLots(sym, source.id, b.volume) })) };
+          }
+        }
+      } else {
+        const width = parseInt(timeframe, 10);
+        for (const id of ['sina', 'tencent']) {
+          if (!supported(id, sym)) continue;
+          const days = await this.#read(id, sym, true, width, holidays, shared);
+          const bars = [...days.keys()].sort().filter(date => date <= through).flatMap(date => days.get(date).bars);
+          if (bars.length) return { source: id, bars, sampledOhlc: id === 'tencent', hasAmount: id !== 'tencent' };
+        }
+      }
+      return null;
+    }, signal);
+    this.#windows.set(key, { result, until: now + 10000 });
+    return result;
+  }
+
   /** 逐日挑选整份候选，校验不通过时继续找备源，不拼接不同来源。 */
-  async collect(sym, { dates, holidays = [], signal, refresh = false, accept = () => true }) {
+  async collect(sym, { dates, holidays = [], signal, refresh = false, accept = () => true, mode = 'archive' }) {
     const multi = dates.length > 1 || dates[0] !== getShanghaiTime(this.now()).dateStr;
-    const key = [sym.tencentCode, multi, dates.join(), holidays.join()].join('|');
+    const key = [sym.tencentCode, mode, multi, dates.join(), holidays.join()].join('|');
     if (refresh && !this.#pending.has(key)) {
       const now = this.now();
       for (const [code, until] of this.#refresh) if (until <= now) this.#refresh.delete(code);
@@ -142,23 +193,15 @@ export class IntradaySources {
       this.#refresh.set(sym.tencentCode, now + 10_000);
     }
     return this.#shared(key, async shared => {
+      // 用户切周期或关闭弹窗中止最后一个订阅时，未完成的请求不占用强刷额度。
+      if (mode === 'chart' && refresh) shared.addEventListener('abort', () => {
+        if (this.#pending.get(key)?.controller.signal === shared) this.#refresh.delete(sym.tencentCode);
+      }, { once: true });
       const selected = new Map();
       const done = new Set();
       for (const id of vendors) {
         if (!supported(id, sym)) continue;
-        const [headers, url] = endpoint(id, sym, multi);
-        let days;
-        const started = this.now();
-        try {
-          const response = await this.get(url, { headers, signal: shared });
-          try {
-            if (!response.ok()) continue;
-            days = parseMinuteDays(id, sym, await response.text(), started, holidays);
-          } finally { await response.dispose(); }
-        } catch {
-          shared.throwIfAborted();
-          continue;
-        }
+        const days = await this.#read(id, sym, multi, 1, holidays, shared);
         for (const date of dates) {
           const day = days.get(date);
           if (!day || done.has(date)) continue;
