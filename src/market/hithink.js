@@ -460,6 +460,33 @@ export async function fetchHithinkQuote(symbol, settings, { client, now = Date.n
   return parseHithinkQuote(data, sym);
 }
 
+/** 板块查询仅占低优先级槽位，排队时间计入子请求预算。 */
+async function boardData({ client, cfg, epoch, signal }, path, params, maxBytes) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  try {
+    return await client.getData(cfg, '/api/a-share-index/' + path, params, {
+      epoch, priority: 'low', maxBytes, signal: deadline
+    });
+  } catch (error) {
+    client.assertEpoch(epoch);
+    if (deadline.aborted) throw new AppError('同花顺板块查询超时', { status: 502, code: 'hithink_timeout' });
+    throw error;
+  }
+}
+
+// 实测行业及概念目录均不到 20 KiB，单独限制目录，不扩大全局响应上限。
+export function fetchHithinkBoardCatalog(context, tag) {
+  return boardData(context, 'catalog/ths-index-list', { tag }, 256 * 1024);
+}
+
+export function fetchHithinkIndexSnapshots(context, codes) {
+  return boardData(context, 'prices/snapshot', { thscodes: codes.join(',') });
+}
+
+export function fetchHithinkConstituents(context, thscode) {
+  return boardData(context, 'constituents/ths-stock-list', { thscode });
+}
+
 /** 解析同花顺历史日线响应为标准 DailyBar 列表（整窗校验 OHLC/成交量/日期去重）。 */
 export function parseHithinkDaily(data, symbol, { limit, endDate, mode, allowMissingVolume = false }) {
   if (!hithinkSupportsDaily(symbol, mode)) return [];

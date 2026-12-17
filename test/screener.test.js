@@ -9,7 +9,7 @@ import { startApp } from '../src/main.js';
 import { tradingDateState, latestCompletedTradingDate } from '../src/tradingClock.js';
 import { HithinkClient } from '../src/market/hithink.js';
 import { probeScreener } from '../scripts/probe-hithink-screener.mjs';
-import { inspectFinalizedCandidate, screenerSources, mergeStocks, parseStock, scoringWindow, verifyFinalizedCandidate } from '../src/market/screenerSources.js';
+import { currentBoard, inspectFinalizedCandidate, screenerSources, mergeStocks, parseStock, scoringWindow, verifyFinalizedCandidate } from '../src/market/screenerSources.js';
 import { evaluateUptrendCandidate, identifySectorLeaders, pctRank, scoreSectors, shortlist } from '../src/screenerFactors.js';
 import { prepareDailyStrategyFactors } from '../src/strategyFactors.js';
 import { ScreenerService } from '../src/screener.js';
@@ -239,10 +239,10 @@ test('同参单飞，异参拒绝，跨定稿与换 Key 不交付，腾讯降级
   assert.equal(fallback.upRatio, null);
 });
 
-async function sandboxApp(t, screenerFetch = upstream) {
+async function sandboxApp(t, screenerFetch = upstream, client = new HithinkClient()) {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-screen-'));
   const app = await startApp({ root, port: 0, marketMode: 'sandbox', autoSchedule: false, autoDailyReview: false, screenerFetch,
-    collectorFactory: () => ({ now: () => now, hithinkClient: new HithinkClient(), lookupSymbol: async () => stock }) });
+    collectorFactory: () => ({ now: () => now, hithinkClient: client, lookupSymbol: async (secid, tencentCode) => ({ ...stock, secid, tencentCode, code: tencentCode.slice(2) }) }) });
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   return app;
 }
@@ -808,4 +808,239 @@ test('同花顺探针按批核对乱序、漏码及跨市场成分，鉴权或�
     }, log: line => assert.ok(!line.includes(key)) }), false);
     assert.equal(calls, 1);
   }
+});
+
+const boardSettings = { hithink: { enabled: true, baseUrl: 'https://example.invalid', apiKey: 'board-test-key' } };
+const industryCode = '881101.TI', conceptCode = '885431.TI';
+const boardRow = (thscode, name = '目录名称') => ({ thscode, name });
+const htBody = (item, timestamp = closeTime) => Response.json({ code: 0, data: { item, timestamp } });
+function boardFixture({ clock = () => now, quotes = fallbackFetch(1), custom, busy = () => false } = {}) {
+  const paths = [];
+  const client = new HithinkClient({ now: clock, fetchImpl: async (url, opts) => {
+    const u = new URL(url), tag = u.searchParams.get('tag'), code = u.searchParams.get('thscode');
+    const codes = u.searchParams.get('thscodes')?.split(',');
+    paths.push({ u, opts });
+    const response = await custom?.({ u, tag, code, codes, opts, client });
+    if (response) return response;
+    if (tag) return htBody([boardRow(tag === 'industry' ? industryCode : conceptCode)]);
+    if (code) return htBody([boardRow(code === industryCode ? '600100.SH' : '600101.SH')]);
+    return htBody(codes.map(thscode => ({ thscode, price_change_ratio_pct: 1.25 })));
+  } });
+  const engine = service({ now: clock, hithinkClient: client, getSettings: () => boardSettings,
+    isLiveScanBusy: busy, fetchImpl: quotes });
+  return { paths, client, engine };
+}
+
+test('板块来源与代码联合校验，行业、概念和不同成分目录隔离，换 Key 后重新取目录', async () => {
+  const trace = [];
+  const { engine, paths, client } = boardFixture({ quotes: fallbackFetch(1, null, trace) });
+  for (const input of [{ source: 'eastmoney', code: industryCode }, { code: industryCode },
+    { code: 'BK1234', source: 'hithink' }, { source: 'auto', code: 'BK1234' }, { source: 'tencent', code: 'BK1234' }]) {
+    await assert.rejects(engine.run('sector-stocks', input), { status: 400 });
+  }
+  await assert.rejects(engine.run('sectors', { source: 'unknown' }), { status: 400 });
+  assert.equal(paths.length + trace.length, 0);
+  const run = type => engine.run('sectors', { type, source: 'hithink', sort: 'strength', force: '1' });
+  const members = code => engine.run('sector-stocks', { source: 'hithink', code, force: '1' });
+  const a = await run('industry');
+  assert.deepEqual([a.source, a.requestedSort, a.effectiveSort, a.rankingMode], ['hithink', 'strength', 'pctChange', 'pct_only']);
+  assert.equal(a.items[0].strengthScore, null);
+  assert.equal(a.items[0].quoteObservedAt, null);
+  assert.equal(a.items[0].batchObservedAt, closeTime);
+  assert.equal((await run('concept')).items[0].code, conceptCode);
+  assert.equal((await members(industryCode)).items[0].code, '600100');
+  assert.equal((await members(conceptCode)).items[0].code, '600101');
+  assert.equal((await members('881101.ti')).items[0].code, '600100');
+  assert.equal((await run('industry')).items[0].code, industryCode);
+  assert.deepEqual(paths.filter(p => p.u.searchParams.has('tag')).map(p => p.u.searchParams.get('tag')), ['industry', 'cn_concept']);
+  assert.equal(paths.filter(p => p.u.searchParams.has('thscode')).length, 2);
+  assert.ok(paths.every(({ u, opts }) => u.origin === boardSettings.hithink.baseUrl && opts.redirect === 'manual' &&
+    opts.headers['X-api-key'] === boardSettings.hithink.apiKey));
+  assert.ok(trace.length && trace.every(({ host, opts }) => host === 'qt.gtimg.cn' && !new Headers(opts.headers).has('X-api-key')));
+  client.reset();
+  await run('industry');
+  await members(industryCode);
+  assert.equal(paths.filter(p => p.u.searchParams.has('tag')).length, 3);
+  assert.equal(paths.filter(p => p.u.searchParams.has('thscode')).length, 3);
+});
+
+test('同花顺逐批核验时间与身份，乱序、漏码、重复、错码均按实际覆盖排序，缓存按最早失效批次截断', async () => {
+  const start = at(date, '10:05') + 50000;
+  let clock = start;
+  const first = at(date, '10:00') + 2000;
+  for (const t of [null, NaN, undefined, start + 60001, first - 60000]) {
+    assert.equal(currentBoard({ source: 'hithink', quoteObservedAt: start, batchObservedAt: t }, { ...ctx, now: start }), false);
+  }
+  const batches = [];
+  const { engine } = boardFixture({ clock: () => clock, custom: ({ tag, codes }) => {
+    if (tag) return htBody(Array.from({ length: 103 }, (_, i) => boardRow((881100 + i) + '.TI')));
+    batches.push(codes.length);
+    const items = codes.map(thscode => ({ thscode, price_change_ratio_pct: 2 })).reverse();
+    if (codes.length === 100) return htBody(items, first);
+    return htBody([items[0], items[0], { ...items[1], price_change_ratio_pct: 4 },
+      { thscode: '881100.TI', price_change_ratio_pct: 100 }], start);
+  } });
+  const run = () => engine.run('sectors', { source: 'hithink' });
+  const result = await run();
+  assert.equal(result.items.length, 101);
+  assert.deepEqual(result.items.slice(0, 3).map(r => r.code), ['881201.TI', '881100.TI', '881101.TI']);
+  assert.equal(result.degraded, true);
+  assert.equal(Date.parse(result.validUntil), start + 10000);
+  clock += 9999;
+  assert.equal(await run(), result);
+  assert.deepEqual(batches, [100, 3]);
+  clock++;
+  const refreshed = await run();
+  assert.equal(refreshed.items.length, 1);
+  assert.deepEqual(batches, [100, 3, 100, 3]);
+});
+
+test('显式来源不暗中切换，自动优先东财、同花顺、腾讯。过期、限流、实盘占用和途中换 Key', async () => {
+  const calls = [];
+  const direct = async url => {
+    calls.push(new URL(url).hostname);
+    if (url.includes('eastmoney')) return failed();
+    return Response.json({ data: { rank_list: [{ code: 'pt001', name: '腾讯分类', zdf: '1' }] } });
+  };
+  let mode = 'ok';
+  const { engine, paths } = boardFixture({ quotes: direct, busy: () => mode === 'busy',
+    custom: ({ codes, client }) => {
+      if (!codes) return;
+      if (mode === 'expired') return htBody([{ thscode: industryCode, price_change_ratio_pct: 3 }], closeTime - 60000);
+      if (mode === 'change') { client.reset(); return failed(); }
+      if (mode === 'throttle') return Response.json({ code: 4001 });
+    } });
+  const run = source => engine.run('sectors', { source, force: '1' });
+  await assert.rejects(run('eastmoney'), { code: 'data_unavailable' });
+  assert.equal(paths.length, 0);
+  assert.equal((await run('auto')).source, 'hithink');
+  assert.ok(calls.every(host => host === 'push2.eastmoney.com'));
+  mode = 'expired';
+  await assert.rejects(run('hithink'), { code: 'data_unavailable' });
+  assert.equal((await run('auto')).source, 'tencent');
+  mode = 'busy';
+  await assert.rejects(run('hithink'), { code: 'screener_busy' });
+  assert.equal((await run('auto')).source, 'tencent');
+  mode = 'change';
+  const priorQQ = calls.filter(h => h.includes('qq')).length;
+  await assert.rejects(run('auto'), { code: 'hithink_config_changed', status: 409 });
+  assert.equal(calls.filter(h => h.includes('qq')).length, priorQQ);
+  mode = 'throttle';
+  await assert.rejects(run('hithink'), { status: 429 });
+  const prior = paths.length;
+  assert.equal((await run('auto')).source, 'tencent');
+  assert.equal(paths.length, prior);
+  const em = boardFixture({ quotes: upstream });
+  const primary = await em.engine.run('sectors', {});
+  assert.deepEqual(primary.factorCoverage, { pctChange: 1, upRatio: 1, mainNetInflow: 1, leaderPctChange: 0 });
+  assert.equal(em.paths.length, 0);
+});
+
+test('成分目录不提供交易名称，腾讯失败仅显示目录，恢复复用目录，平盘不进上涨占比分母', async () => {
+  let broken = true, flat = false;
+  const { engine, paths } = boardFixture({ custom: ({ code }) => {
+    if (code) return htBody(['600100.SH', '600101.SH', '600102.SH', '600103.SH', '920001.BJ', '510300.SH']
+      .map(s => boardRow(s)).concat(boardRow('600104.SH', '*ST暂停')));
+  }, quotes: fallbackFetch(1, keys => broken ? failed() : html(keys.map((key, i) =>
+    qqLine(key, { 1: i === 3 ? '' : 'LiveName', 4: flat || i === 2 ? last.close : last.close + i * 0.2 - 0.1 })).join(''))) });
+  const run = force => engine.run('sector-stocks', { code: industryCode, source: 'hithink', force });
+  const unavailable = await run('0');
+  assert.equal(unavailable.constituents.length, 7);
+  assert.equal(unavailable.items.length, 0);
+  assert.equal(unavailable.estimatedUpRatio, null);
+  assert.equal(unavailable.pioneerLeader, null);
+  broken = false;
+  const restored = await run('0');
+  assert.deepEqual(restored.coverage, { constituentTotal: 7, shszCount: 6, tradableCount: 4, validQuoteCount: 3 });
+  assert.equal(restored.estimatedUpRatio, 50);
+  assert.ok(restored.items.every(s => s.name === 'LiveName'));
+  assert.deepEqual(restored.missingFields, ['mainNetInflow', 'ret60d']);
+  flat = true;
+  assert.equal((await run('1')).estimatedUpRatio, null);
+  assert.equal(paths.length, 1);
+});
+
+test('Chrome 东财故障后同花顺下钻、空报价恢复、切来源撤下旧榜单及加自选，选股过程只读', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
+}, async t => {
+  let down = true;
+  const { client } = boardFixture();
+  const app = await sandboxApp(t, fallbackFetch(1, keys => down ? failed() : html(qqLine(keys[0]))), client);
+  app.store.saveSettings(boardSettings);
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(10000);
+  await page.clock.setFixedTime(new Date(now));
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(app.launchUrl);
+  const nav = page.locator('nav [data-view=screener]');
+  await nav.waitFor();
+  const writes = () => app.store.db.prepare('SELECT total_changes() AS n').get().n;
+  const before = writes();
+  await nav.click();
+  const board = page.locator('[data-board-source=hithink]');
+  await board.waitFor();
+  assert.equal(await board.getAttribute('data-board'), industryCode);
+  assert.equal(await page.locator('#screen-form [name=sort]').isDisabled(), true);
+  await page.getByText(/同花顺板块 · 按涨幅排序/).waitFor();
+  await board.click();
+  await page.getByText(/实时报价暂不可用/).waitFor();
+  await page.getByText('600100.SH', { exact: true }).waitFor();
+  assert.equal(await page.locator('[data-pick-watch]').count(), 0);
+  down = false;
+  await board.click();
+  await page.getByText(/基于已核验样本/).waitFor();
+  await page.locator('[name=source]').selectOption('eastmoney');
+  assert.equal(await board.count(), 0);
+  assert.equal(await page.locator('#screen-detail').textContent(), '');
+  assert.equal(await page.locator('#screen-form [name=sort]').isEnabled(), true);
+  await page.locator('[name=source]').selectOption('hithink');
+  await page.locator('#screen-form [name=type]').selectOption('concept');
+  await page.locator('#screen-form button').click();
+  await board.waitFor();
+  assert.equal(await board.getAttribute('data-board'), conceptCode);
+  await board.click();
+  await page.getByText(/腾讯有效报价 1\/1/).waitFor();
+  assert.equal(writes(), before);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const saved = page.waitForResponse('**/api/watchlist/save');
+  await page.locator('[data-pick-watch="600101"]').click();
+  assert.equal((await saved).status(), 200);
+  assert.ok(app.store.findWatchBySecid('1.600101'));
+  assert.deepEqual(errors, []);
+});
+
+test('大板块分批让路实盘，暂停后不缓存残缺排名，目录失败不缓存且换 Key 后不交付', async () => {
+  let busy = false, pause = true, reset = false, directoryCalls = 0;
+  const chunks = [];
+  const { engine, client } = boardFixture({ busy: () => busy,
+    custom: ({ code }) => {
+      if (!code) return;
+      if (++directoryCalls === 1) return htBody([]);
+      return htBody(Array.from({ length: 1069 }, (_, i) => boardRow((600000 + i) + '.SH')));
+    },
+    quotes: fallbackFetch(1, keys => {
+      chunks.push(keys.length);
+      if (reset) client.reset();
+      if (pause) busy = true;
+      return html(keys.map(key => qqLine(key)).join(''));
+    }) });
+  const run = (force = '0') => engine.run('sector-stocks', { source: 'hithink', code: conceptCode, force });
+  await assert.rejects(run(), { code: 'data_unavailable' });
+  const partial = await run();
+  assert.equal(partial.pausedForScan, true);
+  assert.equal(partial.coverage.validQuoteCount, 40);
+  assert.deepEqual(chunks, [40]);
+  busy = pause = false;
+  const complete = await run();
+  assert.equal(complete.coverage.validQuoteCount, 1069);
+  assert.equal(complete.items.length, 30);
+  assert.equal(chunks.length, 28);
+  assert.equal(directoryCalls, 2);
+  reset = true;
+  await assert.rejects(run('1'), { status: 409, code: 'hithink_config_changed' });
+  assert.equal(chunks.length, 29);
 });

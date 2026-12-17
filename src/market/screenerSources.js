@@ -34,8 +34,11 @@ function board(row, type, qq) {
 
 export function currentBoard(board, ctx) {
   if (board.source === 'tencent') return true; // 腾讯榜没有逐板块时戳，仅作分类参考。
-  const quoteDate = getShanghaiTime(board.quoteObservedAt).dateStr;
-  return isMarketObservationCurrent({ quoteDate, quoteObservedAt: board.quoteObservedAt }, ctx.now, ctx.holidays);
+  if (!['eastmoney', 'hithink'].includes(board.source)) return false;
+  const quoteObservedAt = board.source === 'hithink' ? board.batchObservedAt : board.quoteObservedAt;
+  if (!Number.isSafeInteger(quoteObservedAt) || quoteObservedAt <= 0 || quoteObservedAt > ctx.now + 60000) return false;
+  const quoteDate = getShanghaiTime(quoteObservedAt).dateStr;
+  return isMarketObservationCurrent({ quoteDate, quoteObservedAt }, ctx.now, ctx.holidays);
 }
 
 export function eligibleQuote(q, { now, holidays, requiredDate }) {
@@ -132,9 +135,10 @@ async function sinaCandidates(context, ctx) {
 }
 
 /** 每批仅接受本批请求的键。腾讯验证或网络异常只影响本批，绝不修改主行情状态。 */
-async function fetchTencentBatchStocks(context, symbols, ctx, signal) {
+async function fetchTencentBatchStocks(context, symbols, ctx, signal, canContinue = () => true) {
   const quotes = [];
   for (let i = 0; i < symbols.length && !signal.aborted; i += 40) {
+    if (!canContinue()) break;
     const chunk = new Map(symbols.slice(i, i + 40).map(sym => [sym.tencentCode, sym]));
     const url = 'https://qt.gtimg.cn/q=' + [...chunk.keys()].join(',');
     const res = await readApiResponse(context, url, QQ_HEADERS, async response => {
@@ -186,7 +190,7 @@ export function screenerSources(fetchImpl, signal, ctx) {
     return Array.isArray(rows) ? rows : [];
   }
   return {
-    async boards(type, allowFallback = true) {
+    async eastmoneyBoards(type) {
       const fs = 'm:90 t:' + (type === 'industry' ? 2 : 3) + ' f:!50';
       const { rows, ...coverage } = await union([
         ['pct_page1', list(fs, 'f3', 100, 1, BOARD_FIELDS)], ['flow_page1', list(fs, 'f62', 100, 1, BOARD_FIELDS)]
@@ -198,7 +202,10 @@ export function screenerSources(fetchImpl, signal, ctx) {
       for (const b of rows) {
         if (!items.has(b.code) || b.quoteObservedAt > items.get(b.code).quoteObservedAt) items.set(b.code, b);
       }
-      if (items.size || !allowFallback) return { ...coverage, items: [...items.values()], source: 'eastmoney' };
+      return { ...coverage, items: [...items.values()], source: 'eastmoney' };
+    },
+    async tencentBoards(type) {
+      const items = new Map();
       const params = new URLSearchParams({ board_type: type === 'industry' ? 'hy' : 'gn', sort_type: 'priceRatio', direct: 'down', offset: 0, count: 100 });
       const res = await readApiResponse(context, 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?' + params, QQ_HEADERS).catch(() => null);
       const qq = res?.data?.data?.rank_list;
@@ -206,7 +213,10 @@ export function screenerSources(fetchImpl, signal, ctx) {
         const b = board(row, type, true);
         if (b && b.pctChange != null) items.set(b.code, b);
       }
-      return { ...coverage, items: [...items.values()], source: 'tencent' };
+      return { items: [...items.values()], source: 'tencent', degraded: true };
+    },
+    memberQuotes(symbols, canContinue) {
+      return fetchTencentBatchStocks(context, symbols, ctx, signal, canContinue);
     },
     async stocks(code) {
       const fs = code ? 'b:' + code : 'm:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23';

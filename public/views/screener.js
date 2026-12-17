@@ -33,20 +33,41 @@ function coverage(data) {
 }
 
 function boardList(data) {
-  return `<p class="hint">${data.source === 'tencent' ? '腾讯分类 · 不支持查看成分股' : '东财 · 涨幅与主力净流入各前 100 名的并集'}${coverage(data)} · ${fmtTime(data.capturedAt)}</p>
-    <div class="table-scroll"><table><thead><tr><th>板块</th><th>强度</th><th>涨跌幅</th><th>上涨占比</th><th>主力净流入</th><th>领涨股</th></tr></thead>
+  const pctOnly = data.rankingMode === 'pct_only';
+  let summary = `东财 · 涨幅榜与主力净流入榜并集 · 有效板块 ${data.items.length}${coverage(data)}`;
+  if (pctOnly) summary = `同花顺板块 · 按涨幅排序（缺广度与主力净流入） · 有效快照 ${data.items.length}/${data.catalogCount}`;
+  if (data.source === 'tencent') summary = '腾讯分类 · 不支持查看成分股';
+  return `<p class="hint">${summary} · 开始采集 ${fmtTime(data.capturedAt)}</p>
+    <div class="table-scroll"><table><thead><tr><th>板块</th>${pctOnly ? '<th>涨跌幅</th><th>批次时间</th>'
+      : '<th>强度</th><th>涨跌幅</th><th>上涨占比</th><th>主力净流入</th><th>领涨股</th>'}</tr></thead>
     <tbody>${data.items.map(b => `<tr><td>${b.drilldownSupported ?
-      `<button class="small" data-board="${esc(b.code)}">${esc(b.name)}</button>` : esc(b.name)}</td>
-      <td>${score(b.strengthScore)}</td><td class="${pctClass(b.pctChange)}">${fmtPct(b.pctChange)}</td>
-      <td>${percent(b.upRatio)}</td><td>${fmtMoney(b.mainNetInflow)}</td><td>${esc(b.leaderName || '—')}</td></tr>`).join('')}</tbody></table></div>`;
+      `<button class="small" data-board="${esc(b.code)}" data-board-source="${esc(b.source)}">${esc(b.name)}</button>` : esc(b.name)}</td>
+      ${pctOnly ? '' : `<td>${score(b.strengthScore)}</td>`}<td class="${pctClass(b.pctChange)}">${fmtPct(b.pctChange)}</td>
+      ${pctOnly ? `<td>${fmtTime(b.batchObservedAt)}</td>` :
+        `<td>${percent(b.upRatio)}</td><td>${fmtMoney(b.mainNetInflow)}</td><td>${esc(b.leaderName || '—')}</td>`}</tr>`).join('')}</tbody></table></div>`;
 }
 
+/** 成分目录仅供查看。只有通过实时报价核验的股票才显示排名与操作。 */
 function representatives(data, name) {
   const { pioneerLeader: p, coreLeader: c } = data;
   const leaders = p?.leaderRole === 'dual' ? [['双料代表', p]] : [['涨幅先锋', p], ['成交核心', c]];
-  return `<h2>${esc(name)} · 代表股</h2><p class="hint">按当日快照及 60 日涨幅识别，样本取涨幅前 60、成交额和净流入各前 20 的并集。${coverage(data)}</p>
+  const title = `<h2>${esc(name)} · 代表股</h2>`;
+  let description = `按当日快照及 60 日涨幅识别，样本取涨幅前 60、成交额和净流入各前 20 的并集。${coverage(data)}`;
+  let directory = '';
+  if (data.source === 'hithink') {
+    const { constituentTotal, shszCount, tradableCount, validQuoteCount } = data.coverage;
+    directory = `<details ${validQuoteCount ? '' : 'open'}><summary>查看同花顺成分目录（${constituentTotal} 只）</summary>
+      <div class="table-scroll"><table><thead><tr><th>代码</th><th>目录简称</th></tr></thead>
+      <tbody>${data.constituents.map(row => `<tr><td>${esc(row.code)}</td><td>${esc(row.name)}</td></tr>`).join('')}</tbody></table></div></details>`;
+    description = `同花顺成分 ${constituentTotal} 只 · 沪深 ${shszCount} 只 · 腾讯有效报价 ${validQuoteCount}/${tradableCount} 只候选`;
+    if (data.pausedForScan) description += ' · 实盘扫盘中，已暂停后续批次';
+    if (data.partialBudgetExceeded) description += ' · 报价查询超时，覆盖可能不全';
+    if (!validQuoteCount) return title + `<p class="hint">${description}</p><p class="badge warn">实时报价暂不可用，暂不可排名</p>` + directory;
+    description += ` · 基于已核验样本中的代表股 · 估算上涨占比 ${percent(data.estimatedUpRatio)}（不含平盘） · 缺主力净流入和 60 日涨幅`;
+  }
+  return title + `<p class="hint">${description}</p>
     <div class="filter-bar">${leaders.map(([title, s]) => `<span>${title}　<strong>${s ? esc(s.name) + ' ' + fmtPct(s.pctChange) : '暂无'}</strong></span>`).join('')}</div>
-    ${stocks(data.items)}`;
+    ${stocks(data.items)}${directory}`;
 }
 
 function trendResult(data) {
@@ -103,6 +124,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       `<button class="seg-btn ${key === tab ? 'active' : ''}" data-screen-tab="${key}">${text}</button>`).join('')}</div></div>
     ${tab === 'radar' ? renderRadarTable(state.data.radar) : `<section class="section section-body screener">
       <form id="screen-form">${tab === 'sectors' ? `<div class="actions">
+        <label>来源 <select name="source" class="inline-select">${options({ auto: '自动', eastmoney: '东方财富', hithink: '同花顺', tencent: '腾讯分类' }, draft.source)}</select></label>
         <label>板块 <select name="type" class="inline-select">${options({ industry: '行业', concept: '概念' }, draft.type)}</select></label>
         <label>排序 <select name="sort" class="inline-select">${options({ strength: '综合强度', pctChange: '涨幅', mainNetInflow: '主力净流入', upRatio: '上涨占比' }, draft.sort)}</select></label>
         <button class="primary">刷新板块</button></div>` :
@@ -144,6 +166,23 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
   const results = workspace.querySelector('#screen-results');
   const detail = workspace.querySelector('#screen-detail');
   let sequence = 0;
+  function updateSort(pctOnly) {
+    const sort = form.elements.sort;
+    sort.disabled = pctOnly;
+    sort.value = pctOnly ? 'pctChange' : draft.sort || 'strength';
+  }
+  if (tab === 'sectors') {
+    updateSort(form.elements.source.value === 'hithink');
+    form.onchange = () => {
+      sequence++;
+      updateSort(form.elements.source.value === 'hithink');
+      for (const root of [detail, results]) {
+        delete root.dataset.screenerExpires;
+        root.textContent = '';
+      }
+      results.textContent = '请刷新板块查看所选榜单。';
+    };
+  }
   async function load(root, request, template) {
     const serial = ++sequence;
     delete root.dataset.screenerExpires;
@@ -154,12 +193,13 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       const expires = Date.parse(data.validUntil);
       root.dataset.screenerExpires = String(Number.isFinite(expires) ? expires : 0);
       if (expire(root)) return;
+      if (root === results && tab === 'sectors') updateSort(data.rankingMode === 'pct_only');
       root.innerHTML = template(data);
       setTimeout(() => { if (root.isConnected) expire(root); }, Math.max(0, expires - Date.now()));
       bindActions(root);
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
         detail.scrollIntoView({ block: 'start' });
-        void load(detail, () => api.getSectorStocks({ code: btn.dataset.board }), data => representatives(data, btn.textContent));
+        void load(detail, () => api.getSectorStocks({ code: btn.dataset.board, source: btn.dataset.boardSource }), data => representatives(data, btn.textContent));
       };
     } catch (error) {
       if (active() && serial === sequence) root.textContent = error.message;
@@ -173,7 +213,10 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     form.oninput();
     delete detail.dataset.screenerExpires;
     detail.textContent = '';
-    if (tab === 'sectors') return load(results, () => api.getSectors({ type: draft.type, sort: draft.sort, force: force ? 1 : 0 }), boardList);
+    if (tab === 'sectors') {
+      const sort = draft.source === 'hithink' ? 'pctChange' : draft.sort || 'strength';
+      return load(results, () => api.getSectors({ type: draft.type, source: draft.source, sort, force: force ? 1 : 0 }), boardList);
+    }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
     return load(results, () => api.runUptrendScreener({ ...numbers, onlyBollV2: draft.onlyBollV2, force }), trendResult);
   }

@@ -1,3 +1,4 @@
+import { ScreenerBoards } from './market/screenerBoards.js';
 import { AppError, busyError, decimal, integer } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
 import { historyCalendarKey, marketHistoryVersion } from './market/history.js';
@@ -17,15 +18,18 @@ function paramsFor(route, input) {
   }
   if (!['', '0', '1'].includes(force)) throw new AppError('刷新参数无效');
   if (route === 'sectors') {
-    const { type = 'industry', sort = 'strength' } = input;
+    const { type = 'industry', sort = 'strength', source = 'auto' } = input;
+    if (!['auto', 'eastmoney', 'hithink', 'tencent'].includes(source)) throw new AppError('板块来源无效');
     if (!['industry', 'concept'].includes(type) || !['strength', 'pctChange', 'mainNetInflow', 'upRatio'].includes(sort)) {
       throw new AppError('板块类型或排序无效');
     }
-    return { type, sort, force: force === '1' };
+    return { type, sort, source, force: force === '1' };
   }
-  const { code = '', limit = '30' } = input;
-  if (!/^BK\d{4,6}$/i.test(code) || !/^\d+$/.test(limit)) throw new AppError('板块代码或条数无效');
-  return { code: code.toUpperCase(), limit: integer(Number(limit), '条数', 5, 60), force: force === '1' };
+  const { code = '', limit = '30', source = '' } = input;
+  const validCode = source === 'hithink' ? /^\d{6}\.TI$/i.test(code)
+    : ['', 'eastmoney'].includes(source) && /^BK\d{4,6}$/i.test(code);
+  if (!validCode || !/^\d+$/.test(limit)) throw new AppError('板块来源、代码或条数无效');
+  return { source: source || 'eastmoney', code: code.toUpperCase(), limit: integer(Number(limit), '条数', 5, 60), force: force === '1' };
 }
 
 function unavailable() {
@@ -41,8 +45,10 @@ function phase(m) {
 export class ScreenerService {
   #cache = new Map();
   #pending;
+  #boards;
 
   constructor({ getSettings, getBenchmarkHistory, getSourceDomain, hithinkClient, isLiveScanBusy, now = Date.now, fetchImpl = fetch }) {
+    this.#boards = new ScreenerBoards({ hithinkClient, isLiveScanBusy, now });
     Object.assign(this, { getSettings, getBenchmarkHistory, getSourceDomain, hithinkClient, isLiveScanBusy, now, fetchImpl });
   }
 
@@ -60,8 +66,8 @@ export class ScreenerService {
     const cfg = activeHithinkConfig(settings);
     const client = this.hithinkClient;
     const epoch = cfg && client ? client.bindConfig(cfg) : client?.epoch;
-    const stamp = JSON.stringify([domain, version, requiredDate, clock.dateStr, phase(clock.minutesOfDay), calendar, epoch]);
-    return { now, settings, holidays, requiredDate, stamp, epoch, day: clock.dateStr, benchmarkBars: version ? snapshot.raw : [],
+    const stamp = JSON.stringify([domain, version, requiredDate, clock.dateStr, phase(clock.minutesOfDay), calendar, epoch, Boolean(cfg)]);
+    return { now, settings, cfg, calendar, holidays, requiredDate, stamp, epoch, day: clock.dateStr, benchmarkBars: version ? snapshot.raw : [],
       useHithink: Boolean(cfg && client && client.throttledUntil <= now && !this.isLiveScanBusy()) };
   }
 
@@ -95,7 +101,7 @@ export class ScreenerService {
       if (nextMinute < until && !currentQuotes(quotes, { ...ctx, now: nextMinute })) until = nextMinute;
       if (until <= current.now) throw busyError('行情已过期，请重新筛选', 'screener_changed');
       result.validUntil = new Date(until).toISOString();
-      if (!signal.aborted) {
+      if (!signal.aborted && !result.pausedForScan && !(result.constituents && !result.items.length)) {
         if (this.#cache.size >= 40) this.#cache.delete(this.#cache.keys().next().value);
         this.#cache.set(key, { quotes, result, until });
       }
@@ -110,11 +116,8 @@ export class ScreenerService {
 
   async #collect(route, params, ctx, signal) {
     const sources = screenerSources(this.fetchImpl, signal, ctx);
-    if (route === 'sectors') {
-      const boards = await sources.boards(params.type);
-      if (!boards.items.length) unavailable();
-      return { quotes: boards.items, result: { ...boards, items: scoreSectors(boards.items, params.sort) } };
-    }
+    if (route === 'sectors') return this.#boards.sectors(params, sources, ctx, signal);
+    if (params.source === 'hithink') return this.#boards.members(params, sources, ctx, signal);
     const { lists, industry } = params.code
       ? { lists: await sources.stocks(params.code) }
       : await this.#candidates(signal, ctx);
@@ -122,7 +125,7 @@ export class ScreenerService {
     if (!stocks.length && !conflictCount) unavailable();
     const stats = { received, unique: stocks.length, conflictCount, missingCount: 0, timeoutCount: 0 };
     if (params.code) {
-      return { quotes: stocks, result: { stats, ...coverage, ...identifySectorLeaders(stocks),
+      return { quotes: stocks, result: { source: 'eastmoney', stats, ...coverage, ...identifySectorLeaders(stocks),
         items: stocks.sort(rankBy('pctChange')).slice(0, params.limit) } };
     }
     const hotIndustries = industry?.items.length
@@ -196,7 +199,7 @@ export class ScreenerService {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
     const primary = new AbortController();
     const em = screenerSources(this.fetchImpl, AbortSignal.any([deadline, primary.signal, AbortSignal.timeout(3500)]), ctx);
-    const industry = em.boards('industry', false).catch(() => ({ items: [], degraded: true }));
+    const industry = em.eastmoneyBoards('industry').catch(() => ({ items: [], degraded: true }));
     const lists = await em.stocks();
     this.hithinkClient?.assertEpoch(ctx.epoch);
     if (lists.stocks.length || lists.conflictCount) {
