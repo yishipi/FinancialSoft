@@ -331,6 +331,7 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     const wasOffline = state.offline;
     state.data = data;
+    if (state.view === 'sandboxes' && data.dataEngine !== 'legacy') state.view = 'settings';
     document.querySelector('nav [data-view="screener"]').hidden = data.marketGateway?.mode === 'native';
     if (data.marketGateway?.mode === 'native' && state.view === 'screener') state.view = 'dashboard';
     state.lastSyncedAt = new Date().toISOString();
@@ -518,7 +519,7 @@ function render({ refreshSettings = false } = {}) {
   destroyActiveCharts();
   workspace.setAttribute('aria-busy', 'false');
   document.querySelectorAll('nav button').forEach(btn => {
-    if (btn.dataset.view === state.view) btn.setAttribute('aria-current', 'page');
+    if (btn.dataset.view === parentView(state.view)) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
   });
 
@@ -536,6 +537,7 @@ function render({ refreshSettings = false } = {}) {
   renderedView = state.view;
   state.renderedOffline = state.offline;
   views[state.view]?.(viewContext);
+  renderSubnavigation();
   workspace.querySelectorAll('.table-scroll').forEach((table, index) => { table.scrollLeft = tableOffsets[index] ?? 0; });
   lastRenderedBacktestHealth = isBacktestView(state.view) ? backtestHealthKey(state.data, state.view) : null;
   workspace.querySelectorAll('details[data-detail-id]').forEach(details => {
@@ -624,6 +626,36 @@ async function promptMarketVerification() {
 
 function strategyLabel(id) {
   return state.data.strategies.labels[id] || id;
+}
+
+// 二级入口仍经过 navigate，以保留草稿、离开确认和时效复验。
+const viewGroups = {
+  backtest: { backtest: '策略回测', matrix: '回测矩阵', signals: '买卖信号' },
+  settings: { settings: '系统与通知', sandboxes: '行情通道与沙盒' }
+};
+
+function parentView(view) {
+  return Object.keys(viewGroups).find(group => Object.hasOwn(viewGroups[group], view)) ?? view;
+}
+
+function renderSubnavigation() {
+  const group = parentView(state.view);
+  if (!viewGroups[group] || (group === 'settings' && state.data.dataEngine !== 'legacy')) return;
+  const tabs = document.createElement('div');
+  tabs.className = 'seg-group workspace-tabs';
+  tabs.setAttribute('role', 'group');
+  tabs.setAttribute('aria-label', group === 'settings' ? '系统设置' : '回测与信号');
+  for (const [view, label] of Object.entries(viewGroups[group])) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.subview = view;
+    button.className = 'seg-btn' + (view === state.view ? ' active' : '');
+    button.setAttribute('aria-pressed', String(view === state.view));
+    button.textContent = label;
+    button.onclick = () => navigate(view);
+    tabs.append(button);
+  }
+  workspace.prepend(tabs);
 }
 
 /** 从设置页离开后，所有实时视图共用同一次行情核验。 */

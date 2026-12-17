@@ -1492,7 +1492,8 @@ test('Chrome 可保存环境变量选中的当前档，热切换按钮跨 8 秒�
     const page = await browser.newPage();
     await page.clock.install();
     await page.goto(app.launchUrl);
-    await page.locator('nav [data-view="sandboxes"]').click();
+    await page.locator('nav [data-view=settings]').click();
+    await page.locator('[data-subview=sandboxes]').click();
     const configLabel = page.locator('.algo-card .algo-desc strong');
     const selectedHybrid = page.locator('[data-market-mode="hybrid"][aria-pressed="true"]');
     assert.match(await selectedHybrid.innerText(), /保存/);

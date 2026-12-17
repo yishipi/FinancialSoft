@@ -426,6 +426,8 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
       assert.equal(payload[key], disabled[key]);
     }
     await page.locator('#editor').waitFor({ state: 'hidden' });
+    // 保存成功后仍会异步刷新账本，等到原生端模拟请求完成后再释放浏览器上下文。
+    await page.unrouteAll({ behavior: 'wait' });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

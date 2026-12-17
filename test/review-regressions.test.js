@@ -2278,7 +2278,7 @@ test('Chrome 轮询抢占导航请求仍完成渲染，Cron 只展示当前预�
     await page.locator('#bt-form').waitFor();
     assert.equal(await page.locator('#workspace').getAttribute('aria-busy'), 'false');
     releaseState.resolve();
-    await page.locator('nav [data-view=signals]').click();
+    await page.locator('[data-subview=signals]').click();
     const cronStarted = Promise.withResolvers();
     await page.route('**/api/cron/preview', async route => {
       const { expression } = route.request().postDataJSON();
@@ -2383,14 +2383,23 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
         assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), 'settings');
         page.once('dialog', dialog => dialog.accept());
       }
-      await page.locator(`nav [data-view="${view}"]`).click();
-      assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), view);
+      const parent = { signals: 'backtest', sandboxes: 'settings' }[view] ?? view;
+      await page.locator(`nav [data-view="${parent}"]`).click();
+      if (view !== parent) {
+        await page.locator(`[data-subview="${view}"]`).click();
+        await page.locator(`[data-subview="${view}"][aria-pressed=true]`).waitFor();
+      }
+      assert.equal(await page.locator('nav [aria-current="page"]').getAttribute('data-view'), parent);
       if (view === 'settings') {
         await page.locator('[name="smtp.host"]').fill('smtp.fixture.test');
         await page.locator('[name="smtp.user"]').fill('user@example.test');
         await page.locator('[name="smtp.pass"]').fill('smtp-draft');
         await page.locator('[name="smtp.to"]').fill('receiver@example.test');
         await page.locator('[name="push.bark.deviceKey"]').fill('bark-draft');
+        const stay = page.waitForEvent('dialog').then(dialog => dialog.dismiss());
+        await page.locator('[data-subview=sandboxes]').click();
+        await stay;
+        assert.equal(await page.locator('[name="smtp.pass"]').inputValue(), 'smtp-draft');
         await page.locator('#btn-test-mail').click();
         await page.getByText('测试邮件已发送，请查收收件箱', { exact: true }).waitFor();
         await page.locator('[data-test-push=bark]').click();

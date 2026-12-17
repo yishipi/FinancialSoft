@@ -1,6 +1,6 @@
 import { AppError, busyError, hasValidOhlc, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol, requireListedSymbolName } from './input.js';
 import { matchesFinalQuote, priceTick } from './priceBasis.js';
-import { expectedTradingDates, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, isQuoteTradePending, parseHolidays, tradingDateEvidence } from './tradingClock.js';
+import { expectedTradingDates, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, quoteTradePendingReason, parseHolidays, tradingDateEvidence } from './tradingClock.js';
 import { CHANDELIER_ATR_LOOKBACK, chandelierHistoryStart, hasChandelierCheckpoint, holdingValuationStatus, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { MarketHistory, extractSegmentedHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
 import { resolveStyleBenchmarkSpec } from './market/styleBenchmark.js';
@@ -433,7 +433,9 @@ export class SandboxMarketCollector {
         useSnapshot: snapshot => {
           const daily = alignLatestDailyBar(snapshot.adjusted, quote, symbol);
           if (current && daily.aligned !== true) {
-            throw new AppError('实时报价与日 K 尚未对齐', { code: 'data_unavailable', status: 502 });
+            const error = new AppError('实时报价与日 K 尚未对齐', { code: 'data_unavailable', status: 502 });
+            error.skipReason = 'unaligned';
+            throw error;
           }
           return { quote, snapshot, daily, dailyKlineError: '' };
         }
@@ -634,21 +636,27 @@ export class SandboxMarketCollector {
 
   /** 轮动等实时消费者读取已对齐的日期与报价。 */
   async collectDailyView(sym, limit, prefetchedQuote = null) {
-    return await this.#withPrimarySandbox(async ({ context }) => {
-      const quote = await this.fetchQuoteWithFallback(context, sym.secid, sym.tencentCode, sym.code, prefetchedQuote);
-      const holidays = parseHolidays(this.store.settings().holidays);
-      if (!isMarketQuoteCurrent(quote, this.now(), holidays) || isQuoteTradePending(quote)) {
-        return { bars: [], aligned: false, quote: null };
-      }
-      const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, { limit });
-      if (pair.error) throw pair.error;
-      if (!pair.daily.aligned || !isMarketQuoteCurrent(pair.quote, this.now(), holidays) || isQuoteTradePending(pair.quote)) {
-        return { bars: [], aligned: false, quote: null };
-      }
-      return { bars: continuousDailyWindow(pair.daily.bars.slice(-limit), [], holidays).bars,
-        aligned: true, name: pair.quote.name, quote: pair.quote, marketHistoryRevision: pair.snapshot.priceRevision,
-        marketHistoryLastDate: pair.snapshot.raw.at(-1)?.date };
-    });
+    const skipped = (skipReason, error) => ({ bars: [], aligned: false, quote: null, skipReason, error });
+    try {
+      return await this.#withPrimarySandbox(async ({ context }) => {
+        const holidays = parseHolidays(this.store.settings().holidays);
+        const checkQuote = quote => isMarketQuoteCurrent(quote, this.now(), holidays)
+          ? quoteTradePendingReason(quote) : 'quote_unverified';
+        const quote = await this.fetchQuoteWithFallback(context, sym.secid, sym.tencentCode, sym.code, prefetchedQuote);
+        const pending = checkQuote(quote);
+        if (pending) return skipped(pending);
+        const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, { limit });
+        if (pair.error) throw pair.error;
+        const afterRead = checkQuote(pair.quote);
+        if (afterRead || !pair.daily.aligned) return skipped(afterRead || 'unaligned');
+        const bars = continuousDailyWindow(pair.daily.bars.slice(-limit), [], holidays).bars;
+        return { bars, aligned: true, name: pair.quote.name, quote: pair.quote,
+          skipReason: bars.length < 30 ? 'insufficient_bars' : '',
+          marketHistoryRevision: pair.snapshot.priceRevision, marketHistoryLastDate: pair.snapshot.raw.at(-1)?.date };
+      });
+    } catch (error) {
+      return skipped(error.skipReason || 'fetch_failed', error);
+    }
   }
 
   /** 历史日线与实时组合只使用新鲜报价锚点，上游过期报价不否决已收盘日线。 */

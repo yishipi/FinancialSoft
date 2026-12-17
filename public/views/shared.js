@@ -59,10 +59,107 @@ export function watchSignalPauseReason(item, signal, { scanner, offline, marketP
     (independentExit ? '' : marketPause);
 }
 
-/** 导航角标和自选筛选采用同一组仍可处理的标的。 */
-export function hasWatchIssue(item, signal, { scanner = {}, offline } = {}) {
-  return Boolean(item?.enabled && !offline && (watchSignalPauseReason(item, signal, { scanner, offline }) ||
-    (item.positionStatus === 'holding' && (item.stopStage === 'needs_review' || item.peakNeedsReview || item.valuationBasisPending))));
+/** 导航角标、账本筛选和驾驶舱共用异常依据，离线和停用单独展示。 */
+function watchNotices(item, paused, offline) {
+  if (!item.enabled || offline) return [];
+  const notices = paused ? [paused] : [];
+  if (item.positionStatus === 'holding') {
+    if (!item.valuationBasisPending && (item.stopStage === 'needs_review' || item.peakNeedsReview)) {
+      notices.push('持仓保护线待复核');
+    }
+    if (item.legacyStrategyMigrated) notices.push('原策略已下线，请确认当前策略');
+  }
+  return notices;
+}
+
+export function hasWatchIssue(item, signal, { scanner = {}, offline, marketPause } = {}) {
+  if (!item?.enabled || offline) return false;
+  return watchNotices(item, watchSignalPauseReason(item, signal, { scanner, offline, marketPause }), offline).length > 0;
+}
+
+/** 只根据最终动作分派待办。回接提示可解释买点，不能在观望或冷却时自行创造买点。 */
+function buyContext(item, sig) {
+  if (item.positionStatus !== 'sold_watch') return '观察买点';
+  const type = sig.levels.reentryHint?.type;
+  if (type === 'dip_reentry') return '折价接回';
+  if (type === 'breakout_reentry') return '右侧突破接回';
+  return sig.reasons?.some(reason => reason.includes('【绑定策略买点')) ? '绑定策略买点' : '待接回买点';
+}
+
+/** 一只标的只分配一次优先级。待办与折叠快照共用同一份时效、估值和仓位判断。 */
+export function buildDashboardTodos(watchlist, latestSignals, { scanner = {}, offline = false,
+  marketPause = scanner.marketDataError || scanner.marketDecisionError } = {}) {
+  const options = { scanner, offline, marketPause };
+  const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
+  const rows = [];
+  const seen = new Set();
+  for (const item of watchlist) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    const raw = latestSignals[item.secid];
+    const paused = watchSignalPauseReason(item, raw, options);
+    const sig = paused ? null : currentWatchSignal(item, raw);
+    const holding = item.positionStatus === 'holding';
+    const notices = watchNotices(item, paused, offline);
+    const issue = notices.length > 0;
+    let priority = '', label = '';
+    if (holding && ['sell', 'strong_sell'].includes(sig?.action)) {
+      priority = 'P1';
+      label = sig.levels.decisionBasis === 'chandelier_exit' ? '吊灯退出' : '持仓卖点';
+    } else if (holding && issue) {
+      priority = 'P2';
+      label = '持仓待处理';
+    } else if (['flat', 'sold_watch'].includes(item.positionStatus) && ['buy', 'strong_buy'].includes(sig?.action)) {
+      priority = 'P3';
+      label = buyContext(item, sig);
+    } else if (!holding && issue) {
+      priority = 'P4';
+      label = '行情待处理';
+    }
+    if (priority) counts[priority]++;
+    const quote = referenceQuoteForDisplay(item, raw, options);
+    const quickAction = resolvePauseQuickAction(item, paused, options);
+    rows.push({ item, sig, paused, quote, quickAction, priority, label, secondaryNotices: notices });
+  }
+  const todos = rows.filter(row => row.priority).sort((a, b) => a.priority.localeCompare(b.priority));
+  const enabled = rows.filter(row => row.item.enabled);
+  const status = offline ? '本机服务离线'
+    : !enabled.length ? '尚未完成扫描或暂无启用标的'
+    : marketPause || scanner.lastError || enabled.some(row => row.secondaryNotices.length) ? '部分行情暂停或异常'
+    : enabled.some(row => !row.sig) ? '尚未完成扫描或暂无启用标的'
+    : todos.length ? '' : '已核验，暂无待办';
+  return { rows, todos, counts, total: todos.length, status };
+}
+
+/** 15:00 调整布局；是否允许复盘和日线定稿仍由服务端分别核验。 */
+export function showReviewFirst(session, dailyReview) {
+  const tradingDay = !['weekend', 'holiday'].includes(session.phase);
+  return (tradingDay && session.time.minutesOfDay >= 900) ||
+    (!session.isTrading && dailyReview?.latest?.reviewDate === session.time.dateStr && dailyReview?.latest?.meta?.status === 'done');
+}
+
+/** 摘要只选一句可读依据，原始指标与策略解释保留在展开区。 */
+export function decisionReason(sig) {
+  if (!sig) return '';
+  const reasons = [sig.levels?.positionAdvice, ...(sig.reasons ?? []), ...(sig.risks ?? [])];
+  const plain = reasons.filter(Boolean).map(reason => reason.split(/[。；\n]/)[0])
+    .find(r => r && !/HMM|RSRS|卡尔曼|DTW|协整/i.test(r));
+  return plain?.replace(/【绑定策略(买点|卖点)\([^)]+\)】/, '绑定策略$1 · ') ||
+    (sig.action === 'hold' ? '等待更明确的方向' : '查看策略详情了解触发依据');
+}
+
+/** 持仓的专属策略优先于通用移动止盈，未核验的保护价不参与展示。 */
+export function renderHoldingDefense(item, sig, options) {
+  if (item.positionStatus !== 'holding') return '';
+  if (item.preferredStrategy === 'atr_vol_trend') return renderChandelierRisk(item, sig, options);
+  if (item.valuationBasisPending) return '<span class="hint">成本待确认</span>';
+  if (item.preferredStrategy === 'boll_top_bottom_v2') {
+    return `<div class="hint">固定止损 6.5% · ${item.costPrice > 0 ? fmtPrice(item.costPrice * 0.935) : '成本待确认'}</div>`;
+  }
+  if (item.peakNeedsReview) return '<div class="hint">历史峰值待复核</div>';
+  const stop = sig?.levels?.trailingStopPrice;
+  return stop > 0 ? `<strong class="down">移动止盈线 ${fmtPrice(stop)}</strong>`
+    : '<div class="hint">浮盈满 +8% 启动追踪止盈</div>';
 }
 
 /** 面向普通投资者的专业术语通俗说明词典（鼠标悬停或键盘聚焦 ⓘ 时显示）。 */
@@ -159,9 +256,9 @@ export function renderPositionBadge(item) {
 /**
  * Q5 安全底线：决策暂停时仅展示当日已观测到的参考价，跨日/离线一律返回 null，且严禁用于交易弹窗预填。
  */
-export function referenceQuoteForDisplay(item, signal, { scanner, offline } = {}) {
+export function referenceQuoteForDisplay(item, signal, { scanner, offline, marketPause } = {}) {
   if (!item?.enabled || offline || !signal || !(signal.price > 0)) return null;
-  const paused = watchSignalPauseReason(item, signal, { scanner: scanner || {}, offline });
+  const paused = watchSignalPauseReason(item, signal, { scanner: scanner || {}, offline, marketPause });
   const live = paused ? null : currentWatchSignal(item, signal);
   const observedPrevClose = signal.levels?.quotePrevClose;
   const prevClose = signal.referenceQuoteCurrent && Number.isFinite(observedPrevClose) && observedPrevClose > 0

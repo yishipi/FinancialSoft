@@ -260,7 +260,8 @@ test('Chrome 在看板和持仓提供策略迁移确认，流水保留原策略�
     assert.equal((await confirmed).status(), 200);
     await page.getByRole('button', { name: '确认使用当前策略' }).waitFor({ state: 'detached' });
     assert.equal(app.store.watchItem(item.id).legacyStrategyMigrated, null);
-    await page.locator('nav [data-view=signals]').click();
+    await page.locator('nav [data-view=backtest]').click();
+    await page.locator('[data-subview=signals]').click();
     await page.getByText(LEGACY_STRATEGY_LABELS.rsrs, { exact: true }).waitFor();
   } finally {
     try { await browser?.close(); } finally {

@@ -1,6 +1,6 @@
 import { AppError, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from './input.js';
 import { calcKalmanTrend, detectMarketRegimeHMM, precomputeRSRSSeries } from './shortTermMath.js';
-import { isMarketQuoteCurrent, parseHolidays } from './tradingClock.js';
+import { getMarketSession, isCallAuctionMinute, isMarketQuoteCurrent, parseHolidays } from './tradingClock.js';
 
 /** 主流高流动性宽基 + 行业赛道 ETF 轮动观察池（18 只，附交易所已核验上市日期） */
 export const RADAR_ETF_POOL = [
@@ -61,11 +61,14 @@ async function collectSectorRotationRadar(collector, store) {
   ]);
 
   const items = [];
+  const observations = [];
   for (const e of entries) {
     try {
-      const { bars, aligned, name, quote: alignedQuote, marketHistoryRevision, marketHistoryLastDate } =
+      const { bars, aligned, name, quote: alignedQuote, marketHistoryRevision, marketHistoryLastDate, skipReason, error } =
         await collector.collectDailyView(e.sym, 160, quoteMap.get(e.sym.tencentCode));
-      if (bars.length < 30 || !aligned || !alignedQuote) continue;
+      if (error) noteFailure(error);
+      if (skipReason !== 'fetch_failed' && skipReason !== 'quote_unverified') observations.push(skipReason);
+      if (skipReason || bars.length < 30 || !aligned || !alignedQuote) continue;
 
       const closes = bars.map(b => b.close);
       const lastClose = alignedQuote?.price ?? closes.at(-1);
@@ -120,10 +123,16 @@ async function collectSectorRotationRadar(collector, store) {
 
   items.sort((a, b) => b.radarScore - a.radarScore);
   const now = collector.now?.() ?? Date.now();
+  const holidays = parseHolidays(store.settings().holidays);
   const snapshot = currentRadarSnapshot({ capturedAt: new Date(now).toISOString(), all: items, poolSize: entries.length },
-    store, now, parseHolidays(store.settings().holidays), null);
+    store, now, holidays, null);
   if (!snapshot.rankedCount) {
-    const error = verification ?? new AppError('轮动雷达未取得可核验的 ETF 行情，请稍后重新扫描', { status: 502, code: 'data_unavailable' });
+    const session = getMarketSession(now, holidays);
+    const auction = session.isTrading && isCallAuctionMinute(session.time.minutesOfDay) &&
+      observations.length > 0 && observations.every(reason => reason === 'call_auction');
+    const message = auction ? '当前处于集合竞价未撮合时段，请撮合完成后再扫描'
+      : '轮动雷达未取得可核验的 ETF 行情，请稍后重新扫描';
+    const error = verification ?? new AppError(message, { status: 502, code: 'data_unavailable' });
     store.setRadarFailure(error);
     throw error;
   }

@@ -1,7 +1,7 @@
 import { esc, fmtPct, fmtPrice, fmtSignedYuan, kindLabel, pctClass } from '../format.js';
 import {
-  bindStrategyMigrationActions, currentWatchSignal, hasWatchIssue, infoTip, referenceQuoteForDisplay,
-  renderChandelierRisk, renderDimBars, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
+  bindStrategyMigrationActions, currentWatchSignal, hasWatchIssue, decisionReason, referenceQuoteForDisplay,
+  renderHoldingDefense, renderDimBars, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
   summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
 
@@ -69,12 +69,11 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
     <section class="section">
       <div class="table-scroll">
         <table>
-          <thead><tr><th>标的 / 专属策略</th>${positions ? '<th>仓位账本与保护线</th>' : ''}<th>实时价格</th><th>评分与建议</th><th>自定义价位</th><th>多维详情 ${infoTip('fiveDim', '五维综合评分')}</th><th>操作</th></tr></thead>
+          <thead><tr><th>标的 / 专属策略</th>${positions ? '<th>仓位账本与保护线</th>' : ''}<th>实时价格</th><th>建议与依据</th><th>详情</th><th>操作</th></tr></thead>
           <tbody>
             ${visible.length ? visible.map(({ item, paused, sig, quote, weightInfo, profitPct, quickAction }) => {
               const currentPosition = sig?.levels;
               const peak = item.peakNeedsReview ? null : currentPosition?.peakPrice ?? item.peakPrice;
-              const trailingStop = item.peakNeedsReview ? null : currentPosition?.trailingStopPrice;
               const buyLabel = item.positionStatus === 'holding' ? '更新持仓'
                 : positions ? '标记买入' : '我买了';
               const curStrat = item.preferredStrategy || 'auto';
@@ -98,36 +97,33 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
                       <div class="hint mt-4">${item.valuationBasisPending ? '原账本成本（待确认）' : '成本'}：${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</div>
                       ${weightInfo ? `<div class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占 ${weightInfo.weightPct}%` : ''}</div>` : ''}
                       <div class="hint">最高价：${fmtPrice(peak)}</div>
-                      ${item.preferredStrategy === 'atr_vol_trend' ? renderChandelierRisk(item, sig, options) : item.preferredStrategy === 'boll_top_bottom_v2' ? `<div class="hint">固定止损 6.5% · ${!item.valuationBasisPending && item.costPrice > 0 ? fmtPrice(item.costPrice * 0.935) : '成本待确认'}</div>` : trailingStop ? `<div class="hint down"><strong>移动止盈线：${fmtPrice(trailingStop)}</strong></div>`
-                        : item.peakNeedsReview ? '<div class="hint">历史峰值待复核</div>' : '<div class="hint">浮盈满+8%自动启动追踪止盈</div>'}` : ''}
+                      ${renderHoldingDefense(item, sig, options)}` : ''}
                     ${item.positionStatus === 'sold_watch' ? `
-                      <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>
-                      ${currentPosition?.reentryHint ? `<div class="pos-banner ${currentPosition.reentryHint.type === 'waiting' ? '' : 'buy'}"><strong>${esc(currentPosition.reentryHint.label)}</strong><br>${esc(currentPosition.reentryHint.reason)}</div>` : ''}` : ''}
+                      <div class="hint mt-4">上次卖价：${fmtPrice(item.lastSellPrice)}</div>` : ''}
                   </td>` : ''}
                   <td class="num ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
                     ${quote ? `<strong>${fmtPrice(quote.price)}</strong><br>${fmtPct(quote.pctChange)}${quote.unverified ? '<br><span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}
                     ${profitPct != null ? `<br><small class="${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)}</small>` : ''}
                   </td>
                   <td>
-                    ${sig ? `<span class="badge ${sig.action}">${esc(sig.actionLabel)}</span>${sig.dimensions.length ? `<div class="hint mt-4">评分 ${sig.score}/100 · 置信 ${sig.confidence}%</div>` : ''}`
+                    ${sig ? `<span class="badge ${sig.action}">${esc(sig.actionLabel)}</span><div class="hint mt-4">${esc(decisionReason(sig))}</div>`
                       : paused ? `<span class="badge warn">行情判断已暂停</span><div class="hint mt-4">${esc(paused)}</div>` : '<span class="muted">待扫描</span>'}
                     ${quickAction ? `<div class="quick-fix-row"><button type="button" class="mini-btn" data-quick-fix="${esc(quickAction.type)}" data-fix-watch="${esc(item.id)}">${esc(quickAction.label)}</button></div>` : ''}
-                    ${currentPosition?.positionAdvice ? `<div class="pos-banner sell">${esc(currentPosition.positionAdvice)}</div>` : ''}
-                  </td>
-                  <td class="num">
-                    <div class="hint">买目标：${fmtPrice(item.targetBuyPrice)}</div>
-                    <div class="hint">卖目标：${fmtPrice(item.targetSellPrice)}</div>
-                    <div class="hint">止损线：${fmtPrice(item.stopLossPrice)}</div>
                   </td>
                   <td class="dim-cell">
-                    ${sig?.dimensions.length ? `
-                      <details data-detail-id="watch-${esc(item.id)}">
-                        <summary>展开五维得分与理由</summary>
-                        <div class="dim-list mt-8">${renderDimBars(sig.dimensions)}</div>
+                    <details data-detail-id="watch-${esc(item.id)}">
+                      <summary>价格与策略详情</summary>
+                      <div class="hint mt-4">买目标：${fmtPrice(item.targetBuyPrice)} · 卖目标：${fmtPrice(item.targetSellPrice)} · 止损线：${fmtPrice(item.stopLossPrice)}</div>
+                      ${currentPosition?.reentryHint ? `<div class="pos-banner"><strong>${esc(currentPosition.reentryHint.label)}</strong><br>${esc(currentPosition.reentryHint.reason)}</div>` : ''}
+                      ${currentPosition?.positionAdvice ? `<div class="pos-banner sell">${esc(currentPosition.positionAdvice)}</div>` : ''}
+                      ${sig ? `
+                        ${sig.dimensions?.length ? `<div class="hint mt-4">评分 ${sig.score}/100 · 置信 ${sig.confidence}%</div>
+                          <div class="dim-list mt-8">${renderDimBars(sig.dimensions)}</div>` : '<span class="muted">个股保护线触发</span>'}
                         <ul class="reason-list">${sig.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
                         ${sig.risks?.length ? `<ul class="risk-list">${sig.risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}
                         ${sig.llmReview ? `<div class="llm-card"><strong>AI复核（${esc(sig.llmReview.verdict)}）：</strong>${esc(sig.llmReview.summary)}<div class="hint">${esc(sig.llmReview.caution)}</div></div>` : ''}
-                    </details>` : sig ? '<span class="muted">个股保护线触发</span>' : '<span class="muted">暂无快照</span>'}
+                      ` : '<span class="muted">暂无快照</span>'}
+                    </details>
                   </td>
                   <td>
                     <div class="actions">
@@ -148,7 +144,7 @@ function renderLedger({ workspace, navigate, state, render, openWatchDialog, ope
                     </div>
                   </td>
                 </tr>`;
-            }).join('') : `<tr><td colspan="${positions ? 7 : 6}" class="empty">${positions ? '暂无符合条件的持仓。' : watchlist.length ? '当前筛选条件下暂无标的。' : '还没有自选标的，点击右上角「+ 添加标的」。'}</td></tr>`}
+            }).join('') : `<tr><td colspan="${positions ? 6 : 5}" class="empty">${positions ? '暂无符合条件的持仓。' : watchlist.length ? '当前筛选条件下暂无标的。' : '还没有自选标的，点击右上角「+ 添加标的」。'}</td></tr>`}
           </tbody>
         </table>
       </div>

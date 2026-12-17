@@ -547,8 +547,9 @@ test('Chrome 可保存待重启的极简引擎，simple 隐藏旧通道操作，
   assert.equal(app.sandbox, null);
   ({ page, context } = await browserPage());
   await page.goto(app.launchUrl);
-  await page.locator('[data-view="sandboxes"]').click();
-  await page.getByText('当前使用极简直连引擎').waitFor();
+  await page.locator('[data-view="settings"]').click();
+  await page.getByText(/当前运行：极简直连/).waitFor();
+  assert.equal(await page.locator('[data-subview=sandboxes]').count(), 0);
   assert.equal(await page.locator('[data-market-mode]').count(), 0);
   assert.equal(await page.getByRole('heading', { name: '浏览器沙盒管理' }).count(), 0);
   await context.close();

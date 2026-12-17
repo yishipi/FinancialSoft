@@ -217,12 +217,20 @@ export function isMarketObservationCurrent(quote, nowMs, holidays = []) {
   return observed.dateStr === date && observed.minutesOfDay >= 900;
 }
 
-/** 实时报价的时间可以有效，竞价参考价和零成交报价仍要等待成交确认。 */
-export function isQuoteTradePending(quote) {
-  if (quote?.volume === 0) return true;
-  if (!Number.isFinite(quote?.quoteObservedAt)) return false;
-  const { minutesOfDay } = getShanghaiTime(quote.quoteObservedAt);
+/** 竞价参考价只有在撮合后才能用于决策，边界与会话标签分开。 */
+export function isCallAuctionMinute(minutesOfDay) {
   return (minutesOfDay >= 555 && minutesOfDay < 565) || (minutesOfDay >= 897 && minutesOfDay < 900);
+}
+
+export function quoteTradePendingReason(quote) {
+  if (Number.isFinite(quote?.quoteObservedAt) && isCallAuctionMinute(getShanghaiTime(quote.quoteObservedAt).minutesOfDay)) {
+    return 'call_auction';
+  }
+  return quote?.volume === 0 ? 'zero_volume' : '';
+}
+
+export function isQuoteTradePending(quote) {
+  return Boolean(quoteTradePendingReason(quote));
 }
 
 /** 返回该次报价所属交易日之前的 K 线，供日内策略读取昨日数据。 */

@@ -147,6 +147,9 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
 
     const nav = page.locator('nav');
     assert.equal(await nav.evaluate(el => getComputedStyle(el).position), 'fixed');
+    assert.equal(await nav.locator('button:visible').count(), 6);
+    assert.ok(await nav.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.equal(await page.locator('#workspace [style]').count(), 0);
     const navBox = await nav.boundingBox();
     assert.ok(Math.abs(navBox.y + navBox.height - 844) < 2);
 
@@ -550,6 +553,8 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     // 批量回测保留可核验的区间值，逐指标检查高亮和表尾统计。
     await page.locator('#btn-open-matrix').click();
     await page.getByRole('heading', { name: '回测矩阵', exact: true }).waitFor();
+    assert.equal(await page.locator('nav [aria-current]').getAttribute('data-view'), 'backtest');
+    assert.equal(await page.locator('[data-subview=matrix]').getAttribute('aria-pressed'), 'true');
     const batchStarted = Promise.withResolvers();
     const releaseBatch = Promise.withResolvers();
     let batchRequests = 0;
@@ -585,7 +590,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await page.locator('nav [data-view="watchlist"]').click();
       await etfRow.getByRole('button', { name: '回测', exact: true }).click();
       assert.equal(await page.locator('#bt-form [name="code"]').inputValue(), 'SH512880');
-      await page.locator('nav [data-view="matrix"]').click();
+      await page.locator('[data-subview="matrix"]').click();
     } finally {
       releaseBatch.resolve();
     }
@@ -651,7 +656,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     // 旧单标请求继续更新匹配的矩阵行，详情保持用户后来选择的标的和策略。
     await page.locator('nav [data-view="backtest"]').click();
     await page.locator('[data-bt-tab="factors"]').click();
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     await page.locator('[data-matrix-inspect-secid="1.600000"]').first().click();
     assert.equal(await page.locator('[data-bt-tab="single"]').getAttribute('aria-selected'), 'true');
     await page.getByText(/回测适配诊断 · 测试银行/).waitFor();
@@ -665,7 +670,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     try {
       await page.locator('#bt-form button[type="submit"]').click();
       await delayedRunStarted.promise;
-      await page.locator('nav [data-view="matrix"]').click();
+      await page.locator('[data-subview="matrix"]').click();
       await page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="asymmetric_reentry"]').click();
       await page.getByText(/回测适配诊断 · 证券ETF/).waitFor();
     } finally {
@@ -675,7 +680,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     assert.equal(await page.locator('#bt-form [name="code"]').inputValue(), 'SH512880');
     assert.equal(await page.getByText(/回测适配诊断 · 证券ETF/).count(), 1);
     assert.equal(await page.locator('.row-selected[data-bt-strat="asymmetric_reentry"]').count(), 1);
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     assert.equal(await page.locator('[data-matrix-inspect-secid="1.600000"][data-matrix-inspect-strat="vp_mean_reversion"]')
       .getByText('区间量价缺失 · 区间指标仅供查看').count(), 0);
 
@@ -687,10 +692,10 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('#bt-form button[type="submit"]').click();
     assert.equal((await (await single).json()).costs.initialCapital, 10_000);
     await page.getByText(/初始资金 ¥10,000 ·/).waitFor();
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     await page.locator('[data-matrix-inspect-secid="1.600000"]').first().click();
     await page.getByText(/初始资金 ¥100,000 ·/).waitFor();
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
 
     // 矩阵内直接将测试银行绑定为某策略
     const bindBtn = page.locator('[data-matrix-bind-secid="1.600000"]').first();
@@ -709,7 +714,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await staleCell.click();
     await page.getByText('行情已更新，此结果仅供查看，请重新回测后绑定。').waitFor();
     assert.equal(await page.locator('[data-bind-strat]').count(), 0);
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     const retest = page.waitForRequest('**/api/backtest/run');
     await page.locator(`[data-matrix-retry="${etfItem.id}"]`).click();
     const retryBody = (await retest).postDataJSON();
@@ -719,7 +724,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
 
     const removed = app.store.findWatchBySecid('1.600000');
     app.store.deleteWatchItem(removed.id, removed.decisionRevision);
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     const removedRefresh = page.waitForResponse('**/api/state');
     await page.clock.fastForward(8000);
     await removedRefresh;
@@ -738,7 +743,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     try {
       await page.locator('#btn-bt-rebuild').click();
       await rebuildStarted.promise;
-      await page.locator('nav [data-view="matrix"]').click();
+      await page.locator('[data-subview="matrix"]').click();
       await page.locator('#btn-batch-watchlist:disabled').waitFor();
     } finally { releaseRebuild.resolve(); }
     await page.locator('#btn-batch-watchlist:not(:disabled)').waitFor();
@@ -779,7 +784,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     }
     assert.equal((await (await inexpensiveRun).json()).costs.minCommission, 0);
     await page.getByText(/最低佣金 ¥0 .*免五/).waitFor();
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     const styleCell = page.locator('[data-matrix-inspect-secid="1.512880"][data-matrix-inspect-strat="atr_vol_trend"]');
     // 补图直接失败或返回带验证标记的结果时，都复用现有验证弹窗。
     await page.route('**/api/backtest/run', route => route.fulfill({ status: 502,
@@ -792,7 +797,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     };
     await openDetailWithVerification();
     await page.getByText('基准行情需要验证', { exact: true }).waitFor();
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     await page.route('**/api/backtest/run', async route => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...await response.json(), verificationRequired: true } });
@@ -802,7 +807,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.locator('#bt-kline-box .kline-canvas canvas').first().waitFor();
 
     // 仅风格基准更新，矩阵保留其余策略，并显示单行重测和准确失效原因。
-    await page.locator('nav [data-view="matrix"]').click();
+    await page.locator('[data-subview="matrix"]').click();
     app.store.invalidateMarketHistory('sh000300');
     await page.clock.fastForward(8000);
     await page.getByText('第 9 套基准已更新').waitFor();

@@ -174,10 +174,6 @@ textarea { min-height: 70px; resize: vertical; }
 .pos-banner.buy { border-color: var(--up-border); background: var(--up-bg); color: #991b1b; }
 .pos-banner.sell { border-color: var(--down-border); background: var(--down-bg); color: #115e59; }
 
-.radar-grid { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.radar-card { padding: 13px 15px; border-radius: 10px; border: 1px solid var(--border); background: #fcfdff; }
-.radar-card header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.radar-score { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 
 .push-grid { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .push-block { padding: 13px 15px; border: 1px solid var(--border); border-radius: 9px; background: #fbfcff; }
@@ -307,7 +303,6 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .index-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-col, .settings-grid, .push-grid { grid-template-columns: 1fr; }
-  .radar-grid { grid-template-columns: 1fr; }
 }
 /* M2: 离线日 K 线买卖点叠加图（严格零内联样式，静态署名） */
 .kline-box {
@@ -469,5 +464,19 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 .screener h2 { font-size: 16px; }
 #screen-detail:not(:empty), #screen-results:not(:empty) { margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 14px; }
 @media (min-width: 901px) {
-  nav [data-view="screener"], nav [data-view="signals"] { margin-top: 12px; }
+  nav [data-view="backtest"] { margin-top: 12px; }
+}
+
+.workspace-tabs { margin-bottom: 16px; justify-self: start; }
+.workspace-tabs .seg-btn { min-height: 36px; padding-inline: 14px; }
+.decision-row {
+  display: grid; grid-template-columns: minmax(112px, 1fr) minmax(120px, 1fr) minmax(0, 3fr) auto;
+  align-items: center; gap: 12px; padding: 14px 18px; border-top: 1px solid var(--border);
+  font-size: 14px; line-height: 1.6; overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .decision-row { grid-template-columns: 1fr auto; gap: 8px; padding: 12px; }
+  .decision-row > :nth-child(3) { grid-column: 1 / -1; }
+  .decision-row > .actions { grid-column: 1 / -1; }
+  .workspace-tabs .seg-btn { padding-inline: 10px; min-height: 42px; }
 }
