@@ -1,0 +1,181 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+import { isTradableSymbol } from './input.js';
+import { getShanghaiTime, latestCompletedTradingDate } from './tradingClock.js';
+import { IntradaySources } from './market/intradaySources.js';
+import { inspectMinuteDay, IntradayStore, minuteContext } from './intradayStore.js';
+
+/** 15:05 至 15:11 暂不请求当日分钟，盘前及休市日可补上一次收盘。 */
+export function archiveDates(now, holidays) {
+  const { minutesOfDay } = getShanghaiTime(now);
+  let cursor = minutesOfDay >= 905 && minutesOfDay < 912 ? now - 7 * 60000 : now;
+  const dates = [];
+  for (let i = 0; i < 5; i++) {
+    const date = latestCompletedTradingDate(cursor, holidays);
+    dates.unshift(date);
+    cursor = Date.parse(date + 'T09:00:00+08:00');
+  }
+  return dates;
+}
+
+const tracked = item => (item.enabled || item.positionStatus === 'holding') && isTradableSymbol(item);
+
+/** 派生归档与主扫描相互隔离。只读主库，不触发主行情采集、策略或推送。 */
+export class IntradayArchive {
+  #timer;
+  #run;
+  #controller;
+  #closed = false;
+  #window = '';
+  #attempts = new Map();
+
+  constructor(path, store, { holidays, busy, now = Date.now, sources = new IntradaySources({ now }) }) {
+    this.minutes = new IntradayStore(path);
+    this.store = store;
+    this.holidays = holidays;
+    this.busy = busy;
+    this.now = now;
+    this.sources = sources;
+    store.onHistoryPublished = sym => queueMicrotask(() => {
+      if (this.#closed) return;
+      try { this.reverify(sym); } catch (error) { this.lastError = error.message; }
+    });
+  }
+
+  context(sym) {
+    const now = this.now();
+    return minuteContext(this.store, sym, now, this.holidays(now));
+  }
+
+  /** 主库刚完成收盘核验，直接重用本地完整分钟，无额外网络访问。 */
+  reverify(sym) {
+    const item = this.store.findWatchBySecid(sym.secid);
+    if (!item || !tracked(item)) return;
+    const ctx = this.context(sym);
+    const old = this.minutes.readDay(sym, ctx.last, ctx);
+    if (!old || old.meta.finalized || !ctx.forDate(ctx.last).eligible) return;
+    const day = { ...old.meta, bars: old.bars };
+    if (inspectMinuteDay(sym, ctx.last, day, ctx).finalized) {
+      this.minutes.saveDayBars(sym, ctx.last, day, ctx);
+    } else if (old.meta.reason === 'daily_changed') {
+      this.#attempts.delete(sym.tencentCode);
+    }
+  }
+
+  /** 整批请求只产生按日独立的证明，不将最新收盘日的供应商名单复制到往日。 */
+  async archiveSymbol(sym, dates, signal) {
+    const before = this.context(sym);
+    const previous = new Map(dates.map(date => [date, this.minutes.readDay(sym, date, before)]));
+    const pending = dates.filter(date => !previous.get(date)?.meta.finalized);
+    if (!pending.length) return true;
+    signal.throwIfAborted();
+    const candidates = new Map();
+    for (const date of pending) {
+      const old = previous.get(date);
+      if (!old) continue;
+      const day = { ...old.meta, bars: old.bars };
+      const meta = inspectMinuteDay(sym, date, day, before);
+      if (meta.finalized || meta.reason === 'proof_pending') candidates.set(date, day);
+    }
+    const missing = pending.filter(date => !candidates.has(date));
+    if (missing.length) {
+      const selected = await this.sources.collect(sym, { dates: missing, holidays: this.holidays(before.now), signal,
+        accept(day, date) {
+          const meta = inspectMinuteDay(sym, date, day, before);
+          if (meta.finalized || ['proof_pending', 'daily_pending'].includes(meta.reason)) return true;
+          if (meta.reason === 'daily_mismatch') return false;
+          return meta.barCount + (meta.sampledOhlc ? 0 : 240);
+        }
+      });
+      for (const [date, day] of selected) candidates.set(date, day);
+    }
+    signal.throwIfAborted();
+    // 缺槽或抽样的分钟日不能定稿，无需为这些日期额外拉取历史日线。
+    const needProof = [...candidates].filter(([date, day]) =>
+      inspectMinuteDay(sym, date, day, before).reason === 'proof_pending').map(([date]) => before.forDate(date).bar);
+    const proof = needProof.length ? await this.sources.proveHistory(sym, needProof, signal) : new Map();
+    signal.throwIfAborted();
+    const after = this.context(sym);
+    if (before.domain !== after.domain || before.calendar !== after.calendar || before.last !== after.last) return false;
+    let complete = true;
+    for (const date of pending) {
+      const day = candidates.get(date);
+      if (!day || before.forDate(date).fingerprint !== after.forDate(date).fingerprint) {
+        complete = false;
+        continue;
+      }
+      this.minutes.saveDayBars(sym, date, day, after, proof.get(date));
+      if (!this.minutes.readDay(sym, date, after)?.meta.finalized) complete = false;
+    }
+    return complete;
+  }
+
+  /** 每分钟唤醒一次，忙时顺延。网络失败留待重试，不让坏标的拖停整批。 */
+  async #batch(signal) {
+    const now = this.now();
+    if (this.busy()) return;
+    const clock = getShanghaiTime(now);
+    if (clock.minutesOfDay >= 905 && clock.minutesOfDay < 912) return;
+    const holidays = this.holidays(now);
+    const dates = archiveDates(now, holidays);
+    const watchlist = this.store.listWatchlist();
+    const key = JSON.stringify([dates, holidays, this.store.activeSourceDomain]);
+    if (key !== this.#window) {
+      this.#window = key;
+      this.#attempts.clear();
+      this.minutes.pruneUnwatched(new Set(watchlist.map(item => item.tencentCode)), 60, clock.dateStr);
+    }
+    const due = watchlist.filter(item => tracked(item) && (this.#attempts.get(item.tencentCode) ?? 0) <= now);
+    if (!due.length) return;
+    this.lastError = '';
+    for (const [i, item] of due.entries()) {
+      if (i) await sleep(200, undefined, { signal });
+      if (this.busy() || signal.aborted) return;
+      let complete = false;
+      try {
+        complete = await this.archiveSymbol(item, dates, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        this.lastError = error.message;
+      }
+      signal.throwIfAborted();
+      // 供应商历史缺字段时重复请求也无法补齐，每个交易日窗口最多再试一次。
+      const done = complete || this.#attempts.has(item.tencentCode);
+      this.#attempts.set(item.tencentCode, done ? Infinity : this.now() + 15 * 60000);
+    }
+  }
+
+  tick() {
+    if (this.#closed || this.#run) return this.#run;
+    this.#controller = new AbortController();
+    const { signal } = this.#controller;
+    this.#run = this.#batch(signal).catch(error => {
+      if (!signal.aborted) this.lastError = error.message;
+    }).finally(() => { this.#run = null; });
+    return this.#run;
+  }
+
+  start() {
+    if (this.#closed || this.#timer) return;
+    this.#timer = setInterval(() => this.tick(), 60000);
+    this.#timer.unref();
+  }
+
+  invalidate() {
+    this.#controller?.abort();
+    this.#attempts.clear();
+  }
+
+  pause() {
+    clearInterval(this.#timer);
+    this.#timer = null;
+    this.invalidate();
+  }
+
+  async close() {
+    this.#closed = true;
+    this.store.onHistoryPublished = null;
+    this.pause();
+    try { await Promise.allSettled([this.#run, this.sources.close()]); }
+    finally { this.minutes.close(); }
+  }
+}

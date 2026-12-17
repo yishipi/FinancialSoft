@@ -125,3 +125,23 @@ export function coversBacktestDates(bars, requiredDates) {
   const dates = new Set(bars.map(bar => bar.date));
   return requiredDates.every(date => dates.has(date));
 }
+
+/** 计算将每日时点原价折算到回测末日展示复权口径的仿射系数 F_i(p) = a_i * p + b_i。 */
+export function buildDisplayScale(series, corporateActions) {
+  const scales = new Array(series.length);
+  let a = 1;
+  let b = 0;
+  for (let i = series.length - 1; i >= 0; i--) {
+    scales[i] = { a, b };
+    const event = corporateActions?.get(series[i].date);
+    if (event) {
+      const ratio = event.splitRatio > 0 ? event.splitRatio : 1;
+      const div = event.dividend || 0;
+      const nextA = a / ratio;
+      const nextB = b - a * div / ratio;
+      a = nextA;
+      b = nextB;
+    }
+  }
+  return scales;
+}

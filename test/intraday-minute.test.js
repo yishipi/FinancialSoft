@@ -1,0 +1,334 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { FinancialStore } from '../src/store.js';
+import { startApp } from '../src/main.js';
+import { normalizeSymbol } from '../src/input.js';
+import { SLOTS, adjustMultiDayMinuteBars, buildTimelineSeries, resampleMinuteBars } from '../src/intradayResample.js';
+import { IntradayArchive, archiveDates } from '../src/intradayArchive.js';
+import { inspectMinuteDay } from '../src/intradayStore.js';
+import { IntradaySources, parseMinuteDays } from '../src/market/intradaySources.js';
+
+const stock = normalizeSymbol('sh688981');
+const today = '2026-12-17';
+const at = time => Date.parse(today + 'T' + time + ':00+08:00');
+const now = at('15:15');
+const dates = archiveDates(now, []);
+const clock = m => [Math.floor(m / 60), m % 60].map(n => String(n).padStart(2, '0')).join(':');
+const east = (trends, overrides = {}) => JSON.stringify({ rc: 0, data: { market: 1, code: stock.code, preClose: 10, trends, ...overrides } });
+const rows = date => [570, ...SLOTS].map(m => date + ' ' + clock(m) + ',10,10,10,10,1,1000,10');
+const day = date => parseMinuteDays('eastmoney', stock, east(rows(date)), now).get(date);
+const daily = date => ({ date, open: 10, high: 10, low: 10, close: 10, volume: 24100, referencePrevClose: 10 });
+function publish(store, override = {}) {
+  const raw = dates.map(daily);
+  store.publishMarketHistory(stock, { kind: stock.kind, raw, adjusted: raw, revisionDates: [], priceRevision: 1,
+    proofCalendar: '[]', finalizedDate: today, finalizedVendors: ['tencent', 'sina'], sources: ['tencent', 'tencent'], ...override });
+}
+function setup(t, options = {}) {
+  const store = new FinancialStore(':memory:');
+  store.syncMarketMode('sandbox');
+  const archive = new IntradayArchive(':memory:', store, { holidays: () => [], busy: () => false, now: () => now, ...options });
+  t.after(async () => { await archive.close(); store.close(); });
+  const read = (date = today) => archive.minutes.readDay(stock, date, archive.context(stock));
+  return { store, archive, read };
+}
+
+test('上海时间窗口与开盘合并，交易日缺槽不会被午休或未来柱补齐', () => {
+  assert.deepEqual(dates, ['2026-12-11','2026-12-14','2026-12-15','2026-12-16',today]);
+  assert.equal(archiveDates(at('15:11'), []).at(-1), dates[3]);
+  assert.equal(archiveDates(at('15:12'), []).at(-1), today);
+  assert.equal(archiveDates(now, [today]).at(-1), dates[3]);
+  assert.deepEqual(archiveDates(Date.parse('2026-12-18T08:00+08:00'), []), dates);
+  const input = rows(today);
+  input[0] = today + ' 09:30,9,9,9,9,2,1800';
+  input.unshift(today + ' 09:25,6,6,6,6,500,300000');
+  const bars = parseMinuteDays('eastmoney', stock, east(input), now).get(today).bars;
+  assert.equal(bars.length, 240);
+  assert.deepEqual([bars[0].open, bars[0].low, bars[0].close, bars[0].volumeLots, bars[0].amount], [9,9,10,3,2800]);
+  assert.equal(bars.at(-4).minute, 897);
+  const tentative = parseMinuteDays('eastmoney', stock, east(input.slice(0, 2)), at('09:30')).get(today);
+  assert.equal(tentative.bars[0].forming, true);
+  assert.equal(buildTimelineSeries(tentative.bars, {}, { isToday: true, nowMinute: 570 }).timeline.length, 0);
+  assert.deepEqual(resampleMinuteBars(bars, '60m').map(b => b.minute), [630, 690, 840, 900]);
+  for (const width of [5,15,30]) {
+    const result = resampleMinuteBars(bars, width + 'm');
+    assert.equal(result.length, 240 / width);
+    assert.equal(result[result.length / 2].minute, 780 + width);
+    assert.equal(result[0].volumeLots, width + 2);
+    assert.equal(result[0].amount, width * 1000 + 1800);
+  }
+  assert.equal(resampleMinuteBars(bars.slice(1), '5m')[0].missingMinutes, 1);
+  const flat = { ...bars[1], volumeLots: 0, amount: 0 };
+  const { timeline } = buildTimelineSeries([bars[0], flat, bars[3]], { hasAmount: true });
+  assert.equal(timeline.length, 240);
+  assert.equal(timeline[1].close, 10);
+  assert.equal(timeline[1].vwap, 2800 / 300);
+  assert.equal(timeline[2].close, null);
+  assert.equal(timeline[3].vwap, null);
+  assert.equal(buildTimelineSeries(bars, {}, { nowMinute: 690, isToday: true }).timeline.length, 120);
+});
+
+test('东财跨市场、重复时间、坏 OHLC 和历史开盘全零按日拒收', () => {
+  assert.equal(parseMinuteDays('eastmoney', stock, east(rows(today), { market: 0 }), now).size, 0);
+  for (const bad of [rows(dates[1])[1], dates[1] + ' 13:00,1,1,1,1,1,1', dates[1] + ' 09:31,10,10,9,11,1,1']) {
+    const multi = parseMinuteDays('eastmoney', stock, east([...rows(today), ...rows(dates[1]), bad]), now);
+    assert.deepEqual([...multi.keys()], [today]);
+  }
+  const zero = rows(dates[0]).map(s => s.replace(',10,', ',0,'));
+  assert.deepEqual([...parseMinuteDays('eastmoney', stock, east([...zero,...rows(today)]), now).keys()], [today]);
+  assert.equal(parseMinuteDays('eastmoney', stock, east(rows(today)), now, [today]).size, 0);
+});
+
+test('三源科创板换算手数，腾讯抽样和缺口不可定稿，新浪、腾讯按市场跳过', async t => {
+  const { store, archive } = setup(t);
+  publish(store);
+  const ctx = archive.context(stock);
+  const sina = SLOTS.map(m => ({ day: today + ' ' + clock(m) + ':00', open: 10, close: 10, low: 10, high: 10,
+    volume: m === 571 ? '200' : '100', amount: m === 571 ? 2000 : 1000 }));
+  const qq = sina.map(b => [b.day.slice(0,16).replace(/\D/g,''),10,10,10,10,b.volume]);
+  const q = parseMinuteDays('tencent', stock, JSON.stringify({ code: 0, data: { sh688981: { m1: qq } } }), now).get(today);
+  const s = parseMinuteDays('sina', stock, '/*header*/\nvar _x=(' + JSON.stringify(sina) + ');', now).get(today);
+  for (const item of [s,q,day(today)]) {
+    const meta = inspectMinuteDay(stock, today, item, ctx);
+    assert.equal(item.bars[0].volumeLots, 2);
+    assert.equal(meta.verifiedDailyVolumeLots, 241);
+    assert.equal(meta.finalized, item !== q);
+  }
+  assert.equal(buildTimelineSeries(q.bars, { hasAmount: false }).timeline[0].vwap, 10);
+  assert.equal(inspectMinuteDay(stock, today, { ...s, bars: s.bars.slice(0,-1) }, ctx).reason, 'incomplete');
+  const requests = [];
+  const source = new IntradaySources({ now: () => now, fetchImpl: async (url, init) => {
+    requests.push(url);
+    assert.equal(init.redirect, 'manual');
+    return new Response('', { status: 502 });
+  } });
+  await source.collect(normalizeSymbol('sz399001','index'), { dates });
+  assert.equal(requests.some(url => url.includes('sina')), false);
+  assert.equal(requests.length, 2);
+  requests.length = 0;
+  await source.collect(normalizeSymbol('bj920002'), { dates });
+  assert.equal(requests.some(url => url.includes('finance.qq')), false);
+  assert.equal(requests.length, 2);
+});
+
+test('跨日仿射只使用已核验事件，未解释断点及 ETF 截断，单日原价', () => {
+  for (const [ex, price, factor] of [['10派10元',9,1],['10送10股',5,2]]) {
+    const prior = daily(dates[3]);
+    const current = { ...daily(today), open: price, high: price, low: price, close: price, referencePrevClose: price };
+    const raw = [prior, current];
+    const snapshot = { valid: true, raw, adjusted: [{ ...current, date: prior.date },
+      { ...current, exRightPreviousDate: prior.date, exRightDistribution: ex }] };
+    const map = new Map(raw.map(b => [b.date,[{ ...b, volumeLots: 30, tradeDate: b.date, amount: 30000 }]]));
+    const { bars, exRightTruncatedAt } = adjustMultiDayMinuteBars(map, snapshot, 'stock');
+    assert.equal(exRightTruncatedAt, null);
+    assert.equal(bars[0].close, price);
+    assert.equal(bars[0].volumeLots, 30 * factor);
+    assert.equal(bars[0].amount, 30000);
+    assert.equal(adjustMultiDayMinuteBars(map, snapshot, 'etf').bars.length, 1);
+    delete snapshot.adjusted[1].exRightDistribution;
+    assert.equal(adjustMultiDayMinuteBars(map, snapshot, 'stock').exRightTruncatedAt, today);
+    assert.equal(adjustMultiDayMinuteBars(new Map([[prior.date,map.get(prior.date)]]), snapshot, 'stock').bars[0].close, 10);
+  }
+});
+
+test('历史逐日双源取证并排除其中一家不一致日，主库原样保留', async t => {
+  const calls = [];
+  const source = new IntradaySources({ now: () => now, fetchImpl: async url => {
+    calls.push(url);
+    if (url.includes('trends2')) return new Response(east(dates.flatMap(rows)));
+    if (url.includes('fqkline')) return Response.json({ code: 0, data: { sh688981: { day: dates.map(date => [date,10,10,10,10,24100]) } } });
+    if (url.includes('sina')) return Response.json(dates.map(date => ({ day: date, open: 10, close: 10,
+      high: date === dates[0] ? 11 : 10, low: 10, volume: 24100 })));
+    return new Response('', { status: 502 });
+  } });
+  const { store, archive, read } = setup(t, { sources: source });
+  publish(store);
+  const before = store.readMarketHistory(stock.tencentCode);
+  await archive.archiveSymbol(stock, dates, new AbortController().signal);
+  assert.equal(calls.filter(url => url.includes('trends2') && url.includes('ndays=5') && url.includes('iscr=0')).length, 1);
+  assert.equal(read(dates[0]).meta.reason, 'proof_pending');
+  for (const date of dates.slice(1)) {
+    assert.equal(read(date).meta.finalized, true);
+    assert.deepEqual(read(date).meta.vendors, ['sina','tencent']);
+  }
+  assert.deepEqual(store.readMarketHistory(stock.tencentCode), before);
+  assert.equal(archive.minutes.saveDayBars(stock, today, { ...day(today), bars: day(today).bars.slice(0,20) }, archive.context(stock)), false);
+  assert.equal(read().bars.length, 240);
+  const raw = dates.map(daily);
+  raw[2].high = 10.5;
+  publish(store, { raw, priceRevision: 2 });
+  assert.equal(read(dates[2]).meta.finalized, false);
+  assert.equal(read(dates[1]).meta.finalized, true);
+  archive.holidays = () => ['2026-12-01'];
+  assert.equal(read().meta.finalized, false);
+  archive.holidays = () => [];
+  store.recordMarketPriceConflicts(stock,'sandbox',[{ date: today, mode: 'raw' }]);
+  assert.equal(read().meta.finalized, false);
+});
+
+test('日 K 延迟定稿只重验本地数据，切域即失效，单源不能解锁', async t => {
+  const { archive, store, read } = setup(t);
+  store.saveWatchItem({ ...stock, name: '中芯国际' });
+  archive.minutes.saveDayBars(stock, today, day(today), archive.context(stock));
+  assert.equal(read().meta.finalized, false);
+  publish(store, { finalizedVendors: ['tencent','tencent'] });
+  await Promise.resolve();
+  assert.equal(read().meta.finalized, false);
+  publish(store);
+  await Promise.resolve();
+  assert.equal(read().meta.finalized, true);
+  assert.equal(archive.lastError, undefined);
+  store.syncMarketMode('gateway');
+  assert.equal(read().meta.finalized, false);
+});
+
+test('整日事务失败回滚，较早响应不覆盖，过期只清临时数据', t => {
+  const { archive, read } = setup(t);
+  const { minutes } = archive;
+  const ctx = archive.context(stock);
+  const base = day(today);
+  minutes.saveDayBars(stock, today, base, ctx);
+  assert.equal(minutes.saveDayBars(stock,today,{ ...base, capturedAt: now - 1 },ctx),false);
+  minutes.db.exec("CREATE TRIGGER fail_midday BEFORE INSERT ON minute_bars WHEN NEW.minute=690 BEGIN SELECT RAISE(ABORT,'midday'); END");
+  assert.throws(() => minutes.saveDayBars(stock,today,{ ...base,capturedAt: now + 1 },ctx),/midday/);
+  assert.equal(read().meta.capturedAt,now);
+  assert.equal(read().bars.length,240);
+  minutes.pruneUnwatched(new Set([stock.tencentCode]),60,'2027-03-01');
+  assert.equal(read().bars.length,240);
+  minutes.pruneUnwatched(new Set(),60,'2027-03-01');
+  assert.equal(read(),null);
+});
+
+test('合并订阅，末位脱离才取消，主动强刷节流', async () => {
+  const calls = [];
+  const sources = new IntradaySources({ now: () => now, fetchImpl: (url,{ signal }) => {
+    calls.push(signal);
+    return new Promise((_,reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  } });
+  const a = new AbortController(), b = new AbortController();
+  const request = signal => sources.collect(stock, { dates, signal, refresh: true });
+  const p1 = request(a.signal), p2 = request(b.signal);
+  assert.equal(calls.length, 1);
+  a.abort();
+  await assert.rejects(p1, { name: 'AbortError' });
+  assert.equal(calls[0].aborted, false);
+  b.abort();
+  await assert.rejects(p2, { name: 'AbortError' });
+  assert.equal(calls[0].aborted, true);
+  await sources.close();
+  assert.equal((await request()).size,0);
+  assert.equal(calls.length,1);
+});
+
+test('调度忙时顺延，切域阻止在途归档落库', async t => {
+  let busy = true, release;
+  const sources = { collect: async () => {
+    await new Promise(resolve => { release = resolve; });
+    return new Map([[today, day(today)]]);
+  }, close: async () => {} };
+  const { archive, store, read } = setup(t, { busy: () => busy, sources });
+  await archive.tick();
+  assert.equal(release, undefined);
+  busy = false;
+  const task = archive.archiveSymbol(stock,[today],new AbortController().signal);
+  store.syncMarketMode('gateway');
+  release();
+  assert.equal(await task,false);
+  assert.equal(read(),null);
+});
+
+test('调度在 15:12 后按标的补档，缺槽不取历史证明，重复缺档只重试一次', async t => {
+  let time = at('15:11'), busy = false, calls = 0;
+  const sources = {
+    async collect(sym, options) {
+      calls++;
+      assert.equal(sym.tencentCode, stock.tencentCode);
+      const partial = day(dates[2]);
+      partial.bars.pop();
+      return new Map([[today,day(today)], [dates[2],partial]].filter(([date]) => options.dates.includes(date)));
+    },
+    proveHistory() { throw new Error('缺槽不应额外取证'); },
+    async close() {}
+  };
+  const { archive, store, read } = setup(t,{ sources, now: () => time, busy: () => busy });
+  store.db.exec('UPDATE watchlist SET enabled=0');
+  store.saveWatchItem({ ...stock, name: '中芯国际' });
+  publish(store);
+  await archive.tick();
+  assert.equal(calls, 0);
+  time = at('15:12');
+  busy = true;
+  await archive.tick();
+  assert.equal(calls, 0);
+  busy = false;
+  await archive.tick();
+  assert.equal(archive.lastError, '');
+  assert.equal(read().meta.finalized, true);
+  assert.equal(read(dates[2]).meta.reason, 'incomplete');
+  await archive.tick();
+  assert.equal(calls, 1);
+  time = at('15:28');
+  await archive.tick();
+  time = at('16:00');
+  await archive.tick();
+  assert.equal(calls, 2);
+});
+
+test('当日东财量价核对失败，选用新浪整日，不从残缺数据猜测 688 单位', async t => {
+  const wrong = rows(today).map(s => s.replace(',1,1000,', ',0.01,10,'));
+  const sina = SLOTS.map(m => ({ day: today + ' ' + clock(m) + ':00', open: 10, close: 10, high: 10, low: 10,
+    volume: m === 571 ? 200 : 100, amount: m === 571 ? 2000 : 1000 }));
+  const requests = [];
+  const sources = new IntradaySources({ now: () => now, fetchImpl: async url => {
+    requests.push(url);
+    return new Response(url.includes('sina') ? 'var _x=(' + JSON.stringify(sina) + ');' : east(wrong));
+  } });
+  const { archive, store, read } = setup(t, { sources });
+  publish(store);
+  assert.equal(await archive.archiveSymbol(stock,[today],new AbortController().signal),true);
+  assert.equal(requests.length,2);
+  assert.ok(read().bars.every(b => b.source === 'sina'));
+  assert.equal(read().meta.finalized,true);
+  store.syncMarketMode('gateway');
+  assert.equal(archive.minutes.saveDayBars(stock,today,day(today),archive.context(stock)),false);
+  assert.equal(read().meta.source,'sina');
+  assert.equal(read().meta.finalized,false);
+});
+
+test('停机取消归档中的上游请求，等待在途调度后关库', async () => {
+  const store = new FinancialStore(':memory:');
+  store.syncMarketMode('sandbox');
+  let upstream;
+  const sources = new IntradaySources({ now: () => now, fetchImpl: (url,{signal}) => {
+    upstream = signal;
+    return new Promise((_,reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  } });
+  const archive = new IntradayArchive(':memory:',store,{ holidays: () => [], busy: () => false, now: () => now, sources });
+  try {
+    const pending = archive.tick();
+    assert.equal(upstream.aborted,false);
+    await archive.close();
+    await pending;
+    assert.equal(upstream.aborted,true);
+    assert.equal(archive.minutes.db.isOpen,false);
+    upstream = null;
+    await archive.tick();
+    assert.equal(upstream,null);
+  } finally { store.close(); }
+});
+
+test('临时目录应用关闭回收派生库和 WAL，主库不新增分钟表',async () => {
+  const root = await mkdtemp(join(tmpdir(),'finsoft-minute-'));
+  try {
+    const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false });
+    try {
+      assert.equal(app.scanner.enabled,false);
+      assert.ok((await readdir(root)).includes('finsoft-intraday.sqlite'));
+      assert.equal(app.store.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='minute_bars'").get().n,0);
+      assert.equal(app.intraday.minutes.db.prepare('PRAGMA journal_mode').get().journal_mode,'wal');
+    } finally { await app.close(); }
+    assert.equal((await readdir(root)).some(file => file.startsWith('finsoft-intraday.sqlite-')),false);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});

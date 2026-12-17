@@ -1,6 +1,7 @@
 import { weightedTradeCost } from '../public/format.js';
 import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
+import { IntradayArchive } from './intradayArchive.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
@@ -201,6 +202,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const setScheduling = enabled => {
     if (enabled) scanner.start();
     else scanner.pause();
+    if (scanner.enabled) runtime.intraday?.start();
+    else runtime.intraday?.pause();
     onSchedulingChanged?.(scanner.enabled);
     return scanner.enabled;
   };
@@ -276,6 +279,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         });
       }
       store.syncMarketMode(nextMode, { persist: true });
+      runtime.intraday?.invalidate();
       collector.setMarketMode?.({ marketMode: nextMode, gatewayClient: nextManager?.client ?? null, gatewayAvailable });
       if (nextManager) nextManager.mode = nextMode;
       runtime.gatewayManager = nextManager;
@@ -314,6 +318,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   };
 
+  try {
+    runtime.intraday = new IntradayArchive(join(directory, 'finsoft-intraday.sqlite'), store, {
+      holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now),
+      busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
+    });
+  } catch (error) {
+    console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
+  }
   const studies = runtime.studies = new AutoBacktest(store, {
     now: () => collector.now?.() ?? Date.now(),
     busy: () => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || runtime.modeChange || collector.history?.pending?.size
@@ -507,12 +519,13 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     server.listen(port, '127.0.0.1', ready);
   });
   origin = `http://127.0.0.1:${server.address().port}`;
-  if (autoSchedule) scanner.start();
+  if (autoSchedule) setScheduling(true);
   if (autoDailyReview) dailyReview.start();
 
   return {
     origin,
     store,
+    intraday: runtime.intraday,
     scanner,
     sandbox,
     dailyReview,
@@ -555,7 +568,7 @@ async function closeLocalRuntime(runtime) {
   });
   try {
     const stopped = await Promise.allSettled([
-      serverClosed, scanner?.stop(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
+      serverClosed, scanner?.stop(), runtime.intraday?.close(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
     ]);
     const released = await Promise.allSettled([runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
     const failure = [...stopped, ...released].find(result => result.status === 'rejected');

@@ -1239,6 +1239,7 @@ export class FinancialStore {
       }
       this.db.exec('COMMIT');
       this.onStudyChange?.();
+      this.onHistoryPublished?.(symbol);
       return { domainChanged, priceRevision: snapshot.priceRevision };
     } catch (error) {
       this.db.exec('ROLLBACK');

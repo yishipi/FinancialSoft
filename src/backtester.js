@@ -1,5 +1,5 @@
 import { buyAndHoldSeries, computePerformanceStats, decisionCoverage, downsampleCurve } from './backtestMetrics.js';
-import { distributeWholeShares, pointInTimeAdjustedWindow, prepareDailyReplay, selectReplaySegment } from './market/replay.js';
+import { buildDisplayScale, distributeWholeShares, pointInTimeAdjustedWindow, prepareDailyReplay, selectReplaySegment } from './market/replay.js';
 import { openingFillPrice } from './market/exchangeRules.js';
 import { calcBollinger, calcRSI, sma } from './indicators.js';
 import { AppError } from './input.js';
@@ -360,26 +360,6 @@ export function runBacktest({
     ...(includeChart ? { markers, stopTrack } : {}),
     ...(trace ? { trace } : {})
   };
-}
-
-/** 计算将每日时点原价折算到回测末日展示复权口径的仿射系数 F_i(p) = a_i * p + b_i。 */
-function buildDisplayScale(series, corporateActions) {
-  const scales = new Array(series.length);
-  let a = 1;
-  let b = 0;
-  for (let i = series.length - 1; i >= 0; i--) {
-    scales[i] = { a, b };
-    const event = corporateActions?.get(series[i].date);
-    if (event) {
-      const ratio = event.splitRatio > 0 ? event.splitRatio : 1;
-      const div = event.dividend || 0;
-      const nextA = a / ratio;
-      const nextB = b - a * div / ratio;
-      a = nextA;
-      b = nextB;
-    }
-  }
-  return scales;
 }
 
 /** 构建单标复盘共享的日 K + 均线展示数据（展示口径与时点原始值双份保留）。 */
