@@ -30,7 +30,7 @@ export function intradayPolicy(item, settings) {
     policySource: override ? 'target' : 'default' };
 }
 
-function regimeFailure(source, state, sufficient) {
+export function regimeFailure(source, state, sufficient) {
   const name = source === 'market' ? '大盘' : '个股';
   if (!state || typeof sufficient !== 'boolean') return [source + '_missing', name + '模型证据缺失，请重新扫盘'];
   if (!sufficient) return [source + '_insufficient', name + '模型样本不足 25 根'];
@@ -54,11 +54,28 @@ function directionFailure({ marketSignal, signal }, action, policy, defenses) {
         price <= levels.chandelierStop?.stopEffectivePrice)
       return ['chandelier_breached', '盘中已触及收盘保护线'];
   }
+  return intradayPriceFailure(action, policy, price, { high, low, prevClose, limitDown });
+}
+
+/** 实盘和分钟回放共用价格护栏，独立于持仓、波段和通知语义。 */
+export function intradayPriceFailure(action, policy, price, { high, low, prevClose, limitDown }) {
   if (policy !== 'core_t0') return;
+  const buy = action === 't_buy';
   if (price * 100 <= prevClose * (buy ? 94.5 : 95) + EPS || price * 100 <= 102 * limitDown + EPS)
     return ['deep_drop', '跌幅过大或距跌停不超过 2%'];
   if (!buy && high > low && (price - low) * 5 < high - low - EPS)
     return ['near_low', '现价处于日内最低 20% 区间'];
+}
+
+export function enoughAmplitude(prev, kind, cost) {
+  const min = kind === 'etf' ? Math.max(1, cost * 4) : Math.max(1.8, cost * 5);
+  return (prev.high - prev.low) / prev.close * 100 + EPS >= min;
+}
+
+export function overnightAllowed(buy, signal, minute, price, open, prevClose) {
+  return minute < 810 && positive(open) && (buy
+    ? signal === 'weak_to_strong' && price * 100 <= 103 * prevClose + EPS && price * 100 <= 104.5 * open + EPS
+    : signal === 'gap_fade_risk' && price * 100 >= 98.5 * prevClose - EPS && price * 100 >= 96.5 * open - EPS);
 }
 
 /** 只过滤既有算法候选，不反猜分时路径或改变评分。 */
@@ -67,10 +84,9 @@ function qualityFailure(signal, action, cost, kind, minute) {
   const { prevBar: prev, quote } = levels.intradayEvidence;
   const { rBreaker: rb, overnight } = shortTerm.algorithms ?? {};
   const { triggerSource } = shortTerm.t0Hint;
-  const min = kind === 'etf' ? Math.max(1, cost * 4) : Math.max(1.8, cost * 5);
   if (!prev || ![prev.high,prev.low,prev.close].every(positive) || !(prev.date < levels.quoteDate))
     return ['prev_missing', '缺少已核验前日高低收'];
-  if ((prev.high - prev.low) / prev.close * 100 + EPS < min)
+  if (!enoughAmplitude(prev, kind, cost))
     return ['min_amplitude_guard', '前日振幅过窄，未通过费用空间初筛'];
   if (![rb?.sSetup,rb?.bSetup,rb?.pivot].every(Number.isFinite))
     return ['levels_missing', '观察位缺失，请重新扫盘'];
@@ -81,9 +97,7 @@ function qualityFailure(signal, action, cost, kind, minute) {
     if (buy ? price >= rb.pivot : price <= rb.pivot) return ['rbreaker_pivot_guard', '现价已越过或触及中轴'];
   } else if (triggerSource === 'overnight') {
     const { open, prevClose } = quote;
-    if (minute >= 810 || !positive(open) || (buy
-      ? overnight?.signal !== 'weak_to_strong' || price * 100 > 103 * prevClose + EPS || price * 100 > 104.5 * open + EPS
-      : overnight?.signal !== 'gap_fade_risk' || price * 100 < 98.5 * prevClose - EPS || price * 100 < 96.5 * open - EPS))
+    if (!overnightAllowed(buy, overnight?.signal, minute, price, open, prevClose))
       return ['overnight_guard', '隔夜信号已过时、超出幅度或缺少证据'];
   } else return ['source_missing', '触发来源未核验'];
 }

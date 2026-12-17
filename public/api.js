@@ -183,6 +183,12 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     }
   }
   return {
+    getIntradayReplay(params, { signal } = {}) {
+      return request('GET', queryPath('/api/intraday/replay', new URLSearchParams(params)), undefined, signal);
+    },
+    getIntradayStats(params, { signal } = {}) {
+      return request('GET', queryPath('/api/intraday/stats', new URLSearchParams(params)), undefined, signal);
+    },
     getIntradayChart(params, { signal } = {}) {
       return request('GET', queryPath('/api/intraday/chart', new URLSearchParams(params)), undefined, signal);
     },

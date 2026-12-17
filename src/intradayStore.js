@@ -7,7 +7,7 @@ import { getExchangeLimitPrices } from './market/exchangeRules.js';
 import { hasFinalizedProof, historyCalendarKey } from './market/history.js';
 import { detectVerifiedExRightEvent } from './market/exRight.js';
 import { rawDailyLots } from './market/intradaySources.js';
-import { isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -111,6 +111,11 @@ export class IntradayStore {
           createdAt TEXT NOT NULL, endedAt TEXT, UNIQUE(symbol,watchId,positionOpenedAt,tradeDate,action,hitSeq)
         );
         CREATE INDEX IF NOT EXISTS idx_t0_events_sym_date ON intraday_t0_events(symbol,tradeDate);
+        CREATE INDEX IF NOT EXISTS idx_t0_active ON intraday_t0_events(watchId) WHERE endedAt IS NULL;
+        CREATE TABLE IF NOT EXISTS intraday_open_reference (
+          symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, domain TEXT NOT NULL, prevClose REAL NOT NULL,
+          observedAt INTEGER NOT NULL, capturedAt INTEGER NOT NULL, PRIMARY KEY(symbol,tradeDate,domain)
+        );
         CREATE TABLE IF NOT EXISTS intraday_replay_cache (
           symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, cacheKey TEXT NOT NULL, resultJson TEXT NOT NULL,
           createdAt TEXT NOT NULL, PRIMARY KEY(symbol,tradeDate,cacheKey)
@@ -122,6 +127,75 @@ export class IntradayStore {
   }
 
   close() { this.db.close(); }
+
+  /** 仅记录首根分钟收柱前亲历的参考价。历史补档不能倒推当时已知的除权依据。 */
+  observeOpen(symbol, domain, quote, now) {
+    const time = getShanghaiTime(now);
+    if (time.minutesOfDay < 555 || time.minutesOfDay > 570 || time.dateStr !== quote?.quoteDate ||
+        !isMarketQuoteCurrent(quote, now) || !(quote.prevClose > 0) || quote.quoteObservedAt > now) return;
+    this.db.prepare('INSERT OR REPLACE INTO intraday_open_reference VALUES (?,?,?,?,?,?)')
+      .run(symbol, time.dateStr, domain, quote.prevClose, quote.quoteObservedAt, now);
+  }
+
+  openingReference(symbol, date, domain) {
+    return this.db.prepare('SELECT * FROM intraday_open_reference WHERE symbol=? AND tradeDate=? AND domain=?')
+      .get(symbol, date, domain);
+  }
+
+  /** 事件 ID 同时绑定持仓、行情域、决策版本和连续命中序号。重启可接续，日预算仍独立在内存中。 */
+  observeEvent(item, signal, status, domain, now) {
+    const { quoteDate, quoteObservedAt } = signal.levels;
+    const action = status.status === 'eligible' ? status.action : '';
+    const stamp = new Date(now).toISOString();
+    const symbol = item.tencentCode;
+    const at = item.positionOpenedAt;
+    if (!at || !['t_sell','t_buy'].includes(action)) return this.endEvents(item.id, now);
+    const key = [symbol, item.id, at, quoteDate, action];
+    const latest = this.db.prepare(`SELECT id,hitSeq,pushed,waveCovered,endedAt FROM intraday_t0_events
+      WHERE symbol=? AND watchId=? AND positionOpenedAt=? AND tradeDate=? AND action=? ORDER BY hitSeq DESC LIMIT 1`).get(...key);
+    const identity = seq => digest([...key, domain, item.decisionRevision, status.effectivePolicy, seq]);
+    if (latest && !latest.endedAt && latest.id === identity(latest.hitSeq)) return latest;
+    const seq = (latest?.hitSeq ?? 0) + 1;
+    const id = identity(seq);
+    this.#write(() => {
+      this.endEvents(item.id, now);
+      this.db.prepare(`INSERT INTO intraday_t0_events
+        (id,symbol,watchId,tradeDate,minute,hitSeq,action,triggerSource,price,policy,reason,riskConflict,alignedWithWave,positionOpenedAt,createdAt)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,symbol,item.id,quoteDate,getShanghaiTime(quoteObservedAt).minutesOfDay,
+          seq,action,status.triggerSource ?? null,signal.price,status.effectivePolicy,status.reason ?? '',+!!status.riskConflict,
+          +!!status.alignedWithWave,at,stamp);
+    });
+    return { id, hitSeq: seq };
+  }
+
+  endEvents(watchId, now) {
+    this.db.prepare('UPDATE intraday_t0_events SET endedAt=? WHERE endedAt IS NULL AND (? IS NULL OR watchId=?)')
+      .run(new Date(now).toISOString(),watchId ?? null,watchId ?? null);
+  }
+
+  markDelivery(id, wave) {
+    if (id) this.db.prepare(wave
+      ? 'UPDATE intraday_t0_events SET waveCovered=1 WHERE id=?'
+      : 'UPDATE intraday_t0_events SET pushed=1 WHERE id=?').run(id);
+  }
+
+  events(symbol, date) {
+    return this.db.prepare('SELECT * FROM intraday_t0_events WHERE symbol=? AND tradeDate=? ORDER BY minute, rowid').all(symbol,date);
+  }
+
+  /** 仅存储已核验日的派生结果，每日保留最近使用的参数组合。 */
+  cachedReplay(symbol, date, key, compute) {
+    const hit = this.db.prepare('SELECT resultJson FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey=?')
+      .get(symbol,date,key);
+    if (hit) return JSON.parse(hit.resultJson);
+    const result = compute();
+    this.#write(() => {
+      this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(symbol,date);
+      this.db.prepare('INSERT INTO intraday_replay_cache VALUES (?,?,?,?,?)')
+        .run(symbol,date,key,JSON.stringify(result),new Date().toISOString());
+    });
+    return result;
+  }
 
   /** 日线钻取只返回真实归档日期，不从交易日历推测。 */
   dates(symbol) {

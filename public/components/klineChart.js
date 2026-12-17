@@ -441,6 +441,21 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
     if (daily) createSeriesMarkers(series, data.bars.filter(b => dates.has(b.date)).map(b => ({
       time: b.date, position: 'belowBar', shape: 'circle', size: 0.5, color: '#4383ed'
     })));
-    return { update, layers, resize: () => { if (timeline) chart.timeScale().fitContent(); } };
+    let overlay;
+    function markers(rows) {
+      if (!timeline) return;
+      const points = rows.map(row => {
+        const buy = row.action === 't_buy';
+        return { time: stamp(data.date, row.minute), position: buy ? 'belowBar' : 'aboveBar',
+          shape: row.live ? 'circle' : buy ? 'arrowUp' : 'arrowDown',
+          color: row.live ? '#9775dc' : buy ? '#d93025' : '#159567',
+          text: (row.live ? '实观' : '模拟') + (buy ? '买' : '卖') };
+      }).filter(p => byTime.get(p.time)?.close > 0).sort((a,b) => a.time - b.time);
+      if (points.length && !overlay) overlay = createSeriesMarkers(series, [], { autoScale: false });
+      overlay?.setMarkers(points);
+      stage.dataset.markerCount = String(points.length);
+    }
+    cleanups.push(() => { delete stage.dataset.markerCount; });
+    return { update, layers, markers, resize: () => { if (timeline) chart.timeScale().fitContent(); } };
   }, true);
 }

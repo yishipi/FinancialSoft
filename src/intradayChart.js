@@ -85,7 +85,7 @@ export async function intradayChart(archive, params, signal) {
     source: meta.source, name: meta.name || store.findWatchBySecid(sym.secid)?.name || key,
     finalized: meta.finalized, sampledOhlc: meta.sampledOhlc, hasAmount: meta.hasAmount, reason: meta.reason,
     prevClose: meta.prevClose, limitDown: meta.limitDown, limitUp: meta.limitUp, limitsEstimated: meta.limitsEstimated,
-    capturedAt: meta.capturedAt, cached, missingMinutes: meta.missingMinutes.length, basis: 'raw'
+    capturedAt: meta.capturedAt, minuteVersion: meta.minuteVersion, cached, missingMinutes: meta.missingMinutes.length, basis: 'raw'
   });
   const snapshot = store.readMarketHistory(key);
   if (timeframe === 'timeline') {

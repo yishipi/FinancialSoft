@@ -37,6 +37,7 @@ export class MarketScanner {
 
   /** 偏好或监控状态变化终止本次连续命中，保留当天已消耗额度与渠道冷却。 */
   invalidateIntradayNotifications(watchId) {
+    this.#archive(db => db.endEvents(watchId, this.collector.now?.() ?? Date.now()));
     for (const event of this.#intradayEvents.values()) {
       if (!watchId || event.watchId === watchId) event.active = false;
     }
@@ -45,6 +46,7 @@ export class MarketScanner {
   /** 按连续命中预占一次日预算，部分成功只允许原事件的失败渠道补发。 */
   async notifyIntraday(signal, { suppressPerSignalAlert = false, wave, observedEvent } = {}) {
     if (wave?.delivered.length && observedEvent) {
+      this.#archive(db => db.markDelivery(observedEvent.archiveId, true));
       observedEvent.sent = true;
       observedEvent.retry = [];
     }
@@ -95,6 +97,8 @@ export class MarketScanner {
       // 发送异常按全部渠道失败退避，不影响主策略。
     } finally {
       const done = this.collector.now?.() ?? Date.now();
+      // 迟到回执只归属原事件，切域后不更新新会话的预算、冷却及重试队列。
+      if (sent.length) this.#archive(db => db.markDelivery(event.archiveId, false));
       if (deliveries === this.#intradayDelivery && getShanghaiTime(done).dateStr === day) {
         event.sending = false;
         if (!retry) {
@@ -154,16 +158,24 @@ export class MarketScanner {
         levels?.watchId === item.id && this.store.acceptsSignalQuote(signal, now, holidays) && levels.decisionRevision === item.decisionRevision && levels.quoteDate === day &&
         observed >= event.quoteObservedAt && signal.price > 0 && !item.valuationBasisPending &&
         (getShanghaiTime(now).minutesOfDay < 900 || levels.marketHistoryLastDate === day);
-      const { retry, sending, sent, ...publicEvent } = event;
+      const { retry, sending, sent, archiveId, ...publicEvent } = event;
       result.push({ ...publicEvent, comparedAt: comparable ? observed : null,
         changePct: comparable ? +((signal.price / event.triggerPrice - 1) * 100).toFixed(2) : null });
     }
     return result;
   }
 
+  /** 派生库故障不能中断主扫描或通知。 */
+  #archive(write) {
+    if (!this.intradayStore) return;
+    try { return write(this.intradayStore); }
+    catch (error) { this.intradayArchiveError = error.code ?? 'sqlite_error'; }
+  }
+
   /** 每个事件对象对应一次连续命中，旧回执只能更新原对象。 */
   #observeIntraday(item, signal, now, status = this.currentIntraday(signal, now)) {
     const { quoteDate, quoteObservedAt } = signal.levels;
+    const episode = this.#archive(db => db.observeEvent(item, signal, status, this.store.activeSourceDomain, now));
     let observed = null;
     for (const action of ['t_sell', 't_buy']) {
       const key = JSON.stringify([item.id, item.positionOpenedAt, quoteDate, action]);
@@ -172,15 +184,16 @@ export class MarketScanner {
         if (event) event.active = false;
         continue;
       }
-      if (event?.active && event.revision === item.decisionRevision) {
+      if (event?.active && event.revision === item.decisionRevision && (!episode || !event.archiveId || event.archiveId === episode.id)) {
+        event.archiveId ??= episode?.id;
         if (!status.pushEligible) event.retry = [];
         observed = event;
         continue;
       }
-      const count = (event?.count ?? 0) + 1;
+      const count = episode?.hitSeq ?? (event?.count ?? 0) + 1;
       observed = { watchId: item.id, positionOpenedAt: item.positionOpenedAt, revision: item.decisionRevision,
         quoteDate, action, triggerPrice: signal.price, quoteObservedAt, detectedAt: now, reason: status.reason,
-        active: true, count, sent: false, sending: false, retry: [] };
+        active: true, count, archiveId: episode?.id, sent: Boolean(episode?.pushed || episode?.waveCovered), sending: false, retry: [] };
       this.#intradayEvents.set(key, observed);
     }
     return observed;
@@ -1001,6 +1014,7 @@ export class MarketScanner {
     const targetPause = localPause || ((tradeConflictDate || chandelierState?.gapReason) ? decisionPause : '') || (!independentExit &&
       (auxiliaryPause || (decisionPause === checkedBundle.styleDataError ? decisionPause : '')));
     this.#setScanPause(item.secid, targetPause, bundle.scanStartedAt, { item, verificationRequired: bundle.verificationRequired });
+    if (!quoteUnverified) this.#archive(db => db.observeOpen(current.tencentCode, this.store.activeSourceDomain, quote, recordedAt));
     if (decisionPause) {
       this.invalidateIntradayNotifications(current.id);
       const recorded = saved?.levels?.scanSession === this.#scanSession && saved.levels.scanStartedAt === bundle.scanStartedAt;
@@ -1010,12 +1024,8 @@ export class MarketScanner {
     const observedEvent = saved && current.positionStatus === 'holding'
       ? this.#observeIntraday(current, saved, this.collector.now?.() ?? Date.now()) : null;
     const wave = await this.#queueAlert(saved, decisionMarket, { suppressPerSignalAlert });
-    if (wave.delivered.length > 0 && observedEvent) {
-      observedEvent.sent = true;
-      observedEvent.retry = [];
-    }
-    const sent = wave.delivered.length > 0 || Boolean(observedEvent &&
-      await this.notifyIntraday(saved, { suppressPerSignalAlert, wave, observedEvent }));
+    const independentSent = observedEvent && await this.notifyIntraday(saved, { suppressPerSignalAlert, wave, observedEvent });
+    const sent = wave.delivered.length > 0 || Boolean(independentSent);
     return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason: '' };
   }
 

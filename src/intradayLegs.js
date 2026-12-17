@@ -11,7 +11,7 @@ const empty = { grossSpreadPct: null, netSpreadPct: null, breakevenBackPrice: nu
 const changed = () => busyError('跟踪记录已被其他窗口修改，请核对最新记录', 'intraday_leg_changed');
 
 /** 按现金流在合法报价档位内反求两个独立边界。成交端按实价，模拟端才计滑点。 */
-export function estimateLeg(leg, kind, price, { limitDown, limitUp }) {
+export function estimateLeg(leg, kind, price, { limitDown, limitUp }, targetSpreadPct = 0.8) {
   const { shares: q, refPrice: ref, feeSnapshot } = leg;
   const { commissionRate: c, slippageRate: s, minCommission: m, stampDutyRate: tax } = feeSnapshot;
   const sold = leg.legAction === 't_sell';
@@ -40,7 +40,7 @@ export function estimateLeg(leg, kind, price, { limitDown, limitUp }) {
     return index / scale;
   }
   const breakevenBackPrice = boundary(0);
-  const targetBackPrice = boundary(q * ref * 0.008);
+  const targetBackPrice = boundary(q * ref * targetSpreadPct / 100);
   return { ...result, netSpreadPct: net(price) / (q * ref) * 100, breakevenBackPrice, targetBackPrice,
     breakevenReachable: breakevenBackPrice !== null, targetReachable: targetBackPrice !== null,
     inTargetZone: targetBackPrice === null ? null : sold ? price <= targetBackPrice : price >= targetBackPrice };

@@ -3,6 +3,7 @@ import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
 import { IntradayArchive } from './intradayArchive.js';
 import { intradayChart } from './intradayChart.js';
+import { intradayReplayQuery } from './intradayReplayService.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
@@ -325,6 +326,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now),
       busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
     });
+    scanner.intradayStore = runtime.intraday.minutes;
   } catch (error) {
     console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
   }
@@ -378,6 +380,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      if (request.method === 'GET' && ['/api/intraday/replay', '/api/intraday/stats'].includes(urlPath)) {
+        if (!runtime.intraday) throw new AppError('分钟归档不可用', { status: 503 });
+        assertMarketAvailable();
+        const params = Object.fromEntries(new URL(request.url, origin).searchParams);
+        return sendJson(response, 200, intradayReplayQuery(runtime.intraday, params, urlPath.endsWith('/stats')));
+      }
       if (request.method === 'GET' && urlPath === '/api/intraday/chart') {
         if (!runtime.intraday) throw new AppError('分钟归档不可用', { status: 503 });
         assertMarketAvailable();
@@ -442,7 +450,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const params = new URL(request.url, origin).searchParams;
         const features = {
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
-          capabilities: { intradayCharts: Boolean(runtime.intraday), screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
+          capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
+            screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -578,10 +587,11 @@ async function closeLocalRuntime(runtime) {
     forceClose.unref();
   });
   try {
+    runtime.intraday?.pause();
     const stopped = await Promise.allSettled([
-      serverClosed, scanner?.stop(), runtime.intraday?.close(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
+      serverClosed, scanner?.stop(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
     ]);
-    const released = await Promise.allSettled([runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
+    const released = await Promise.allSettled([runtime.intraday?.close(), runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
     const failure = [...stopped, ...released].find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
   } finally {

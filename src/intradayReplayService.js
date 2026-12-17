@@ -1,0 +1,134 @@
+import { createHash } from 'node:crypto';
+import { AppError, decimal, integer, isBarDate, normalizeTradableSymbol, requireTradableSymbol } from './input.js';
+import { getShanghaiTime, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { resolveTradingCosts, stampDutyRateFor } from './tradingCosts.js';
+import { getExchangeLimitPrices, orderQuantityRules } from './market/exchangeRules.js';
+import { prepareDailyReplay } from './market/replay.js';
+import { rawDailyLots } from './market/intradaySources.js';
+import { SLOTS } from './intradayResample.js';
+import { inspectMinuteDay } from './intradayStore.js';
+import { replayMinutes, summarizeReplay } from './intradayReplay.js';
+
+const previousDay = (date, holidays) => latestCompletedTradingDate(Date.parse(date + 'T09:00:00+08:00'), holidays);
+const disclosure = '分钟模拟不含盘中五维波段、新闻评分和实际持仓防线。默认按当前持股或约两万元模拟一份底仓，未复原历史持仓成本。低吸需要双方模型样本，锁板计失败，未决不计胜率。';
+
+function parameters(params, symbol, item, settings) {
+  const { policy = 'core_t0', shares, baseShares } = params;
+  if (!['core_t0','conservative'].includes(policy)) throw new AppError('回放策略无效');
+  const { minimum, step } = orderQuantityRules(symbol);
+  const quantity = (value, label) => {
+    if (value == null) return null;
+    const n = integer(Number(value), label, minimum, 1e9);
+    if (n % step) throw new AppError(`${label}须为 ${step} 股的整数倍`);
+    return n;
+  };
+  const specified = quantity(shares, '每笔数量');
+  const base = quantity(baseShares, '昨仓数量');
+  const holding = item?.positionStatus === 'holding' && item.holdingShares > 0 ? item.holdingShares : null;
+  const targetSpreadPct = decimal(params.targetSpreadPct ?? 0.8, '目标净差', { min: 0, max: 100 });
+  const feeSnapshot = { ...resolveTradingCosts({}, settings), stampDutyRate: stampDutyRateFor(symbol.kind) };
+  return prev => {
+    const count = specified ?? (holding ? Math.floor(holding / step) * step : Math.max(minimum, Math.round(20000 / prev / step) * step));
+    if (count < minimum) return null;
+    return { symbol, policy, shares: count, baseShares: base ?? count, targetSpreadPct, feeSnapshot };
+  };
+}
+
+/** 只读取一次日线快照。T 日只提供已核验的除权映射，所有模型窗口止于 T-1。 */
+function dailyWindows(store, sym, ctx, holidays) {
+  const target = store.readMarketHistory(sym.tencentCode);
+  const market = store.currentHistoryProof('sh000001', ctx.now, holidays) && store.readMarketHistory('sh000001');
+  const marketBars = market?.raw ?? [];
+  const index = prepareDailyReplay({ rawBars: marketBars, kind: 'index', holidays });
+  const raw = (target?.raw ?? []).map(b => ({ ...b, volume: b.volumeConflict ||
+    (sym.code.startsWith('688') && (b.volumeResolution || !target.sources?.[0])) ? null : rawDailyLots(sym, target.sources?.[0], b.volume) }));
+  const targetReplay = prepareDailyReplay({ rawBars: raw, adjustedBars: target?.adjusted, kind: sym.kind, holidays,
+    allowCorporateActions: sym.kind === 'stock', unverifiedBoundaryDates: target?.unverifiedBoundaryDates });
+  return date => {
+    const prev = previousDay(date, holidays);
+    const i = raw.findIndex(b => b.date === date);
+    const day = targetReplay.days.get(date);
+    if (i < 1 || raw[i - 1].date !== prev || day.dateGap) return { skippedReason: '缺少连续的前一交易日日线' };
+    if (day.unexplained) return { skippedReason: '当日除权或价格断点未核验' };
+    const history = targetReplay.windowAt(i, 121).slice(0, -1);
+    const benchmark = index.windowAt(marketBars.findIndex(b => b.date === prev));
+    return { history, benchmark, corporateAction: day.corporateAction };
+  };
+}
+
+/** 即使命中缓存，也先检查独立日线证明、分钟指纹、价格口径及当时能取得的除权参考。 */
+function replayDay({ minutes, sym, ctx, options, windows }, date) {
+  const key = sym.tencentCode;
+  const day = minutes.readDay(sym, date, ctx);
+  if (!day) return { skippedReason: '无分钟归档' };
+  const { meta, bars } = day;
+  if (meta.sampledOhlc || bars.length !== SLOTS.length || bars.some((b,i) => b.minute !== SLOTS[i] || b.forming))
+    return { skippedReason: '分钟缺柱、未收柱或仅有抽样价格' };
+  if (!meta.finalized) return { skippedReason: '日线双源证明或分钟对账未通过' };
+  requireTradableSymbol({ ...sym, name: meta.name });
+  const verified = inspectMinuteDay(sym, date, { ...meta, bars }, ctx, meta.vendors);
+  if (!verified.finalized || verified.minuteVersion !== meta.minuteVersion || verified.limitsEstimated)
+    return { skippedReason: '分钟版本或涨跌停范围异常' };
+  const window = windows(date);
+  if (window.skippedReason) return window;
+  const { history, benchmark, corporateAction } = window;
+  const prev = history.at(-1).close;
+  const ref = corporateAction?.exRightPrevClose ?? prev;
+  const { limitUp, limitDown, tick } = getExchangeLimitPrices(ref, sym.code, sym.kind, date);
+  if (corporateAction && minutes.openingReference(key, date, ctx.domain)?.prevClose !== ref)
+    return { skippedReason: '除权日缺少开盘前已核验的参考价' };
+  if (!(ref > 0) || Math.abs(ref - prev) > tick / 2 + 1e-8 || verified.prevClose !== ref ||
+      verified.limitUp > limitUp || verified.limitDown < limitDown)
+    return { skippedReason: '前收或限价与当日价格口径不一致' };
+  const config = options(ref);
+  if (!config) return { skippedReason: '底仓不足最小交易数量' };
+  const inputs = { ...config, tradeDate: date, history, benchmark, referencePrice: ref,
+    limits: { limitUp: verified.limitUp, limitDown: verified.limitDown } };
+  const cacheKey = createHash('sha256').update(JSON.stringify([1, inputs, meta.minuteVersion, meta.fingerprint, verified.vendors])).digest('hex');
+  return minutes.cachedReplay(key, date, cacheKey, () => ({
+    ...replayMinutes(inputs, bars), shares: config.shares, baseShares: config.baseShares,
+    minuteVersion: meta.minuteVersion, skippedReason: '', lowBuySampleMissing: history.length < 25 || benchmark.length < 25
+  }));
+}
+
+/** 本地只读回放。统计按交易日历取样，未归档日期也进入跳过原因，实盘事件始终独立读取。 */
+export function intradayReplayQuery(archive, params, stats = false) {
+  const sym = normalizeTradableSymbol(params.code);
+  const { store, minutes } = archive;
+  const item = store.findWatchBySecid(sym.secid);
+  if (item) requireTradableSymbol(item);
+  const options = parameters(params, sym, item, store.settings({ strict: true }));
+  const ctx = archive.context(sym);
+  const holidays = archive.holidays(ctx.now);
+  const dates = new Set(minutes.dates(sym.tencentCode));
+  let windows;
+  const run = date => dates.has(date) ? replayDay({ minutes, sym, ctx, options,
+    windows: windows ??= dailyWindows(store, sym, ctx, holidays) }, date) : { skippedReason: '无分钟归档' };
+  const common = { symbol: sym.tencentCode, policy: params.policy ?? 'core_t0', policyDisclosure: disclosure };
+  if (!stats) {
+    const { date } = params;
+    if (!isBarDate(date) || date > getShanghaiTime(ctx.now).dateStr || tradingDateState(date, tradingDateEvidence([], holidays)) === 'closed')
+      throw new AppError('请选择有效的上海交易日');
+    const result = run(date);
+    return { ...common, tradeDate: date, pairs: [], markers: [], rBreaker: null, ...result,
+      summary: summarizeReplay(result.pairs ?? []), intraday_t0_events: minutes.events(sym.tencentCode, date) };
+  }
+  const days = integer(Number(params.days ?? 60), '回放天数', 1, 120);
+  const trades = [], skipReasons = {};
+  let archivedDays = 0, replayedDays = 0, lowBuySampleMissingDays = 0, skippedUnreachableCost = 0;
+  let date = ctx.last;
+  for (let i = 0; i < days; i++, date = previousDay(date, holidays)) {
+    if (dates.has(date)) archivedDays++;
+    const result = run(date);
+    if (result.skippedReason) {
+      skipReasons[result.skippedReason] = (skipReasons[result.skippedReason] ?? 0) + 1;
+      continue;
+    }
+    replayedDays++;
+    if (result.lowBuySampleMissing) lowBuySampleMissingDays++;
+    skippedUnreachableCost += result.skippedUnreachableCost;
+    trades.push(...result.pairs);
+  }
+  return { ...common, days, through: ctx.last, archivedDays, replayedDays, skippedDays: days - replayedDays, skipReasons,
+    lowBuySampleMissingDays, skippedUnreachableCost, trades, ...summarizeReplay(trades) };
+}

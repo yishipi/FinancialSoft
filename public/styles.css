@@ -597,6 +597,12 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 [data-market-panel] .kline-readout { min-height:2.4em; white-space:normal; font-variant-numeric:tabular-nums; }
 [data-market-panel] .kline-canvas:empty { min-height:0; }
 [data-market-panel] .kline-canvas { overflow:hidden; }
+[data-replay-panel] { margin-top:14px; font-size:13px; font-variant-numeric:tabular-nums; }
+.replay-controls { align-items:flex-end; }
+.replay-controls label { display:grid; gap:4px; font-size:12px; }
+.replay-controls input { width:82px; padding:5px 8px; }
+.replay-list { max-height:260px; overflow:auto; }
+.replay-row { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; width:100%; margin:4px 0; text-align:left; }
 @media (max-width:768px) {
   #quick-chart { margin:4px 0 8px; }
   #editor.stock-drawer.drawer-wide { width:100%; }
