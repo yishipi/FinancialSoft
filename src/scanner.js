@@ -44,6 +44,10 @@ export class MarketScanner {
 
   /** 按连续命中预占一次日预算，部分成功只允许原事件的失败渠道补发。 */
   async notifyIntraday(signal, { suppressPerSignalAlert = false, wave, observedEvent } = {}) {
+    if (wave?.delivered.length && observedEvent) {
+      observedEvent.sent = true;
+      observedEvent.retry = [];
+    }
     if (suppressPerSignalAlert || this.#stopping || this.#modeSwitching || !signal ||
         wave?.delivered.length || wave?.failed.length || wave?.deferred.length) return false;
     const settings = this.store.settings();
@@ -1006,6 +1010,10 @@ export class MarketScanner {
     const observedEvent = saved && current.positionStatus === 'holding'
       ? this.#observeIntraday(current, saved, this.collector.now?.() ?? Date.now()) : null;
     const wave = await this.#queueAlert(saved, decisionMarket, { suppressPerSignalAlert });
+    if (wave.delivered.length > 0 && observedEvent) {
+      observedEvent.sent = true;
+      observedEvent.retry = [];
+    }
     const sent = wave.delivered.length > 0 || Boolean(observedEvent &&
       await this.notifyIntraday(saved, { suppressPerSignalAlert, wave, observedEvent }));
     return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason: '' };

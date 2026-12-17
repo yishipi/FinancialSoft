@@ -462,3 +462,123 @@ test('B 全失败释放预算、零限额与退出重入，跨上海交易日重
   x.signal.levels.quoteDate = '2026-12-21';
   assert.equal(await scanner.notifyIntraday(x.signal),true);
 });
+
+test('OCR 回归：同向波段已送达后，同一次连续命中在后续扫盘不再补发重复做 T 通知', async t => {
+  let now = at('10:00');
+  const { store, scanner, item } = await setup(t, () => now);
+  const market = normalizeSymbol('sh000001', 'index');
+  const dates = expectedTradingDates('2025-01-01', prev.date).slice(-180);
+  const bars = dates.map(date => ({ ...prev, date, open: 10, volume: 12000 }));
+  for (const w of store.listWatchlist()) if (w.id !== item.id) store.deleteWatchItem(w.id, w.decisionRevision);
+  for (const sym of [item, market]) store.publishMarketHistory(sym, finalizedTestHistory({ valid: true, kind: sym.kind,
+    raw: bars, adjusted: bars, priceRevision: 1, revisionDates: [], calendarRevisionDates: [], highRevisionDates: [] }));
+  // 设目标卖价 10.05 让波段动作为 sell（非硬止损），同时当日冲高 10.45 回落至 10.10 触发 R-Breaker 高抛做 T
+  const watched = store.saveWatchItem({ ...item, id: item.id, expectedRevision: item.decisionRevision, targetSellPrice: 10.05 });
+  store.saveSettings({ alertOnIntradayT0: true, alertOnWatchlistSignal: true, intradayT0DefaultPolicy: 'core_t0',
+    push: { bark: { enabled: true } } });
+  let quoteHigh = 10.45;
+  let quotePrice = 10.10;
+  const makeQuote = () => ({ price: quotePrice, prevClose: 10, high: quoteHigh, low: 9.9, open: 10,
+    quoteDate: day, quoteObservedAt: now, volume: 500, pctChange: +((quotePrice / 10 - 1) * 100).toFixed(2) });
+  scanner.collector.collectMarketOverview = async () => ({ capturedAt: new Date(now).toISOString(),
+    marketHistoryRevision: 1, marketHistoryLastDate: prev.date, marketDate: day, marketDateSource: 'live_quote',
+    shKline: bars, indices: [{ ...market, ...makeQuote(), price: 10, high: 10.05, low: 9.95, pctChange: 0 }] });
+  scanner.collector.collectTargetBundle = async w => {
+    const q = makeQuote();
+    return { capturedAt: new Date(now).toISOString(), marketHistoryRevision: 1, marketHistoryLastDate: prev.date,
+      watchItem: w, quote: { ...q, name: w.name },
+      dailyKline: [...bars, { ...q, date: day, close: q.price }], dailyKlineAligned: true, announcements: [] };
+  };
+  const deliveries = [];
+  scanner.notifier.sendSignal = async (signal, _m, _n, { channels, intraday } = {}) => {
+    deliveries.push({ kind: intraday ? 'intraday' : 'wave', action: intraday ? intraday.action : signal.action });
+    return { sent: true, channels };
+  };
+  await scanner.scanNow({ trigger: 'manual', suppressPerSignalAlert: true });
+  // 第 1 次正式扫盘：同向波段卖出送达，不发独立做 T，且标记当次连续命中已被波段覆盖
+  now = at('10:01');
+  await scanner.scanSingleTarget(watched.id);
+  assert.deepEqual(deliveries, [{ kind: 'wave', action: 'sell' }]);
+  // 30 秒后第 2 次扫盘（同一次连续命中）：波段去重不重发，做 T 也不应补发重复通知
+  now += 30_000;
+  await scanner.scanSingleTarget(watched.id);
+  assert.deepEqual(deliveries, [{ kind: 'wave', action: 'sell' }]);
+  // 退出连续命中（现价回到 10.25 > sEnter 10.20）再重新回落到 10.10 进入第 2 次连续命中：此时允许独立做 T 提醒（不扣首轮波段配额）
+  now = at('10:03');
+  quotePrice = 10.25;
+  await scanner.scanSingleTarget(watched.id);
+  now = at('10:04');
+  quotePrice = 10.10;
+  await scanner.scanSingleTarget(watched.id);
+  assert.deepEqual(deliveries, [{ kind: 'wave', action: 'sell' }, { kind: 'intraday', action: 't_sell' }]);
+});
+
+test('OCR 回归：卖光可卖底仓仅剩锁仓份额时，已卖后盯买回可用但仍受跌破防线拦截', () => {
+  const x = sample(true, { quote: { price: 9.75, high: 10.1, low: 9.55 } });
+  const legs = new IntradayLegs();
+  const scanner = { effectiveHolidays: () => [] };
+  legs.save(x.watchItem, { ...inputFor(x.watchItem), legAction: 't_sell', refPrice: 10, shares: 100 }, scanner, x.settings, x.now);
+  x.signal.levels.sellableShares = 0;
+  x.signal.levels.effectiveDefense = { type: 'fixed_stop', price: 9.35, status: 'locked', requiresCloseConfirm: false };
+  // 正常算法扫描（无 backAction）在锁仓时仍被拦截
+  assert.equal(evaluate(x).available, false);
+  // 已卖后盯买回（backAction = t_buy）在现价高于防线时放行并命中目标区（9.75 <= 9.80）
+  const active = legs.status(x, day);
+  assert.equal(active.status, 'active');
+  assert.equal(active.inTargetZone, true);
+  // 锁仓但现价已跌破真实硬止损防线（9.30 <= 9.35）仍须拦截
+  x.signal.price = 9.30;
+  x.signal.levels.intradayEvidence.quote.low = 9.25;
+  const breachedStop = legs.status(x, day);
+  assert.equal(breachedStop.status, 'paused');
+  assert.equal(breachedStop.inTargetZone, null);
+  assert.match(breachedStop.reason, /主防线/);
+  // 锁仓且现价跌破吊灯保护线（9.75 <= 9.80）同样拦截
+  x.signal.price = 9.75;
+  x.signal.levels.effectiveDefense = { type: 'chandelier', price: 9.80, status: 'locked', requiresCloseConfirm: true };
+  const breachedChandelier = legs.status(x, day);
+  assert.equal(breachedChandelier.status, 'paused');
+  assert.equal(breachedChandelier.inTargetZone, null);
+  assert.match(breachedChandelier.reason, /保护线/);
+});
+
+test('OCR 回归：午休/盘后补记展示静态保本与目标价但保持到区和净差为空，关闭模式不输出试算', () => {
+  const x = sample(true, { time: '12:05', quote: { price: 9.75, high: 10.1, low: 9.55 } });
+  x.signal.levels.quoteObservedAt = at('11:29');
+  const legs = new IntradayLegs();
+  const scanner = { effectiveHolidays: () => [] };
+  legs.save(x.watchItem, { ...inputFor(x.watchItem), legAction: 't_sell', refPrice: 10, shares: 100 }, scanner, x.settings, at('12:05'));
+  const lunch = legs.status(x, day);
+  assert.equal(lunch.status, 'paused');
+  assert.equal(lunch.breakevenBackPrice, 9.88);
+  assert.equal(lunch.targetBackPrice, 9.80);
+  assert.equal(lunch.breakevenReachable, true);
+  assert.equal(lunch.targetReachable, true);
+  assert.equal(lunch.netSpreadPct, null);
+  assert.equal(lunch.grossSpreadPct, null);
+  assert.equal(lunch.inTargetZone, null);
+  // 关闭做 T 模式不展示静态试算
+  x.settings.intradayT0DefaultPolicy = 'off';
+  const off = legs.status(x, day);
+  assert.equal(off.breakevenBackPrice, null);
+  assert.equal(off.targetBackPrice, null);
+  // 行情日期过期时不输出静态试算
+  x.settings.intradayT0DefaultPolicy = 'core_t0';
+  x.signal.levels.quoteDate = '2026-12-17';
+  const stale = legs.status(x, day);
+  assert.equal(stale.breakevenBackPrice, null);
+  assert.equal(stale.targetBackPrice, null);
+});
+
+test('OCR 回归：store.saveSettings 局部更新 intradayT0AlertBudget 保留同级字段并拒绝非法类型', async t => {
+  const { store } = await setup(t);
+  store.saveSettings({ intradayT0AlertBudget: { sameDirectionCooldownMinutes: 120, maxSellAlertsPerDay: 4, maxBuyAlertsPerDay: 2 } });
+  const updated = store.saveSettings({ intradayT0AlertBudget: { maxSellAlertsPerDay: 3 } });
+  assert.deepEqual(updated.intradayT0AlertBudget, {
+    sameDirectionCooldownMinutes: 120,
+    maxSellAlertsPerDay: 3,
+    maxBuyAlertsPerDay: 2
+  });
+  assert.throws(() => store.saveSettings({ intradayT0AlertBudget: null }), /无效/);
+  assert.throws(() => store.saveSettings({ intradayT0AlertBudget: [] }), /无效/);
+});

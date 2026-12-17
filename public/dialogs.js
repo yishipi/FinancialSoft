@@ -192,6 +192,12 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         parts.push('+0.8% 目标 ' + (leg.targetReachable ? value(leg.targetBackPrice) : '今日不可达'));
         if (leg.inTargetZone) parts.push('已进入回接参考区');
       }
+    } else if (leg.status === 'paused' && (leg.breakevenReachable !== null || (!leg.shares && leg.roundTripCostPct != null))) {
+      if (!leg.shares) parts.push('比例费率约 ' + leg.roundTripCostPct.toFixed(3) + '%，未计最低佣金');
+      else {
+        parts.push('保本 ' + (leg.breakevenReachable ? value(leg.breakevenBackPrice) : '今日不可达'));
+        parts.push('+0.8% 目标 ' + (leg.targetReachable ? value(leg.targetBackPrice) : '今日不可达'));
+      }
     }
     return parts.join(' · ');
   }

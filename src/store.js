@@ -583,6 +583,9 @@ export class FinancialStore {
     const next = mergeSettings({
       ...current,
       ...patch,
+      ...(patch.intradayT0AlertBudget && typeof patch.intradayT0AlertBudget === 'object' && !Array.isArray(patch.intradayT0AlertBudget)
+        ? { intradayT0AlertBudget: { ...current.intradayT0AlertBudget, ...patch.intradayT0AlertBudget } }
+        : {}),
       tradingCosts: nextTradingCosts,
       smtp: { ...current.smtp, ...(patch.smtp || {}) },
       push: {

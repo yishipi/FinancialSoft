@@ -112,12 +112,27 @@ export class IntradayLegs {
       return { ...base, status: 'paused_revision', reason: '持仓已更新，请重新登记或清除' };
     const action = leg.legAction === 't_sell' ? 't_buy' : 't_sell';
     const check = evaluateIntradayT0Status(context, action);
-    if (!check.pushEligible) return { ...base, status: 'paused', reason: check.conflictLabel || check.reason };
+    if (!check.pushEligible) {
+      const staticCalc = check.status !== 'off' ? staticLegEstimate(leg, item.kind, signal, date) : null;
+      return { ...base, ...staticCalc, status: 'paused', reason: check.conflictLabel || check.reason };
+    }
     const result = estimateLeg(leg, item.kind, signal.price, signal.levels.intradayEvidence.quote);
     const warning = quantityWarning(leg, check.sellableShares) || base.quantityWarning;
     return { ...base, ...result, status: 'active', quantityWarning: warning,
       inTargetZone: warning ? null : result.inTargetZone };
   }
+}
+
+/** 非连续时段或暂停状态下，仅在存在当日已核验涨跌停边界时提供静态保本与目标试算，不输出实时价差或到区状态。 */
+function staticLegEstimate(leg, kind, signal, date) {
+  const levels = signal?.levels;
+  const ev = levels?.intradayEvidence;
+  const q = ev?.quote;
+  if (ev?.version !== 1 || levels?.quoteDate !== date || levels?.quoteUnverified || levels?.dataPausedReason ||
+      !(q?.limitDown > 0) || !(q?.limitUp > 0) || q.limitDown > q.limitUp) return null;
+  const { roundTripCostPct, breakevenBackPrice, targetBackPrice, breakevenReachable, targetReachable } =
+    estimateLeg(leg, kind, leg.refPrice, q);
+  return { roundTripCostPct, breakevenBackPrice, targetBackPrice, breakevenReachable, targetReachable };
 }
 
 function quantityWarning(leg, available) {

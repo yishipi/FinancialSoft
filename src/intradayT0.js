@@ -49,7 +49,9 @@ function directionFailure({ marketSignal, signal }, action, policy, defenses) {
     const failure = regimeFailure('market', marketSignal?.shortTerm?.regime?.state,
       Number.isInteger(bars) ? bars >= 25 : null) || regimeFailure('target', ev.targetHmmState, ev.targetHmmSufficient);
     if (failure) return failure;
-    if (defenses.some(d => d.status === 'intraday_breached') || price <= levels.chandelierStop?.stopEffectivePrice)
+    if (defenses.some(d => d.status === 'intraday_breached' ||
+        (d.status === 'locked' && d.requiresCloseConfirm && positive(d.price) && price <= d.price)) ||
+        price <= levels.chandelierStop?.stopEffectivePrice)
       return ['chandelier_breached', '盘中已触及收盘保护线'];
   }
   if (policy !== 'core_t0') return;
@@ -115,13 +117,17 @@ export function evaluateIntradayT0Status(context, backAction = null) {
   if (!session.isTrading || !half(session.time.minutesOfDay) || session.time.dateStr !== stamp.dateStr ||
       levels.quoteDate !== stamp.dateStr || half(session.time.minutesOfDay) !== half(stamp.minutesOfDay))
     return stop('session', '等待本半场连续交易报价');
-  if (isChandelierExitSignal(signal) || defenses.some(d => d.status === 'triggered'))
+  const buyBack = backAction === 't_buy';
+  if (isChandelierExitSignal(signal) || defenses.some(d => d.status === 'triggered') ||
+      (buyBack && defenses.some(d => d.status === 'locked' && d.type !== 'reference_only' && !d.requiresCloseConfirm &&
+        positive(d.price) && signal.price <= d.price)))
     return stop('main_defense_triggered', '主防线已触发，优先处理风险');
-  const paused = defenses.find(d => ['paused','locked','needs_review','paused_review'].includes(d.status));
+  const paused = defenses.find(d => (buyBack ? ['paused','needs_review','paused_review']
+    : ['paused','locked','needs_review','paused_review']).includes(d.status));
   if (item.chandelierProtection?.status === 'unavailable' || item.stopStage === 'needs_review')
     return stop('defense_paused', item.chandelierProtection?.reason || '吊灯保护线待复核');
   if (paused) return stop('defense_paused', paused.pauseReason || '锁仓或防线待复核');
-  if (base.sellLocked && !base.canSellSameDay) return stop('no_inventory', '底仓锁定，暂无可卖份额');
+  if (!buyBack && base.sellLocked && !base.canSellSameDay) return stop('no_inventory', '底仓锁定，暂无可卖份额');
   const ev = levels.intradayEvidence;
   if (ev?.version !== 1) return stop('evidence_missing', '缺少日内证据，请重新扫盘');
   if (!signal.shortTerm) return stop('model_missing', '短线依据缺失，请重新扫盘');
