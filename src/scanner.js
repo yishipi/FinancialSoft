@@ -62,7 +62,7 @@ export class MarketScanner {
       const done = this.collector.now?.() ?? Date.now();
       for (const [channel, key] of keys) {
         const minutes = sent.includes(channel) ? Math.max(60, settings.alertCooldownMinutes) : 5;
-        deliveries.set(key, { day, next: done + minutes * 60_000 });
+        if (deliveries === this.#intradayDelivery) deliveries.set(key, { day, next: done + minutes * 60_000 });
       }
     }
     return sent.length > 0;
@@ -90,8 +90,9 @@ export class MarketScanner {
     }
   }
 
-  /** 观察记录仅随本次运行保留，交付时按当前持仓周期过滤。 */
-  intradayEvents(watchlist, signals, now) {
+  /** 保留当日同一持仓的观察事件，价差只使用原始、已核验且未暂停的行情。 */
+  intradayEvents(watchlist, signals, now, holidays, status = this.status(signals, now)) {
+    const marketPaused = status.marketDataError || status.marketDecisionError;
     const day = getShanghaiTime(now).dateStr;
     const result = [];
     const byId = new Map(watchlist.map(item => [item.id, item]));
@@ -104,8 +105,8 @@ export class MarketScanner {
       const signal = signals[item.secid];
       const levels = signal?.levels;
       const observed = levels?.quoteObservedAt;
-      const comparable = signal?.quoteCurrent && !this.targetDataErrors.has(item.secid) && !levels.dataPausedReason &&
-        levels.watchId === item.id && levels.decisionRevision === item.decisionRevision && levels.quoteDate === day &&
+      const comparable = !marketPaused && item.enabled && !status.targetDataErrors[item.secid] &&
+        levels?.watchId === item.id && this.store.acceptsSignalQuote(signal, now, holidays) && levels.decisionRevision === item.decisionRevision && levels.quoteDate === day &&
         observed >= event.quoteObservedAt && signal.price > 0 && !item.valuationBasisPending &&
         (getShanghaiTime(now).minutesOfDay < 900 || levels.marketHistoryLastDate === day);
       result.push({ ...event, comparedAt: comparable ? observed : null,
@@ -316,7 +317,8 @@ export class MarketScanner {
   endModeSwitch(changed = false) {
     if (changed) {
       this.#intradayEvents.clear();
-      this.#intradayDelivery.clear();
+      // 换表隔离已发出的旧请求，迟到的回执不能覆盖新通道的发送锁。
+      this.#intradayDelivery = new Map();
       this.lastScorecardRun = null;
       this.nextScanAt = Date.now();
       this.consecutiveFailures = 0;

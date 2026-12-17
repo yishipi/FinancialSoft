@@ -986,10 +986,13 @@ export class FinancialStore {
     return false;
   }
 
-  /** 成交不能把历史缺失、在途撤销或持仓后的价格争议当作已确认。 */
-  tradeBasisReady(item, date) {
+  /** 登记实际成交前，按同一时钟核验最近双源定稿日和持仓后的价格口径。 */
+  tradeBasisReady(item, now, holidays) {
     const history = this.readMarketHistory(item.tencentCode);
-    if (!history?.valid || holdingValuationStatus(item, history, date).valuationBasisPending) return false;
+    if (!history?.valid || history.kind !== item.kind || !this.acceptsMarketHistoryRevision(
+      item.tencentCode, history.priceRevision, history.raw.at(-1)?.date, now, holidays)) return false;
+    const date = getShanghaiTime(now).dateStr;
+    if (holdingValuationStatus(item, history, date).valuationBasisPending) return false;
     const since = toShanghaiDateStr(positionBasisTimestamp(item));
     return !this.marketPriceConflicts(item.tencentCode, history.sourceDomain)
       .some(conflict => conflict.date >= since && conflict.date <= date);

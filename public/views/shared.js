@@ -161,7 +161,8 @@ export function renderHoldingDefense(item, sig, options) {
       const gap = !rule.active || distance == null ? '' : distance < 0 ? `已低于 ${-distance}%` : distance === 0 ? '已到线' : `距离 ${distance}%`;
       return `<div class="hint">${esc(rule.label)} ${fmtPrice(rule.price)} · ${esc([status, gap, rule.pauseReason].filter(Boolean).join(' · '))}</div>`;
     };
-    return describe(primary) + (primary.close ? describe(primary.close) : '');
+    const secondary = primary.close ?? primary.immediate;
+    return describe(primary) + (secondary ? describe(secondary) : '');
   }
   if (item.preferredStrategy === 'atr_vol_trend') return renderChandelierRisk(item, sig, options);
   if (item.valuationBasisPending) return '<span class="hint">成本待确认</span>';

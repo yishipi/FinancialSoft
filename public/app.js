@@ -515,6 +515,7 @@ function applyDynamicStyles() {
 function render({ refreshSettings = false } = {}) {
   if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
   screenGeneration++;
+  state.screenPending?.controller.abort();
   const tableOffsets = renderedView === state.view
     ? [...workspace.querySelectorAll('.table-scroll')].map(table => table.scrollLeft) : [];
   const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;

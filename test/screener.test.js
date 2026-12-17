@@ -431,9 +431,19 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     assert.equal(app.store.watchItem(item.id).holdingShares, 200);
     await nav('screener');
     assert.equal(await page.locator('#pick-strategy').inputValue(), 'atr_vol_trend');
+    let screens = 0;
+    page.on('request', request => {
+      if (request.url().endsWith('/api/screener/uptrend')) screens++;
+    });
     await page.locator('[data-screen-tab=uptrend]').click();
+    await page.getByText(/点击「开始筛选」后再采集/).waitFor();
+    assert.equal(screens, 0);
     await page.locator('#screen-form button').click();
     await page.getByText('双源核验 · BUY2').first().waitFor();
+    await nav('watchlist');
+    await nav('screener');
+    await page.getByText('双源核验 · BUY2').first().waitFor();
+    assert.equal(screens, 1, '命中缓存时不应重新采集');
     degrade = true;
     await page.locator('#screen-form button').click();
     await page.getByText(/新浪成交额样本.*腾讯有效报价 8\/8/).waitFor();
@@ -1072,4 +1082,114 @@ test('大板块分批让路实盘，暂停后不缓存残缺排名，目录失�
   reset = true;
   await assert.rejects(run('1'), { status: 409, code: 'hithink_config_changed' });
   assert.equal(chunks.length, 29);
+});
+
+test('选股最后一个客户端离开才取消上游，迟到的旧查询不能清除新查询的占用', async t => {
+  let gate = Promise.withResolvers();
+  const signals = [];
+  const engine = service({ fetchImpl: async (url, options) => {
+    signals.push(options.signal);
+    await gate.promise;
+    options.signal.throwIfAborted();
+    return upstream(url, options);
+  } });
+  const a = new AbortController(), b = new AbortController();
+  const first = engine.run('sectors', { source: 'eastmoney' }, a.signal);
+  const second = engine.run('sectors', { source: 'eastmoney' }, b.signal);
+  assert.ok(signals.length);
+  const pending = signals.slice();
+  a.abort();
+  assert.ok(pending.every(s => !s.aborted));
+  b.abort();
+  assert.ok(pending.every(s => s.aborted));
+  const old = gate;
+  gate = Promise.withResolvers();
+  const next = engine.run('sectors', { type: 'concept', source: 'eastmoney' });
+  old.resolve();
+  await Promise.all([assert.rejects(first), assert.rejects(second)]);
+  await assert.rejects(engine.run('sectors', {}), { code: 'screener_busy' });
+  gate.resolve();
+  assert.equal((await next).items[0].code, 'BK1234');
+});
+
+test('Chrome 选股跨上下文重复轮询只出现一次过期提示，清空下钻后不复活', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
+}, async t => {
+  const app = await sandboxApp(t);
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  await page.clock.install({ time: new Date(now) });
+  await page.goto(app.launchUrl);
+  await page.locator('nav [data-view=screener]').click();
+  await page.locator('[data-board=BK1234]').click();
+  await page.locator('[data-preview="600100"]').waitFor();
+  let context = 'different';
+  await page.route('**/api/state*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), screenerContextVersion: context } });
+  });
+  const poll = async () => {
+    const read = page.waitForResponse(res => new URL(res.url()).pathname === '/api/state');
+    await page.clock.fastForward(8100);
+    await (await read).finished();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+  };
+  const expired = id => page.locator(id).getByText(/结果已过期/);
+  await poll();
+  await expired('#screen-results').waitFor();
+  await expired('#screen-detail').waitFor();
+  await poll();
+  assert.equal(await expired('#screen-results').count(), 1);
+  assert.equal(await expired('#screen-detail').count(), 1);
+  assert.equal(await page.locator('#screen-detail button:enabled').count(), 0);
+  assert.equal(await page.locator('[data-context]').count(), 0);
+  await page.locator('#screen-form [name=type]').selectOption('concept');
+  await page.locator('#screen-form button').click();
+  await expired('#screen-results').waitFor();
+  context = 'next';
+  await poll();
+  assert.equal(await expired('#screen-results').count(), 1);
+  assert.equal(await expired('#screen-detail').count(), 0);
+});
+
+test('Chrome 主升浪按需加载，新条件可取消尚未完成的全市场筛选', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1', timeout: 60000
+}, async t => {
+  const started = Promise.withResolvers();
+  const canceled = Promise.withResolvers();
+  let hold = false;
+  const app = await sandboxApp(t, async (url, options) => {
+    if (hold) {
+      started.resolve();
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      canceled.resolve(options.signal.reason.name);
+      options.signal.throwIfAborted();
+    }
+    return upstream(url, options);
+  });
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  await page.clock.setFixedTime(new Date(now));
+  await page.goto(app.launchUrl);
+  await page.locator('nav [data-view=screener]').click();
+  await page.locator('[data-board=BK1234]').waitFor();
+  await page.locator('[data-screen-tab=uptrend]').click();
+  await page.getByText(/点击「开始筛选」后再采集/).waitFor();
+  hold = true;
+  await page.locator('#screen-form button').click();
+  await started.promise;
+  hold = false;
+  await page.locator('#screen-form summary').click();
+  await page.locator('#screen-form [name=limit]').fill('5');
+  await page.locator('#screen-form button').click();
+  assert.equal(await canceled.promise, 'AbortError');
+  await page.waitForFunction(() => !document.querySelector('#screen-results').innerText.includes('正在采集'));
+  assert.match(await page.locator('#screen-results').innerText(), /当前结果所用条件.*5 条/);
+  await page.getByText('双源核验 · BUY2').first().waitFor();
 });

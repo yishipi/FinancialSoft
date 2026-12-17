@@ -643,6 +643,34 @@ test('M1-5: 第 9 套实盘显式隔离经典 atrStopPct 与 trailingStopPrice �
   }, null, {});
   assert.equal(finalizedSig.action, 'sell');
   assert.ok(finalizedSig.reasons.some(r => r.includes('成本保护线')));
+
+  const exit = analyzeTarget({ ...baseBundle, watchItem: { ...watchItem, stopLossPrice: 8.5 },
+    chandelierState: { status: 'active', stopEffectivePrice: 10, triggered: true } }, null, {});
+  assert.equal(exit.action, 'sell');
+  assert.equal(exit.levels.effectiveDefense.type, 'chandelier');
+  assert.equal(exit.levels.effectiveDefense.status, 'triggered');
+  assert.equal(exit.levels.effectiveDefense.immediate.type, 'manual_stop');
+  assert.equal(exit.levels.effectiveDefense.immediate.price, 8.5);
+  for (const status of ['needs_review', 'paused_review', 'pending_init']) {
+    const sig = analyzeTarget({ ...baseBundle, chandelierState: { status, reason: '确认持仓基准' } }, null, {});
+    const rule = sig.levels.effectiveDefense;
+    assert.equal(rule.status, status === 'pending_init' ? 'pending' : 'paused');
+    if (status !== 'pending_init') assert.equal(rule.pauseReason, '确认持仓基准');
+  }
+  // 锁定期间保留保护线，同时不输出可执行的卖点。
+  for (const [preferredStrategy, type, peakPrice] of [
+    ['boll_top_bottom_v2', 'fixed_stop', 11],
+    ['vp_mean_reversion', 'dynamic_atr_stop', 11],
+    ['asymmetric_reentry', 'trailing_stop', 13]
+  ]) {
+    const locked = analyzeTarget({ ...baseBundle, watchItem: { ...watchItem, preferredStrategy, peakPrice,
+      positionOpenedAt: lastBar.date + 'T09:35:00+08:00' } }, null, {});
+    assert.ok(!['sell','strong_sell'].includes(locked.action));
+    const rule = locked.levels.effectiveDefense;
+    assert.equal(rule.type, type);
+    assert.equal(rule.status, 'locked');
+    assert.ok(rule.price > 0);
+  }
 });
 
 test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更风格基准时仅第 9 套旧凭据失效而另两套策略仍可绑定', async () => {

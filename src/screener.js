@@ -77,17 +77,37 @@ export class ScreenerService {
     return createHash('sha256').update(stamp).digest('base64url');
   }
 
-  async run(route, input) {
+  /** 仅在最后一个订阅者取消时终止上游请求，其他窗口仍可共享相同查询。 */
+  async #subscribe(pending, signal) {
+    pending.users++;
+    const cancel = () => {
+      if (--pending.users || this.#pending !== pending) return;
+      this.#pending = null;
+      pending.controller.abort();
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const result = await pending.task;
+      signal?.throwIfAborted();
+      return result;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  async run(route, input, clientSignal) {
+    clientSignal?.throwIfAborted();
     const { force, ...params } = paramsFor(route, input);
     const ctx = this.#context();
     const key = JSON.stringify([route, params, ctx.stamp]);
-    if (this.#pending?.key === key) return this.#pending.task;
+    if (this.#pending?.key === key) return this.#subscribe(this.#pending, clientSignal);
     const hit = this.#cache.get(key);
     const currentQuotes = (quotes, current) => quotes.every(q => q.tradable ? eligibleQuote(q, current) : currentBoard(q, current));
     if (!force && hit?.until > ctx.now && currentQuotes(hit.quotes, ctx)) return hit.result;
     if (this.#pending) throw busyError('其他选股任务正在运行，请稍后重试', 'screener_busy');
     this.#cache.delete(key);
-    const budget = AbortSignal.timeout(15000);
+    const controller = new AbortController();
+    const budget = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
     const epochSignal = this.hithinkClient?.epochSignal;
     const signal = epochSignal ? AbortSignal.any([budget, epochSignal]) : budget;
     const task = this.#collect(route, params, ctx, signal).then(({ result, quotes }) => {
@@ -116,9 +136,11 @@ export class ScreenerService {
     }).catch(error => {
       this.hithinkClient?.assertEpoch(ctx.epoch);
       throw error;
-    }).finally(() => { this.#pending = null; });
-    this.#pending = { key, task };
-    return task;
+    }).finally(() => {
+      if (this.#pending?.task === task) this.#pending = null;
+    });
+    this.#pending = { key, task, users: 0, controller };
+    return this.#subscribe(this.#pending, clientSignal);
   }
 
   async #collect(route, params, ctx, signal) {

@@ -362,7 +362,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   // 用户自定义目标买入价 / 卖出价 / 止损价硬规则覆盖
   const defenses = [];
   function addDefense(type, label, threshold, triggered = false) {
-    if (threshold > 0 && Number.isFinite(threshold)) defenses.push({ type, label, threshold, triggered });
+    if (threshold > 0 && Number.isFinite(threshold)) defenses.push({ type, label, threshold, triggered: !sellLocked && triggered });
   }
   let overrideAction = null;
   if (price != null && !bundle.positionQuotePending) {
@@ -539,15 +539,11 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   let positionAdvice = '';
   let reentryHint = null;
 
-  if (sellLocked) {
-    positionAdvice = watchItem.holdingShares === 0 ? '账本当前持有 0 股，无可卖份额'
-      : '当日买入份额受 T+1 锁定或可卖数量未核验，请以券商账本为准';
-  } else if (posStatus === 'holding' && price != null) {
-    // 绑定回测策略时同步回测引擎的 ATR / 6.5% 自动动态止损（第 9 套 atr_vol_trend 显式隔离，由定稿收盘吊灯线独立驱动）
-    const atr = hasBoundStrategy && strategyBars !== dailyKline ? calcATR(strategyBars) : daily?.atr14;
-    const atrStopPct = atrStopThreshold(atr, holdingRisk?.atrCost);
-    const unrealizedRatio = holdingRisk?.unrealized;
-
+  // 保护价由策略决定。T+1 只限制卖出执行，锁仓时仍需显示真实保护价。
+  const unrealizedRatio = holdingRisk?.unrealized;
+  const strategyAtr = holdingRisk && hasBoundStrategy && strategyBars !== dailyKline ? calcATR(strategyBars) : daily?.atr14;
+  const atrStopPct = atrStopThreshold(strategyAtr, holdingRisk?.atrCost);
+  if (holdingRisk && price != null && watchItem.holdingShares !== 0) {
     if (isFixedHardStop && unrealizedRatio != null) {
       addDefense('fixed_stop', '布林固定止损 6.5%', holdingRisk.atrCost * (1 - BOLL_V2_HARD_STOP_PCT),
         !overrideAction && unrealizedRatio <= -BOLL_V2_HARD_STOP_PCT);
@@ -558,6 +554,11 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       }
       addDefense('trailing_stop', '移动止盈', trailingStopPrice, !overrideAction && !dynamicHit && price <= trailingStopPrice);
     }
+  }
+  if (sellLocked) {
+    positionAdvice = watchItem.holdingShares === 0 ? '账本当前持有 0 股，无可卖份额'
+      : '当日买入份额受 T+1 锁定或可卖数量未核验，请以券商账本为准';
+  } else if (posStatus === 'holding' && price != null) {
     if (isAtrStyle) {
       if (chandelier?.status === 'needs_review' || chandelier?.status === 'pending_init' || chandelier?.status === 'paused_review') {
         if (chandelier.reason) risks.unshift(`【吊灯保护线已暂停】${chandelier.reason}`);
@@ -915,17 +916,20 @@ function resolveDefense(defenses, { price, date, reference, sellLocked, paused, 
   const primary = defenses.find(d => d.triggered) || defenses.sort((a,b) => b.threshold - a.threshold)[0];
   function describe(rule, closeOnly = false) {
     const usable = rule.threshold > 0 && price > 0;
-    const status = paused ? 'paused' : sellLocked ? 'locked' : !usable ? 'pending' : rule.triggered ? 'triggered'
+    const needsReview = closeOnly && ['needs_review', 'paused_review'].includes(chandelier.status);
+    const pauseReason = paused || (needsReview ? chandelier.reason || '吊灯保护线待复核' : '');
+    const status = pauseReason ? 'paused' : sellLocked ? 'locked' : !usable ? 'pending' : rule.triggered ? 'triggered'
       : closeOnly && price <= rule.threshold ? 'intraday_breached' : 'active';
     return {
       type: rule.type, label: rule.label, status, price: rule.threshold ?? null, requiresCloseConfirm: closeOnly,
-      basisDate: (closeOnly ? chandelier?.stopLastFinalizedDate : date) ?? null, pauseReason: paused || '',
+      basisDate: (closeOnly ? chandelier?.stopLastFinalizedDate : date) ?? null, pauseReason,
       active: rule.type !== 'reference_only' && ['active', 'triggered', 'intraday_breached'].includes(status),
-      distancePct: usable && !paused ? +((price - rule.threshold) / price * 100).toFixed(3) : null
+      distancePct: usable && !pauseReason ? +((price - rule.threshold) / price * 100).toFixed(3) : null
     };
   }
   const close = chandelier ? describe({ type: 'chandelier', label: 'ATR 波动吊灯',
     threshold: chandelier.status === 'active' ? chandelier.stopEffectivePrice : null, triggered: chandelierExit }, true) : null;
   if (!primary && close) return close;
+  if (close?.status === 'triggered' && !primary.triggered) return { ...close, immediate: describe(primary) };
   return { ...describe(primary || { type: 'reference_only', label: '建议参考价（非生效止损）', threshold: reference }), close };
 }

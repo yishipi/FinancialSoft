@@ -326,7 +326,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   });
 
   const api = createApiRoutes({
-    screener, store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
+    store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
     gatewayStatus, setMarketMode, withMarketOp,
     withLegacyMarket: fn => input => {
@@ -363,9 +363,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
-      if (request.method === 'GET' && ['/api/screener/sectors', '/api/screener/sector-stocks'].includes(urlPath)) {
-        const query = new URL(request.url, origin).searchParams;
-        return sendJson(response, 200, await screener.run(urlPath.split('/').at(-1), Object.fromEntries(query)));
+      const uptrend = request.method === 'POST' && urlPath === '/api/screener/uptrend';
+      if (uptrend || (request.method === 'GET' && ['/api/screener/sectors', '/api/screener/sector-stocks'].includes(urlPath))) {
+        if (uptrend) requireConsoleOrigin(request, origin);
+        const cancel = new AbortController();
+        response.once('close', () => cancel.abort());
+        const input = uptrend ? await readJsonObject(request) : Object.fromEntries(new URL(request.url, origin).searchParams);
+        const result = await screener.run(urlPath.split('/').at(-1), input, cancel.signal);
+        return sendJson(response, 200, result);
       }
       if (request.method === 'GET' && urlPath === '/api/backtest/version') {
         const params = new URL(request.url, origin).searchParams;
@@ -447,7 +452,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           marketGateway,
           ...engine,
           currentMarketSignal,
-          intradayT0Events: scanner.intradayEvents(watchlist, displaySignals, now),
+          intradayT0Events: scanner.intradayEvents(watchlist, latestSignals, now, holidays, status),
           marketSnapshot,
           watchlist,
           latestSignals: displaySignals,
@@ -476,6 +481,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       const body = await readJsonObject(request);
       return sendJson(response, 200, await api.get(urlPath)(body));
     } catch (error) {
+      if (response.destroyed) return;
       if (error instanceof AppError) {
         return sendJson(response, error.status, { error: error.message, code: error.code,
           ...(error.code === 'watch_already_exists' && ALLOWED_POSITIONS.includes(error.existingStatus) ? { existingStatus: error.existingStatus } : {}) });
@@ -564,19 +570,19 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
+function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy, identity) => createHmac('sha256', backtestBindingKey)
     .update(JSON.stringify([symbol.secid, symbol.kind, version, runId, strategy, identity])).digest('base64url');
 
   // 详情绑定仅可使用本次回测开始时的同一自选和同一决策版本。
-  function expectedWatch(input, sym) {
+  function expectedWatch(input, sym, { allowDisabled = false } = {}) {
     if (!Object.hasOwn(input, 'expectedWatchId') && !Object.hasOwn(input, 'expectedDecisionRevision')) return null;
     const id = text(input.expectedWatchId, '原自选 ID', { max: 80 });
     const revision = integer(input.expectedDecisionRevision, '原自选版本', 0, Number.MAX_SAFE_INTEGER);
     const current = store.findWatchBySecid(sym.secid);
-    if (!current?.enabled || current.id !== id || current.kind !== sym.kind || current.decisionRevision !== revision) {
+    if (!current || (!allowDisabled && !current.enabled) || current.id !== id || current.kind !== sym.kind || current.decisionRevision !== revision) {
       throw busyError('自选身份或策略已变化，请重新回测', 'watch_revision_changed');
     }
     return [id, revision];
@@ -592,7 +598,6 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
     return { ...quote, name };
   };
   return new Map([
-    ['/api/screener/uptrend', input => screener.run('uptrend', input)],
     ['/api/scan/now', () => scanner.scanNow({ trigger: 'manual' })],
     ['/api/scan/target', input => scanner.scanSingleTarget(text(input.id, '标的ID'))],
     ['/api/scan/toggle', input => {
@@ -879,7 +884,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
     })],
     ['/api/backtest/run', input => withMarketOp(async () => {
       const sym = readSymbol(input);
-      const identity = expectedWatch(input, sym);
+      const identity = expectedWatch(input, sym, { allowDisabled: true });
       const watched = store.findWatchBySecid(sym.secid);
       if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
       requireDailyTimeframe(input.timeframe);
@@ -927,9 +932,10 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
       const historyVersion = verifyBacktestInput(store, sym, hist, holidays);
       const latestClose = latestCompletedTradingDate(deliveredAt, holidays);
-      const currentWatch = identity ? store.findWatchBySecid(sym.secid) : null;
-      const originalWatch = !identity || (currentWatch?.enabled && currentWatch.id === identity[0] &&
-        currentWatch.decisionRevision === identity[1] && currentWatch.kind === sym.kind);
+      const currentWatch = store.findWatchBySecid(sym.secid);
+      const originalWatch = identity ? watched.enabled && currentWatch?.enabled && currentWatch.id === identity[0] &&
+        currentWatch.decisionRevision === identity[1] && currentWatch.kind === sym.kind :
+        (!watched || watched.enabled) && (!currentWatch || currentWatch.enabled);
       const canBind = Boolean(originalWatch && historyVersion && !hist.historyEvidence?.archiveLimited && !hist.historyEvidence?.benchmarkArchiveLimited &&
         result.period.tradingDays === days && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
         currentBacktestVersion(store, sym, deliveredAt) === historyVersion);
@@ -1257,7 +1263,8 @@ function recordTrade(input, store, scanner, now) {
   const qty = integer(input.executionShares, '成交股数', 1, 1e9);
   const price = decimal(input.executionPrice, '成交价', { min: 0.001, max: 100000 });
   if (!/^\d+(?:\.\d{1,3})?$/.test(String(input.executionPrice))) throw new AppError('成交价最多三位小数');
-  const session = getMarketSession(now, parseHolidays(store.settings({ strict: true }).holidays));
+  const holidays = parseHolidays(store.settings({ strict: true }).holidays);
+  const session = getMarketSession(now, holidays);
   const date = session.time.dateStr;
   if (!isBarDate(expectedTradeDate)) throw new AppError('请核对成交日期');
   if (date !== expectedTradeDate || ['weekend', 'holiday'].includes(session.phase) || session.time.minutesOfDay < 570) {
@@ -1265,8 +1272,8 @@ function recordTrade(input, store, scanner, now) {
   }
   const total = item.holdingShares;
   if (item.positionStatus !== 'holding' || !(total > 0) || (operation !== 'close' && !(item.costPrice > 0)) ||
-      !store.tradeBasisReady(item, date)) {
-    throw busyError('请先核验持仓股数、成本及行情口径，必要时修正账本', 'trade_basis_pending');
+      !store.tradeBasisReady(item, now, holidays)) {
+    throw busyError('请先扫盘核验最近双源定稿日 K，再核对股数、成本与持仓基准', 'trade_basis_pending');
   }
   if ('prefilledSignalId' in input || 'prefilledQuoteObservedAt' in input) {
     scanner.assertPositionPrefillAvailable(item, {

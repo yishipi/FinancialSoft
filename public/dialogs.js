@@ -70,7 +70,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const changed = item.id && (!current || current.decisionRevision !== item.decisionRevision);
     const expired = !item.id && (!source || Date.parse(source.validUntil) <= Date.now() ||
       source.screenerContextVersion !== health?.screenerContextVersion);
-    view.blocked = !health || changed || expired || (item.id && !current?.enabled);
+    view.blocked = !health || changed || expired;
+    view.disabled = current && !current.enabled;
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
     updateStudy(view, health);
     if (view.blocked) {
@@ -97,7 +98,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const held = current.positionStatus === 'holding';
     const pnl = held && !current.valuationBasisPending && current.costPrice > 0 && current.holdingShares && sig
       ? fmtSignedYuan((sig.price - current.costPrice) * current.holdingShares) : '';
-    root.innerHTML = `<h3>${sig ? fmtPrice(sig.price) + ' · ' + fmtPct(sig.pctChange) : esc(pause || '待扫描')} ${pnl}</h3>
+    root.innerHTML = `${view.disabled ? '<p class="badge warn">已停用监控 · 可核对账本和查看回测，自动体检与策略绑定已暂停</p>' : ''}
+      <h3>${sig ? fmtPrice(sig.price) + ' · ' + fmtPct(sig.pctChange) : esc(pause || '待扫描')} ${pnl}</h3>
+      ${held ? `<p>账本持有 ${esc(current.holdingShares ?? '未登记')} 股 · 成本 ${fmtPrice(current.costPrice)}</p>` : ''}
       ${renderHoldingDefense(current, sig, {})}
       ${held ? renderIntradayObservation(sig?.intradayT0) : ''}
       <p>买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>
@@ -108,7 +111,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       <button type="button" data-entry>${held ? '更新持仓 / 记一笔' : '我买了'}</button>`;
     root.querySelector('[data-entry]').onclick = () => {
       closeDetail();
-      openPositionDialog(current, 'holding', sig);
+      openPositionDialog(current, 'holding', sig, { serverDate: health.serverDate });
     };
   }
   /** 本地成绩与主动回测分区，摘要永不提供绑定操作。 */
@@ -140,13 +143,14 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const summary = editorFields.querySelector('[data-study]');
     if (!summary) return;
     const run = editorFields.querySelector('[data-run-study]');
-    run.disabled = view.blocked || view.running || Boolean(view.item.id && !view.current?.enabled);
+    run.disabled = Boolean(view.blocked || view.running);
+    run.textContent = view.disabled ? '运行只读回测与 K 线（可能联网）' : '运行完整回测与 K 线（可能联网）';
     const study = health?.autoBacktests?.[view.item.secid];
     const generation = health?.autoBacktestGeneration?.[view.item.secid];
-    if (view.blocked) {
+    if (view.blocked || view.disabled) {
       view.generation = null;
       summary.textContent = '';
-      revokeStudy(view);
+      if (view.blocked || view.result?.canBind) revokeStudy(view);
       return;
     }
     if (view.item.id && view.generation !== generation) {
@@ -199,7 +203,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         b.onclick = async () => {
           const strategy = b.dataset.studyBind;
           const r = result.results.find(row => row.strategyId === strategy);
-          if (!r?.bindingToken || view.blocked || view.revoked || view.binding ||
+          if (!r?.bindingToken || view.blocked || view.disabled || view.revoked || view.binding ||
               !confirm(`确认将 ${view.item.name} 的实盘策略切换为「${r.strategyName}」？`)) return;
           view.binding = true;
           const ok = await runAction('bindWatchStrategy', { ...view.identity, id: view.item.id, decisionRevision: view.item.decisionRevision,
@@ -394,10 +398,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     }
   }
 
-  /** 首次建仓记录实际成交价和股数，其余状态沿用持仓账本操作。 */
-  /** 单笔登记与账本校正分开，日期及原持仓版本在打开时固定。 */
-  function openTradeDialog(item, quote) {
-    const expectedTradeDate = state.data.serverDate;
+  /** 成交表单只在打开时固定交易日和持仓版本，后续健康轮询不得替用户跨日改账。 */
+  function openTradeDialog(item, quote, expectedTradeDate) {
     const shares = item.holdingShares;
     const f = editorForm.elements;
     editorTitle.textContent = `记一笔 · ${item.name}`;
@@ -452,9 +454,10 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     showDialog();
   }
 
-  function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false } = {}) {
+  /** 首次建仓、当日成交和账本校正分别处理。 */
+  function openPositionDialog(item, targetStatus, quote, { focusBasis = false, correct = false, serverDate = state.data.serverDate } = {}) {
     if (!focusBasis && !correct && item.positionStatus === 'holding' && targetStatus === 'holding' &&
-        state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote);
+        state.data.capabilities?.positionTrades && !item.valuationBasisPending) return openTradeDialog(item, quote, serverDate);
     const latestPrice = quote?.price;
     const isBuy = targetStatus === 'holding';
     const firstPosition = isBuy && canOpenInitialPosition(item);

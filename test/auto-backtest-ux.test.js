@@ -65,6 +65,9 @@ test('T04–06 当日成交核对预填、精确均价、部分锁定、跨日�
     now = at(time, date);
     assert.equal((await trade({ ...reduce, expectedTradeDate: date })).status, 409);
   }
+  now = at('15:05');
+  assert.equal((await trade(reduce)).status, 409, '越过定稿边界后昨天的证明立即失效');
+  publishTestHistory(store, item.tencentCode, day);
   now = at('15:30');
   assert.equal((await trade(reduce)).status, 200);
   const rest = store.watchItem(item.id);
@@ -94,7 +97,8 @@ test('T07 日内观察校验半场、吊灯和主波段优先级', () => {
 });
 
 test('T04/T11 浏览器抽屉登记和跨组回车首错，草稿不丢失', { skip: process.env.FINSOFT_BROWSER_TESTS !== '1' }, async t => {
-  const { store, sandbox, issueLaunchUrl } = await fixture(t, () => at('10:00'));
+  let now = at('10:00','2026-12-17');
+  const { store, sandbox, issueLaunchUrl } = await fixture(t, () => now);
   const item = store.saveWatchItem({ ...normalizeSymbol('SH600000'), name: '登记测试', positionStatus: 'holding',
     costPrice: 10, holdingShares: 100, positionOpenedAt: '2026-12-14T10:00:00+08:00' });
   publishTestHistory(store, item.tencentCode, '2026-12-17');
@@ -107,8 +111,10 @@ test('T04/T11 浏览器抽屉登记和跨组回车首错，草稿不丢失', { s
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(issueLaunchUrl());
   await page.locator('nav [data-view=positions]').click();
+  now = at('10:00');
   await page.locator('button.stock-name[data-detail-watch="' + item.id + '"]').click();
   await page.locator('[data-entry]').click();
+  assert.match(await page.locator('#editor').innerText(), /2026-12-18 上海交易日/);
   await page.locator('[name=executionPrice]').fill('12');
   await page.locator('[name=executionShares]').fill('100');
   await page.locator('#editor-submit').click();
@@ -307,6 +313,16 @@ test('T08 独立做 T 通知总开关、单条抑制、并发及逐渠道冷却�
   signal.levels.decisionRevision = next.decisionRevision;
   assert.equal(await notify(), true);
   assert.deepEqual(calls.at(-1), ['bark','pushplus']);
+  scanner.endModeSwitch(true);
+  const delayed = Promise.withResolvers();
+  scanner.notifier.sendSignal = () => delayed.promise;
+  const old = notify();
+  scanner.endModeSwitch(true);
+  delayed.resolve({ channels: ['bark','pushplus'] });
+  await old;
+  scanner.notifier.sendSignal = async () => ({ channels: ['bark','pushplus'] });
+  assert.equal(await notify(), true, '旧通道迟到的回执不能污染新通道');
+  assert.equal(await notify(), false);
   now = at('14:57');
   assert.equal(await notify(), false);
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM alert_state').get().n, 0);
@@ -418,4 +434,90 @@ test('T03 首日、覆盖版本、同版本异代码风格切换和来源域独�
   assert.equal((await read()).status, 'pending_history');
   store.saveWatchItem({ ...stock, id: item.id, expectedRevision: item.decisionRevision, enabled: false });
   assert.equal(await read(), undefined);
+});
+
+test('当日成交必须有当前交易日历下的最新双源定稿，拒绝时保持持仓原样', async t => {
+  const { store, post } = await fixture(t, () => at('10:00'));
+  const item = store.saveWatchItem({ ...stock, positionStatus: 'holding', costPrice: 10, holdingShares: 200,
+    positionOpenedAt: '2026-12-01T10:00:00+08:00' });
+  const trade = operation => post('/api/watchlist/position', { id: item.id, decisionRevision: item.decisionRevision,
+    expectedTradeDate: day, operation, executionShares: operation === 'close' ? 200 : 100, executionPrice: '12' });
+  for (const invalid of [daily(stock, bars.slice(0,-2)), { finalizedVendors: ['sina','sina'] },
+    { finalizedDate: bars.at(-2).date }, { proofCalendar: JSON.stringify(['2026-12-10']) }]) {
+    publish(store, item, invalid);
+    assert.ok(store.readMarketHistory(item.tencentCode).valid);
+    for (const op of ['add','reduce','close']) {
+      const res = await trade(op);
+      assert.equal(res.status, 409);
+      assert.equal((await res.json()).code, 'trade_basis_pending');
+    }
+    assert.deepEqual(store.watchItem(item.id), item);
+  }
+  publish(store, item);
+  assert.equal((await trade('reduce')).status, 200);
+});
+
+test('日内观察价差随大盘和个股核验资格暂停，展示参考价不能用于对照', async t => {
+  const now = at('10:00');
+  const { store, scanner, get } = await fixture(t, () => now, {
+    collectTargetBundle: async w => ({ capturedAt: new Date(now).toISOString(), watchItem: w,
+      quote: { ...bars.at(-1), price: 15, prevClose: 15, name: w.name, quoteDate: day, quoteObservedAt: now },
+      dailyKline: bars, volumePriceDailyKline: bars, dailyKlineAligned: true,
+      marketHistoryRevision: 1, marketHistoryLastDate: D, marketHistorySourceDomain: 'sandbox', announcements: [] })
+  });
+  const item = store.saveWatchItem({ ...stock, positionStatus: 'holding', holdingShares: 200, costPrice: 15,
+    positionOpenedAt: '2026-12-01T10:00:00+08:00' });
+  for (const sym of [item, market]) publish(store, sym);
+  scanner.currentIntraday = () => ({ available: true, action: 't_sell', reason: '受控触发' });
+  await scanner.scanSingleTarget(item.id);
+  const data = await get('/api/state');
+  const raw = data.latestSignals[item.secid];
+  assert.equal(data.intradayT0Events[0].changePct, 0);
+  const compare = (levels, status = {}) => scanner.intradayEvents(data.watchlist, {
+    [item.secid]: { ...raw, price: 16.5, quoteCurrent: true, referenceQuoteCurrent: true, levels: { ...raw.levels, ...levels } }
+  }, now, [], { targetDataErrors: {}, ...status })[0];
+  assert.equal(compare({}).changePct, 10);
+  for (const flag of ['quoteUnverified','positionQuotePending','quoteTradePending']) {
+    assert.equal(compare({ [flag]: true }).changePct, null);
+  }
+  assert.equal(compare({}, { marketDecisionError: '大盘暂停' }).comparedAt, null);
+  scanner.marketDataError = '大盘暂停';
+  assert.equal((await get('/api/state')).intradayT0Events[0].changePct, null);
+});
+
+test('停用自选可打开详情、只读回测和手动记账，无自动成绩和绑定许可', {
+  skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
+}, async t => {
+  const { store, get, sandbox, issueLaunchUrl } = await fixture(t, () => at('10:00'), {
+    collectBacktestHistory: async () => ({ name: stock.name, bars, rawBars: bars, historyVersion: marketHistoryVersion(daily(stock)),
+      benchmarkVersion: marketHistoryVersion(daily(market)), historyEvidence: { marketDailyBars: bars } })
+  });
+  const item = store.saveWatchItem({ ...stock, positionStatus: 'holding', enabled: false, holdingShares: 100, costPrice: 12,
+    positionOpenedAt: '2026-12-01T10:00:00+08:00' });
+  for (const sym of [item, market]) publish(store, sym);
+  assert.equal((await get('/api/state')).autoBacktests[item.secid], undefined);
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({ executablePath: sandbox.findChrome(), headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  await page.goto(issueLaunchUrl());
+  await page.locator('nav [data-view=positions]').click();
+  await page.locator('button.stock-name[data-detail-watch="' + item.id + '"]').click();
+  await page.locator('[data-live]').getByText(/已停用监控/).waitFor();
+  assert.ok(await page.locator('[data-full-backtest]').isEnabled());
+  const response = page.waitForResponse('**/api/backtest/run');
+  await page.locator('[data-run-study]').click();
+  const result = await (await response).json();
+  assert.equal(result.canBind, false);
+  assert.ok(result.results.every(s => !s.bindingToken));
+  await page.locator('[data-study-plot]').first().waitFor();
+  assert.equal(await page.locator('[data-study-bind]').count(), 0);
+  await page.locator('[data-entry]').click();
+  await page.locator('[name=executionPrice]').fill('11');
+  await page.locator('[name=executionShares]').fill('100');
+  await page.locator('#editor-submit').click();
+  await page.locator('#editor').waitFor({ state:'hidden' });
+  assert.equal(store.watchItem(item.id).holdingShares, 200);
+  assert.equal(store.watchItem(item.id).enabled, 0);
 });

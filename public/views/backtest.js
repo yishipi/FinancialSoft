@@ -350,7 +350,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   const sortedResults = bt?.results ? sortBacktestResults(bt.results, state.backtestSort) : [];
   const chosenStrat = canCompare ? bt?.results?.find(r => r.strategyId === (state.selectedBacktestStrategy || bt.bestStrategyId)) : null;
   const btWatchItem = bt ? watchlist.find(w => w.secid === bt.symbol.secid) : null;
-  const canBindResult = bt?.canBind && bt.historyVersion && !state.backtestVersionsUnavailable &&
+  const canBindResult = (!btWatchItem || btWatchItem.enabled) && bt?.canBind && bt.historyVersion && !state.backtestVersionsUnavailable &&
     (!bt.watchId || btWatchItem?.id === bt.watchId && btWatchItem.enabled);
   const batch = state.batchBacktest;
 
@@ -556,7 +556,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
               </thead>
               <tbody>
                 ${sortedResults.map(r => {
-                  const isBound = btWatchItem && btWatchItem.preferredStrategy === r.strategyId;
+                  const isBound = btWatchItem?.enabled && btWatchItem.preferredStrategy === r.strategyId;
                   return `
                   <tr class="row-clickable ${chosenStrat?.strategyId === r.strategyId ? 'row-selected' : ''}" data-bt-strat="${esc(r.strategyId)}">
                     <td><strong>${esc(r.strategyName)}</strong>${strategyTip(r.strategyId, r.strategyName, r.description)}${r.strategyId === bt.bestStrategyId ? ` <span class="badge ok">样本内最优</span>${infoTip('inSampleBest', '样本内最优')}` : ''}<div class="hint">${esc(r.description)}</div>

@@ -91,14 +91,21 @@ function trendResult(data) {
     ${referenceItems.length ? '<h2>仅供参考 · 未完成核验</h2>' + stocks(referenceItems, true) : ''}`;
 }
 
+/** 重置展示资格时同时清理过期、计时和选股上下文，空容器不再参与轮询。 */
+function resetValidity(root) {
+  delete root.dataset.screenerExpires;
+  delete root.dataset.context;
+  delete root.dataset.expired;
+}
+
 function expire(root) {
-  if (Number(root.dataset.screenerExpires) <= Date.now()) {
-    delete root.dataset.screenerExpires;
-    root.querySelectorAll('button').forEach(button => { button.disabled = true; });
-    root.insertAdjacentHTML('afterbegin', '<p class="badge warn">结果已过期，只读展示，请重新筛选或刷新榜单。</p>');
-    return true;
-  }
-  return false;
+  if (root.dataset.expired) return true;
+  if (!(Number(root.dataset.screenerExpires) <= Date.now())) return false;
+  resetValidity(root);
+  root.dataset.expired = '1';
+  root.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  root.insertAdjacentHTML('afterbegin', '<p class="badge warn">结果已过期，只读展示，请重新筛选或刷新榜单。</p>');
+  return true;
 }
 
 // 后台标签页可能暂停计时器，回到页面时立即撤下过期结果。
@@ -194,7 +201,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       sequence++;
       updateSort(form.elements.source.value === 'hithink');
       for (const root of [detail, results]) {
-        delete root.dataset.screenerExpires;
+        resetValidity(root);
         root.textContent = '';
       }
       results.textContent = '请刷新板块查看所选榜单。';
@@ -211,20 +218,36 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     const cached = cache.get(key);
     const reusable = !force && cached && Date.parse(cached.data.validUntil) > Date.now() &&
       cached.data.screenerContextVersion && cached.data.screenerContextVersion === state.data.screenerContextVersion;
-    delete root.dataset.screenerExpires;
-    delete root.dataset.context;
+    resetValidity(root);
+    if (route === 'uptrend' && !force && !reusable) {
+      root.textContent = '可先调整筛选条件，点击「开始筛选」后再采集。';
+      return;
+    }
     root.textContent = '正在采集并核验…';
     try {
       let entry = cached;
       if (!reusable) {
-        if (state.screenPending) await state.screenPending.catch(() => {});
+        const previous = state.screenPending;
+        if (previous) {
+          if (previous.route === 'uptrend') previous.controller.abort();
+          await previous.task.catch(() => {});
+        }
         if (!current()) return;
-        const request = route === 'sectors' ? api.getSectors({ ...params, force: Number(force) })
-          : route === 'detail' ? api.getSectorStocks(params) : api.runUptrendScreener({ ...params, force });
-        state.screenPending = request;
+        const controller = new AbortController();
+        const options = { signal: controller.signal };
+        const send = () => route === 'sectors' ? api.getSectors({ ...params, force: Number(force) }, options)
+          : route === 'detail' ? api.getSectorStocks(params, options) : api.runUptrendScreener({ ...params, force }, options);
+        // 浏览器先结束 fetch，服务端稍后才收到断连。仅对此次未获受理的替换请求补试一次。
+        const task = send().catch(async error => {
+          if (!previous?.controller.signal.aborted || error.code !== 'screener_busy') throw error;
+          await new Promise(resolve => setTimeout(resolve, 150));
+          if (!current() || controller.signal.aborted) throw error;
+          return send();
+        });
+        state.screenPending = { route, controller, task };
         let data;
-        try { data = await request; }
-        finally { if (state.screenPending === request) state.screenPending = null; }
+        try { data = await task; }
+        finally { if (state.screenPending?.task === task) state.screenPending = null; }
         if (!current()) return;
         entry = { data, left: 0, top: 0 };
         cache.set(key, entry);
@@ -272,7 +295,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     clearTimeout(debounce);
     if (!form.checkValidity()) return;
     form.oninput();
-    delete detail.dataset.screenerExpires;
+    resetValidity(detail);
     detail.textContent = '';
     if (tab === 'sectors') {
       const sort = draft.source === 'hithink' ? 'pctChange' : draft.sort || 'strength';
