@@ -119,3 +119,9 @@ export function selectReplaySegment(bars, replay, accepts) {
   segments.push(bars.slice(start));
   return segments.findLast(accepts) ?? segments.reduce((longest, part) => part.length >= longest.length ? part : longest);
 }
+
+/** 基准需覆盖实际输入区间（含预热），不能以最后一日有值代替。 */
+export function coversBacktestDates(bars, requiredDates) {
+  const dates = new Set(bars.map(bar => bar.date));
+  return requiredDates.every(date => dates.has(date));
+}

@@ -77,6 +77,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
               const peak = item.peakNeedsReview ? null : currentPosition?.peakPrice ?? item.peakPrice;
               const buyLabel = item.positionStatus === 'holding' ? (state.data.capabilities?.positionTrades ? '更新持仓 / 记一笔' : '更新持仓')
                 : positions ? '标记买入' : '我买了';
+              const study = !state.offline && state.data.autoBacktests?.[item.secid];
+              const active = study?.strategies?.find(s => s.strategyId === study.activeStrategy);
               const curStrat = item.preferredStrategy || 'auto';
               return `
                 <tr>
@@ -87,6 +89,10 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                       <span class="badge ${item.enabled ? 'ok' : ''}">${item.enabled ? '监控中' : '已停用'}</span>
                       <span class="hint">${esc(strategyLabel(curStrat === 'auto' ? settings.strategyMode : curStrat))}</span>
                     </div>
+                    ${study ? `<button class="hint study-summary" data-detail-watch="${esc(item.id)}">${esc(study.reason ||
+                      (!active ? '跟随全局组合（无单一对应回测）' : active.comparisonUnavailableReason ||
+                       `近 ${study.period.tradingDays} 日 ${fmtPct(active.totalReturnPct)} · ${active.tradeCount ? '胜率 ' + fmtPct(active.winRatePct) : '未成交 / —'}`))}</button>
+                      ${study.period ? `<small class="muted">截至 ${esc(study.period.endDate)}</small>` : ''}` : ''}
                     ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}
                   </td>
@@ -171,8 +177,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         </div>
         <div class="stat">
           <dt>最大单票占比</dt>
-          <dd class="${portfolio.maxWeightPct >= 40 ? 'weight-warn' : ''}">${portfolio.maxWeightPct > 0 ? `${portfolio.maxWeightPct}%` : '--'}</dd>
-          <small>${portfolio.maxWeightName ? `${esc(portfolio.maxWeightName)}${portfolio.maxWeightPct >= 40 ? ' · 集中度偏高' : ''}` : '暂无法计算占比'}</small>
+          <dd class="${verified.maxWeightPct >= 40 ? 'weight-warn' : ''}">${verified.maxWeightPct > 0 ? `${verified.maxWeightPct}%` : '--'}</dd>
+          <small>${verified.maxWeightName ? `${esc(verified.maxWeightName)}${verified.maxWeightPct >= 40 ? ' · 集中度偏高' : ''}` : '暂无法计算占比'}</small>
         </div>
       </dl>` : ''}
 

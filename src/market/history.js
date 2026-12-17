@@ -1661,7 +1661,12 @@ export function extractSegmentedHistory(snapshot, { listedDate = null, requireDa
 export function marketHistoryVersion(snapshot, requiredThrough = '') {
   if (!snapshot?.valid || !snapshot.raw?.length || (requiredThrough && snapshot.raw.at(-1).date !== requiredThrough)) return null;
   if (!hasFinalizedProof(snapshot, snapshot.raw.at(-1).date)) return null;
-  return JSON.stringify([snapshot.kind, snapshot.priceRevision, snapshot.raw[0].date, snapshot.raw.at(-1).date, snapshot.coverageRevision ?? 0]);
+  return historyWindowVersion(snapshot.kind, snapshot.priceRevision, snapshot.raw[0].date, snapshot.raw.at(-1).date, snapshot.coverageRevision);
+}
+
+/** 共享给完整快照和 SQLite 轻量投影，补齐历史也会改变回测输入。 */
+export function historyWindowVersion(kind, revision, start, end, coverageRevision = 0) {
+  return JSON.stringify([kind, revision, start, end, coverageRevision ?? 0]);
 }
 
 /** 绑定校验覆盖本次回测实际使用的标的、基准与休市设置。 */

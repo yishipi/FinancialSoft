@@ -76,6 +76,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
             </select>
           </label>
           <label class="check full"><input name="alertOnMarketSignal" type="checkbox" ${s.alertOnMarketSignal ? 'checked' : ''}> 大盘触发买卖信号时自动推送</label>
+          ${Object.hasOwn(s, 'alertOnIntradayT0') ? `<label class="check full"><input name="alertOnIntradayT0" type="checkbox" ${s.alertOnIntradayT0 ? 'checked' : ''}> 日内做 T 独立提醒（须开启自选提醒，按渠道冷却至少 60 分钟，仅本次运行内记忆，失败后 5 分钟重试）</label>` : ''}
           <label class="check full"><input name="alertOnWatchlistSignal" type="checkbox" ${s.alertOnWatchlistSignal ? 'checked' : ''}> 自选标的触发买卖信号/移动止盈/卖后回接时自动推送</label>
         </div>
       </section>
@@ -296,6 +297,7 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
     strongSellThreshold: Number(form.elements.strongSellThreshold.value),
     alertMinLevel: form.elements.alertMinLevel.value,
     alertOnMarketSignal: form.elements.alertOnMarketSignal.checked,
+    ...(form.elements.alertOnIntradayT0 && { alertOnIntradayT0: form.elements.alertOnIntradayT0.checked }),
     alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked,
     tradingCosts: {
       commissionRate: Number(form.elements['tradingCosts.commissionWan'].value) / 10000,

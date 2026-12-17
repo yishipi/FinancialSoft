@@ -484,7 +484,9 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 /* 账本与个股详情 */
 .settings-grid[hidden], #editor-submit[hidden] { display:none; }
 .stock-name { display:block; background:none; border:0; padding:0; color:inherit; font-weight:700; font-size:inherit; text-align:left; }
-.stock-name:hover { text-decoration:underline; }
+.study-summary { display:block; background:none; border:0; padding:0; text-align:left; white-space:normal; }
+.stock-drawer [data-study-chart]:not(:has(canvas)) .kline-readout:empty { display:none; }
+.stock-name:hover, .study-summary:hover { text-decoration:underline; }
 .compact-ledger td { white-space:normal; vertical-align:top; }
 .compact-ledger td:first-child { min-width:125px; }
 .compact-ledger td:nth-child(2) { min-width:165px; }

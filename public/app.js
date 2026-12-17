@@ -311,7 +311,7 @@ const views = {
   sandboxes: renderSandboxes,
   settings: renderSettings
 };
-const dialogs = createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction });
+const dialogs = createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction });
 const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, openBacktest, promptMarketVerification, saveBacktestDraft, ...dialogs };
 
 function saveBacktestDraft() {
@@ -412,7 +412,7 @@ async function refreshDialogHealth(pollSignal) {
   const stillActive = () => editor.open && editorFields.firstElementChild === form &&
     sequence === dialogHealthSequence && !pollSignal?.aborted;
   try {
-    const health = await api.getState({ health: true, signal: requestDeadline(5000, pollSignal) });
+    const health = await api.getState({ health: true, studyId: dialogs.currentStudyId(), signal: requestDeadline(5000, pollSignal) });
     if (!stillActive()) return false;
     state.offline = false;
     updateOfflineStatus();

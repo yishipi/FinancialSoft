@@ -27,6 +27,68 @@ const NO_ALERT_DELIVERY = { delivered: [], failed: [], deferred: [] };
 export class MarketScanner {
   #alertRuns = new Map();
   #intradayEvents = new Map();
+  #intradayDelivery = new Map();
+  lastScorecardRun = null;
+
+  /** 同一持仓、方向和渠道各自计时，独立提醒不改变波段的去重记录。 */
+  async notifyIntraday(signal, { suppressPerSignalAlert = false } = {}) {
+    if (suppressPerSignalAlert || this.#stopping || this.#modeSwitching || signal?.action !== 'hold') return false;
+    const settings = this.store.settings();
+    if (!settings.alertOnIntradayT0 || !settings.alertOnWatchlistSignal) return false;
+    const now = this.collector.now?.() ?? Date.now();
+    const status = this.currentIntraday(signal, now);
+    if (!status.available || !['t_buy', 't_sell'].includes(status.action)) return false;
+    const item = this.store.findWatchBySecid(signal.targetKey);
+    if (!item?.positionOpenedAt) return false;
+    const day = signal.levels.quoteDate;
+    const deliveries = this.#intradayDelivery;
+    for (const [key, value] of deliveries) if (value.day !== day) deliveries.delete(key);
+    const keys = new Map();
+    for (const channel of enabledNotificationChannels(settings)) {
+      const key = JSON.stringify([item.id, item.positionOpenedAt, day, status.action, channel]);
+      if (deliveries.get(key)?.next > now) continue;
+      keys.set(channel, key);
+      deliveries.set(key, { day, next: Infinity });
+    }
+    if (!keys.size) return false;
+    let sent = [];
+    try {
+      const result = await this.notifier.sendSignal({ ...signal, actionLabel: '日内做 T 观察 · ' + status.label,
+        intradayT0: status }, null, '仅供观察，波段仍为持有', { channels: [...keys.keys()] });
+      sent = result.channels ?? [];
+    } catch {
+      // 通道错误仅影响该次通知，不中断本轮信号采集。
+    } finally {
+      const done = this.collector.now?.() ?? Date.now();
+      for (const [channel, key] of keys) {
+        const minutes = sent.includes(channel) ? Math.max(60, settings.alertCooldownMinutes) : 5;
+        deliveries.set(key, { day, next: done + minutes * 60_000 });
+      }
+    }
+    return sent.length > 0;
+  }
+
+  /** 只记录本进程真正完成的验准任务，计划执行与消息发送另行统计。 */
+  async evaluateScorecard({ forceRecalc = false, nowMs = this.collector.now?.() ?? Date.now() } = {}) {
+    let status = 'failed';
+    let reason;
+    try {
+      const result = await evaluateSignalScorecard(this.store, this.collector, { nowMs, forceRecalc });
+      if (result.errors.length) {
+        status = result.checkedTargets ? 'partial' : 'failed';
+        reason = result.errors.some(e => e.verificationRequired) ? '行情源要求验证' :
+          result.errors.some(e => e.code === 'scorecard_history_changed') ? '历史行情或交易日历已更新' :
+          '标的日线未能完整核验';
+      } else status = result.pendingCount ? 'success' : 'empty';
+      return result;
+    } catch (error) {
+      reason = error.code === MARKET_VERIFICATION_REQUIRED ? '行情源要求验证' : '基准行情或验准流程不可用';
+      throw error;
+    } finally {
+      this.lastScorecardRun = { status, ...(reason && { reason }), trigger: forceRecalc ? 'manual' : 'plan',
+        completedAt: new Date(this.collector.now?.() ?? Date.now()).toISOString() };
+    }
+  }
 
   /** 观察记录仅随本次运行保留，交付时按当前持仓周期过滤。 */
   intradayEvents(watchlist, signals, now) {
@@ -253,6 +315,9 @@ export class MarketScanner {
   /** 新通道重新按日历调度，当前行情仍须经过正常扫描后才能解除暂停。 */
   endModeSwitch(changed = false) {
     if (changed) {
+      this.#intradayEvents.clear();
+      this.#intradayDelivery.clear();
+      this.lastScorecardRun = null;
       this.nextScanAt = Date.now();
       this.consecutiveFailures = 0;
       this.detectedHolidayDate = '';
@@ -349,7 +414,7 @@ export class MarketScanner {
         issues.push(`轮动雷达未完成（${error.message}）`);
         return null;
       });
-      const scorecard = await evaluateSignalScorecard(this.store, this.collector, { nowMs: this.collector.now?.() ?? nowMs })
+      const scorecard = await this.evaluateScorecard({ nowMs: this.collector.now?.() ?? nowMs })
         .catch(error => {
           issues.push(`复盘未完成（${error.message}）`);
           return null;
@@ -877,7 +942,9 @@ export class MarketScanner {
         sent: false, pausedReason: decisionPause };
     }
     if (saved && current.positionStatus === 'holding') this.#observeIntraday(current, saved, this.collector.now?.() ?? Date.now());
-    const sent = await this.maybeAlert(saved, decisionMarket, { suppressPerSignalAlert });
+    const waveSent = await this.maybeAlert(saved, decisionMarket, { suppressPerSignalAlert });
+    const intradaySent = current.positionStatus === 'holding' && await this.notifyIntraday(saved, { suppressPerSignalAlert });
+    const sent = waveSent || intradaySent;
     return { signal: this.store.getSignal(saved.id) ?? saved, sent, pausedReason: '' };
   }
 

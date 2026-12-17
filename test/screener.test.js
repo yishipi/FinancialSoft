@@ -383,8 +383,32 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     release.resolve();
     await arrived;
     await page.locator('#btn-add-watch').waitFor();
+    // T10 慢请求未完成时连续提交两次新条件，队列只能补发最后一次。
+    const firstBoard = Promise.withResolvers();
+    const releaseBoard = Promise.withResolvers();
+    const boardRequests = [];
+    await page.route('**/api/screener/sectors?*', async route => {
+      boardRequests.push(new URL(route.request().url()).searchParams.get('source'));
+      if (boardRequests.length === 1) {
+        firstBoard.resolve();
+        await releaseBoard.promise;
+      }
+      await route.continue();
+    });
+    const arriving = page.waitForRequest('**/api/screener/sectors?*');
     await nav('screener');
+    await arriving;
+    try {
+      await firstBoard.promise;
+      await page.locator('#screen-form').evaluate(form => {
+        for (const source of ['tencent', 'eastmoney']) {
+          form.elements.source.value = source;
+          form.requestSubmit();
+        }
+      });
+    } finally { releaseBoard.resolve(); }
     await page.locator('[data-board=BK1234]').click();
+    assert.deepEqual(boardRequests, ['auto', 'eastmoney']);
     assert.equal(await page.locator('#pick-strategy').inputValue(), 'boll_top_bottom_v2');
     await page.locator('#pick-strategy').selectOption('atr_vol_trend');
     await page.locator('[data-preview="600100"]').click();
@@ -426,7 +450,7 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
       targetBuyPrice: 9, targetSellPrice: 15, stopLossPrice: 8, note: '旧备注' });
     await page.route('**/api/state*', async route => {
       const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), marketGateway: { mode: 'native' } } });
+      await route.fulfill({ response, json: { ...await response.json(), capabilities: undefined, marketGateway: { mode: 'native' } } });
     });
     await page.reload();
     await page.locator('#btn-go-radar').click();

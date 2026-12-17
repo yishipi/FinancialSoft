@@ -20,13 +20,13 @@ import { resolveTradingCosts } from './tradingCosts.js';
 import { MarketGatewayManager } from './market/gatewayManager.js';
 import { DEFAULT_HITHINK_BASE_URL, validateHithinkBaseUrl } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
-import { prepareDailyReplay } from './market/replay.js';
+import { AutoBacktest, latestReplayStart } from './autoBacktest.js';
 import { SandboxMarketCollector, requireLegacyMarketEngine } from './marketData.js';
 import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret, SECRET_MASK } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
 import { MarketScanner, evaluateIntradayT0Status } from './scanner.js';
-import { evaluateSignalScorecard, summarizeScorecard } from './scorecard.js';
+import { summarizeScorecard } from './scorecard.js';
 import { isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot, RADAR_ETF_POOL, scanSectorRotationRadar } from './sectorRadar.js';
 import { runRotationBacktest } from './rotationBacktester.js';
@@ -313,6 +313,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   };
 
+  const studies = runtime.studies = new AutoBacktest(store, {
+    now: () => collector.now?.() ?? Date.now(),
+    busy: () => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || runtime.modeChange || collector.history?.pending?.size
+  });
   const screener = new ScreenerService({
     getSettings: () => store.settings({ strict: true }),
     getBenchmarkHistory: () => store.readMarketHistory('sh000001'),
@@ -408,7 +412,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const engine = dataEngineStatus(settings.dataEngine);
         const params = new URL(request.url, origin).searchParams;
         const features = {
-          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true },
+          ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
+          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -451,6 +456,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           })),
           radar: currentRadarSnapshot(store.latestRadarSnapshot(), store, now, holidays),
           scorecard: summarizeScorecard(store),
+          scorecardRun: scanner.lastScorecardRun,
           sandboxes,
           sandboxStates: sandbox?.statusList(sandboxes.map(s => s.id)) ?? [],
           plans: store.listPlans(),
@@ -522,6 +528,7 @@ function gatewayStartFailure(reason) {
 
 /** 停止接收请求并取消候选网关，排空任务后回收当前已接管的运行时。 */
 async function closeLocalRuntime(runtime) {
+  runtime.studies?.close();
   const { server, requests, scanner, sandbox, store } = runtime;
   let forceClose;
   const serverClosed = new Promise(done => {
@@ -560,8 +567,20 @@ function readInteger(value, name, min, max) {
 function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
-  const backtestBindingToken = (symbol, version, runId, strategy) => createHmac('sha256', backtestBindingKey)
-    .update(JSON.stringify([symbol.secid, symbol.kind, version, runId, strategy])).digest('base64url');
+  const backtestBindingToken = (symbol, version, runId, strategy, identity) => createHmac('sha256', backtestBindingKey)
+    .update(JSON.stringify([symbol.secid, symbol.kind, version, runId, strategy, identity])).digest('base64url');
+
+  // 详情绑定仅可使用本次回测开始时的同一自选和同一决策版本。
+  function expectedWatch(input, sym) {
+    if (!Object.hasOwn(input, 'expectedWatchId') && !Object.hasOwn(input, 'expectedDecisionRevision')) return null;
+    const id = text(input.expectedWatchId, '原自选 ID', { max: 80 });
+    const revision = integer(input.expectedDecisionRevision, '原自选版本', 0, Number.MAX_SAFE_INTEGER);
+    const current = store.findWatchBySecid(sym.secid);
+    if (!current?.enabled || current.id !== id || current.kind !== sym.kind || current.decisionRevision !== revision) {
+      throw busyError('自选身份或策略已变化，请重新回测', 'watch_revision_changed');
+    }
+    return [id, revision];
+  }
   const readSymbol = input => normalizeTradableSymbol(input.code, text(input.kind, '类型', { optional: true }));
   const verifiedWatchQuote = async symbol => {
     const quote = await collector.lookupSymbol(symbol.secid, symbol.tencentCode);
@@ -700,6 +719,10 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
         status: 409, code: 'watch_kind_mismatch'
       });
       const fromBacktest = ['historyVersion', 'styleHistoryVersion', 'bindingRunId', 'bindingToken'].some(key => Object.hasOwn(input, key));
+      const identity = expectedWatch(input, sym);
+      if (identity && (!fromBacktest || id !== identity[0] || input.decisionRevision !== identity[1])) {
+        throw new AppError('请使用原自选和原版本绑定');
+      }
       const isAtrStyle = ATR_STYLE_STRATEGIES.has(strategy);
       const requestedBenchmark = input.benchmarkCode === undefined ? null : readBenchmarkConfig(input.benchmarkCode);
       const submittedVersion = isAtrStyle ? (input.styleHistoryVersion ?? input.historyVersion) : input.historyVersion;
@@ -723,7 +746,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       const { name } = await verifiedWatchQuote(sym);
       validateVersion();
       if (fromBacktest && (typeof input.bindingRunId !== 'string' ||
-          !matchesToken(input.bindingToken, backtestBindingToken(sym, submittedVersion, input.bindingRunId, strategy)))) {
+          !matchesToken(input.bindingToken, backtestBindingToken(sym, submittedVersion, input.bindingRunId, strategy, identity)))) {
         throw busyError('该策略未通过本次回测的绑定核验，请使用可绑定的回测结果', 'backtest_strategy_unavailable');
       }
       if (existing) {
@@ -804,7 +827,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       });
     })],
     ['/api/scorecard/evaluate', () => withMarketOp(async () => {
-      const result = await evaluateSignalScorecard(store, collector, { nowMs: collector.now?.() ?? Date.now(), forceRecalc: true });
+      const result = await scanner.evaluateScorecard({ forceRecalc: true });
       if (!result.checkedTargets && result.errors.length) {
         const issue = result.errors.find(item => item.verificationRequired) ?? result.errors[0];
         throw new AppError(`复盘未完成：${issue.target} ${issue.error}`,
@@ -856,6 +879,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
     })],
     ['/api/backtest/run', input => withMarketOp(async () => {
       const sym = readSymbol(input);
+      const identity = expectedWatch(input, sym);
       const watched = store.findWatchBySecid(sym.secid);
       if (watched && watched.kind === sym.kind) requireTradableSymbol(watched);
       requireDailyTimeframe(input.timeframe);
@@ -903,7 +927,10 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       if (completedRaw) requireBacktestThroughLatestClose(completedRaw, deliveredAt, holidays);
       const historyVersion = verifyBacktestInput(store, sym, hist, holidays);
       const latestClose = latestCompletedTradingDate(deliveredAt, holidays);
-      const canBind = Boolean(historyVersion && !hist.historyEvidence?.archiveLimited && !hist.historyEvidence?.benchmarkArchiveLimited &&
+      const currentWatch = identity ? store.findWatchBySecid(sym.secid) : null;
+      const originalWatch = !identity || (currentWatch?.enabled && currentWatch.id === identity[0] &&
+        currentWatch.decisionRevision === identity[1] && currentWatch.kind === sym.kind);
+      const canBind = Boolean(originalWatch && historyVersion && !hist.historyEvidence?.archiveLimited && !hist.historyEvidence?.benchmarkArchiveLimited &&
         result.period.tradingDays === days && result.period.endDate === latestClose && result.historyCoverage.canCompare &&
         currentBacktestVersion(store, sym, deliveredAt) === historyVersion);
       const collectedStyleVersion = styleBench?.effectiveCode
@@ -939,7 +966,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
               return {
                 ...strategy,
                 styleHistoryVersion,
-                bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId)
+                bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId, identity)
               };
             }
             if (styleDataChanged) {
@@ -955,7 +982,7 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
             };
           }
           return canBind && !strategy.comparisonUnavailableReason
-            ? { ...strategy, bindingToken: backtestBindingToken(sym, historyVersion, bindingRunId, strategy.strategyId) }
+            ? { ...strategy, bindingToken: backtestBindingToken(sym, historyVersion, bindingRunId, strategy.strategyId, identity) }
             : strategy;
         })
       };
@@ -987,6 +1014,10 @@ function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, 
       }
       if (input.alertCooldownMinutes != null) patch.alertCooldownMinutes = readInteger(input.alertCooldownMinutes, '提醒冷却分钟数', 1, 1440);
       if (input.alertOnMarketSignal != null) patch.alertOnMarketSignal = Boolean(input.alertOnMarketSignal);
+      if (Object.hasOwn(input, 'alertOnIntradayT0')) {
+        if (typeof input.alertOnIntradayT0 !== 'boolean') throw new AppError('日内做 T 通知开关必须是布尔值');
+        patch.alertOnIntradayT0 = input.alertOnIntradayT0;
+      }
       if (input.alertOnWatchlistSignal != null) patch.alertOnWatchlistSignal = Boolean(input.alertOnWatchlistSignal);
       if (input.alertMinLevel != null) {
         const lv = text(input.alertMinLevel, '提醒级别');
@@ -1172,10 +1203,8 @@ function currentBacktestVersion(store, symbol, now) {
   if (!store.acceptsMarketHistoryRevision(symbol.tencentCode, history.priceRevision, history.raw.at(-1).date, now, holidays)) return null;
   const benchmarkVersion = marketHistoryVersion(benchmark, requiredDate);
   if (!benchmarkVersion || !store.acceptsMarketHistoryRevision('sh000001', benchmark.priceRevision, requiredDate, now, holidays)) return null;
-  const replay = prepareDailyReplay({ rawBars: history.raw, adjustedBars: history.adjusted,
-    marketDailyBars: benchmark?.valid ? benchmark.raw : [], holidays, kind: symbol.kind, allowCorporateActions: true });
-  const latest = replay.days.get(requiredDate);
-  if (!latest || history.raw.length - latest.start < MIN_BACKTEST_BARS) return null;
+  const start = latestReplayStart(history, benchmark, holidays);
+  if (start < 0 || history.raw.length - start < MIN_BACKTEST_BARS) return null;
   return backtestInputVersion(historyVersion, benchmarkVersion, holidays);
 }
 

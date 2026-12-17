@@ -186,9 +186,10 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     getSectorStocks(params, { signal } = {}) {
       return request('GET', queryPath('/api/screener/sector-stocks', new URLSearchParams(params)), undefined, signal);
     },
-    getState({ health = false, reviewDate, signal } = {}) {
+    getState({ health = false, reviewDate, studyId, signal } = {}) {
       const query = new URLSearchParams();
       if (health) query.set('health', '1');
+      if (health && studyId) query.set('studyId', studyId);
       if (reviewDate) query.set('reviewDate', reviewDate);
       return request('GET', queryPath('/api/state', query), undefined, signal);
     },

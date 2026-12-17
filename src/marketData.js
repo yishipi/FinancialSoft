@@ -5,7 +5,7 @@ import { CHANDELIER_ATR_LOOKBACK, chandelierHistoryStart, hasChandelierCheckpoin
 import { MarketHistory, extractSegmentedHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
 import { resolveStyleBenchmarkSpec } from './market/styleBenchmark.js';
 import { quotePricesConsistent, withFinalBarPrices } from './market/quote.js';
-import { dailyContinuity, prepareDailyReplay } from './market/replay.js';
+import { coversBacktestDates, dailyContinuity, prepareDailyReplay } from './market/replay.js';
 import { hasBreadthCounts, marketCoverage, quoteDependency } from './market/snapshot.js';
 import { createGatewayDailySources, normalizeGatewayQuote } from './market/gatewaySources.js';
 import { activeHithinkConfig, createHithinkDailySource, fetchHithinkAnnouncements, fetchHithinkQuote, HITHINK_CONFIG_CHANGED, HithinkClient, prefetchHithinkDailyBatch } from './market/hithink.js';
@@ -553,12 +553,8 @@ export class SandboxMarketCollector {
       const archiveLimited = snapshot.raw.length < needed;
       const benchmarkBars = finalizedBenchmark?.valid ? finalizedBenchmark.raw : [];
       const requiredDates = expectedTradingDates(firstDate, snapshot.raw.at(-1).date, holidays);
-      const coversBacktestDates = bars => {
-        const dates = new Set(bars.map(bar => bar.date));
-        return requiredDates.every(date => dates.has(date));
-      };
-      const benchmarkArchiveLimited = !coversBacktestDates(benchmarkBars);
-      const styleArchiveLimited = styleBench.available && !coversBacktestDates(styleBench.bars);
+      const benchmarkArchiveLimited = !coversBacktestDates(benchmarkBars, requiredDates);
+      const styleArchiveLimited = styleBench.available && !coversBacktestDates(styleBench.bars, requiredDates);
       const verificationRequired = (archiveLimited && snapshot.archiveVerificationRequired) ||
         (benchmarkArchiveLimited && (benchmarkVerificationRequired || finalizedBenchmark?.archiveVerificationRequired)) ||
         ((!styleBench.available || styleArchiveLimited) && styleBench.verificationRequired);

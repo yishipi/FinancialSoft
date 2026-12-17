@@ -10,7 +10,7 @@ import { currentStyleBenchmark, normalizeBenchmarkCode } from './market/styleBen
 import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION, DEFAULT_SLIPPAGE_RATE } from './tradingCosts.js';
 import { NOTIFICATION_CHANNELS, publicNotificationConfig, SECRET_MASK } from './notificationChannels.js';
 import { DEFAULT_REVIEW_TIME, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes, tradingDateEvidence, tradingDateState } from './tradingClock.js';
-import { historyCalendarKey } from './market/history.js';
+import { historyCalendarKey, historyWindowVersion } from './market/history.js';
 import { marketSnapshotDependencies, quoteDependenciesCurrent } from './market/snapshot.js';
 import { ACTION_RANK, decisionSettingsKey, isChandelierExitSignal } from './signalActions.js';
 import { currentRadarSnapshot } from './sectorRadar.js';
@@ -264,6 +264,7 @@ export const DEFAULT_SETTINGS = {
   alertCooldownMinutes: 30,
   alertOnMarketSignal: true,
   alertOnWatchlistSignal: true,
+  alertOnIntradayT0: false,
   alertMinLevel: 'actionable', // 'strong' | 'actionable' | 'all'
   holidays: '',
   tradingCosts: {
@@ -617,6 +618,7 @@ export class FinancialStore {
     if (patch.smtp || patch.push) {
       this.resetAlertFailures();
     }
+    this.onStudyChange?.();
     return this.settings();
   }
 
@@ -756,6 +758,7 @@ export class FinancialStore {
       prev?.decisionRevision ?? 0
     );
     if (!saved.changes) throw watchRevisionChanged();
+    this.onStudyChange?.();
     return this.watchItem(itemId);
   }
 
@@ -913,6 +916,7 @@ export class FinancialStore {
       throw error;
     }
     this.activeSourceDomain = domain;
+    this.onStudyChange?.();
     return { previousMode, mode, sourceDomain: domain };
   }
 
@@ -1226,6 +1230,7 @@ export class FinancialStore {
         }
       }
       this.db.exec('COMMIT');
+      this.onStudyChange?.();
       return { domainChanged, priceRevision: snapshot.priceRevision };
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -1766,7 +1771,16 @@ export class FinancialStore {
 
   acceptsMarketHistoryRevision(symbol, revision, lastDate, now, holidays, { allowAdvancedLastDate = false } = {}) {
     if (!symbol || !Number.isInteger(revision) || !lastDate) return false;
+    const history = this.currentHistoryProof(symbol, now, holidays, allowAdvancedLastDate);
+    if (!history || history.revision !== revision || lastDate < history.requiredDate) return false;
+    return allowAdvancedLastDate ? history.lastDate >= lastDate : history.lastDate === lastDate;
+  }
+
+  /** 消费时重验定稿与价格争议，同时提供回测实际窗口版本，避免反复加载整段 K 线。 */
+  currentHistoryProof(symbol, now, holidays, allowAdvancedLastDate = false, disputes) {
     const history = this.db.prepare(`SELECT valid, sourceDomain, json_extract(snapshot, '$.priceRevision') AS revision,
+      json_extract(snapshot, '$.kind') AS kind, json_extract(snapshot, '$.raw[0].date') AS rawStart,
+      COALESCE(json_extract(snapshot, '$.coverageRevision'),0) AS coverageRevision,
       COALESCE(json_extract(snapshot, '$.verifiedSegments[0].raw[0].date'), json_extract(snapshot, '$.raw[0].date')) AS firstDate,
       json_extract(snapshot, '$.finalizedDate') AS finalizedDate,
       json_extract(snapshot, '$.proofCalendar') AS proofCalendar,
@@ -1775,14 +1789,17 @@ export class FinancialStore {
       json_extract(snapshot, '$.raw[#-1].date') AS lastDate
       FROM market_daily_history WHERE symbol=?`).get(symbol);
     const requiredDate = latestCompletedTradingDate(now, holidays);
-    // 盘后回顾以生成时间为准，日线正常追加后仍允许回顾同一价格版本的旧信号。
-    const dateMatches = allowAdvancedLastDate ? history?.lastDate >= lastDate : history?.lastDate === lastDate;
-    const closeMatches = allowAdvancedLastDate ? history?.lastDate >= requiredDate : history?.lastDate === requiredDate;
-    return Boolean(history?.valid && !this.#priceCheckPending(symbol, history.sourceDomain, history.firstDate) &&
-      (!this.activeSourceDomain || history.sourceDomain === this.activeSourceDomain) &&
-      history.revision === revision && dateMatches && lastDate >= requiredDate &&
-      closeMatches && history.finalizedDate === history.lastDate && history.proofType === 'array' &&
-      history.proofCalendar === historyCalendarKey(holidays) && history.proofCount >= 2);
+    if (!history?.valid || (this.activeSourceDomain && history.sourceDomain !== this.activeSourceDomain)) return null;
+    if (this.#priceCheckPending(symbol, history.sourceDomain, history.firstDate)) {
+      disputes?.add(symbol);
+      return null;
+    }
+    if (!Number.isInteger(history.revision) ||
+        !(allowAdvancedLastDate ? history.lastDate >= requiredDate : history.lastDate === requiredDate) ||
+        history.finalizedDate !== history.lastDate || history.proofType !== 'array' ||
+        history.proofCalendar !== historyCalendarKey(holidays) || history.proofCount < 2) return null;
+    return { ...history, requiredDate, version: historyWindowVersion(history.kind, history.revision, history.rawStart,
+      history.lastDate, history.coverageRevision) };
   }
 
   recentSignals({ targetKey = '', action = '', limit = 80 } = {}) {

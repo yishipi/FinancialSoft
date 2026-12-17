@@ -1,15 +1,19 @@
+import { mountBacktestKlineChart } from './components/klineChart.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
 import { canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
-export function createDialogs({ editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
+export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
   let positionPrefill = null;
   let detail = null;
   const save = editorForm?.querySelector('[type="submit"]');
 
+  const currentStudyId = () => state.data?.capabilities?.autoBacktest && detail?.item.id;
+
   function closeDetail() {
     if (!detail) return;
     detail.chart?.destroy();
+    detail.abort?.abort();
     clearTimeout(detail.timer);
     detail = null;
     save.hidden = false;
@@ -20,14 +24,20 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
   function openDetail(item, source = null) {
     if (!item) return;
     closeDetail();
-    const view = detail = { item, source };
+    const view = detail = { item, source,
+      identity: item.id ? { expectedWatchId: item.id, expectedDecisionRevision: item.decisionRevision } : {},
+      code: item.tencentCode || item.code };
     positionPrefill = null;
     state.dialogSubmit = null;
     editorTitle.textContent = `${item.name} · ${item.code}`;
     editorError.hidden = true;
     editor.classList.add('stock-drawer');
     editorFields.innerHTML = `<section class="detail-band" data-live></section>
-      <section class="detail-band" data-study></section>
+      ${state.data.capabilities?.autoBacktest ? `<section class="detail-band">
+        <div data-study></div>
+        <button type="button" data-run-study>运行完整回测与 K 线（可能联网）</button>
+        <div data-study-run></div><div data-study-chart hidden><div class="kline-readout"></div><div class="kline-canvas"></div></div>
+      </section>` : ''}
       <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>`;
     save.hidden = true;
     editorFields.querySelector('[data-full-backtest]').onclick = () => {
@@ -35,7 +45,15 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       openBacktest(item, { autoRun: false });
     };
     showDialog();
-    updateDetail(state.offline ? null : state.data);
+    if (currentStudyId() && !state.offline) {
+      // 打开即用原 ID 重验，避免在两次全页轮询之间展示失效的本地成绩。
+      editorFields.querySelector('[data-live]').textContent = '正在核验最新持仓和体检依据…';
+      editorFields.querySelector('[data-run-study]').disabled = true;
+      editorFields.querySelector('[data-full-backtest]').disabled = true;
+      void refreshDialogHealth();
+    } else updateDetail(state.offline ? null : state.data);
+    const run = editorFields.querySelector('[data-run-study]');
+    if (run) run.onclick = () => runStudy(view, run);
     if (source) view.timer = setTimeout(() => {
       if (detail === view && !item.id) updateDetail(null);
     }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
@@ -52,8 +70,9 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     const changed = item.id && (!current || current.decisionRevision !== item.decisionRevision);
     const expired = !item.id && (!source || Date.parse(source.validUntil) <= Date.now() ||
       source.screenerContextVersion !== health?.screenerContextVersion);
-    view.blocked = !health || changed || expired;
+    view.blocked = !health || changed || expired || (item.id && !current?.enabled);
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
+    updateStudy(view, health);
     if (view.blocked) {
       root.textContent = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
       return;
@@ -92,6 +111,114 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       openPositionDialog(current, 'holding', sig);
     };
   }
+  /** 本地成绩与主动回测分区，摘要永不提供绑定操作。 */
+  function studyTable(data, bind = false) {
+    const rows = data.strategies || data.results;
+    if (!rows) return `<p class="hint">${esc(data.reason || '等待已核验日线')}</p>`;
+    return `<p class="hint">${esc(data.period.startDate)} 至 ${esc(data.period.endDate)} · ${data.period.tradingDays} 个交易日
+      · 资金 ¥${data.costs.initialCapital} · 佣金万${+(data.costs.commissionRate * 10000).toFixed(4)}
+      · 最低 ¥${data.costs.minCommission} · 滑点 ${fmtPct(data.costs.slippageRate * 100)}
+      ${data.comparableCount != null ? ' · ' + data.comparableCount + ' 套参评' : ''}</p>
+      <div class="table-scroll"><table><thead><tr><th>策略</th><th>收益 / 相对买入持有</th><th>成交 / 胜率</th><th>最大回撤</th>${bind ? '<th>操作</th>' : ''}</tr></thead>
+      <tbody>${rows.map(s => `<tr><td>${esc(s.strategyName)} ${data.activeStrategy === s.strategyId ? ' · 当前' : ''}
+        ${data.bestStrategyId === s.strategyId ? '<span class="badge">样本内领先</span>' : ''}</td>
+        ${s.comparisonUnavailableReason ? `<td colspan="3">${esc(s.comparisonUnavailableReason)}</td>` :
+          `<td>${fmtPct(s.totalReturnPct)} / ${fmtPct(s.excessReturnPct)}</td><td>${s.tradeCount ? s.tradeCount + ' / ' + fmtPct(s.winRatePct) : '未成交 / —'}</td><td>${fmtPct(s.maxDrawdownPct)}</td>`}
+        ${bind ? `<td><button type="button" class="small" data-study-plot="${esc(s.strategyId)}">买卖点</button>
+        ${s.bindingToken && data.canBind && data.watchId ? `<button type="button" class="small" data-study-bind="${esc(s.strategyId)}">绑定</button>` : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function revokeStudy(view) {
+    if (detail !== view) return;
+    view.revoked = true;
+    editorFields.querySelectorAll('[data-study-bind]').forEach(btn => btn.remove());
+    const note = editorFields.querySelector('[data-study-note]');
+    if (note) note.textContent = '依据变化或无法核验，仅供回看，请重新运行';
+  }
+
+  function updateStudy(view, health) {
+    const summary = editorFields.querySelector('[data-study]');
+    if (!summary) return;
+    const run = editorFields.querySelector('[data-run-study]');
+    run.disabled = view.blocked || view.running || Boolean(view.item.id && !view.current?.enabled);
+    const study = health?.autoBacktests?.[view.item.secid];
+    const generation = health?.autoBacktestGeneration?.[view.item.secid];
+    if (view.blocked) {
+      view.generation = null;
+      summary.textContent = '';
+      revokeStudy(view);
+      return;
+    }
+    if (view.item.id && view.generation !== generation) {
+      view.generation = generation;
+      summary.innerHTML = study && study.generation === generation ? `<h3>本地体检 · 只读</h3>
+        ${study.strategies && !study.strategies.some(s => s.strategyId === study.activeStrategy) ? '<p>跟随全局组合（无单一对应回测）</p>' : ''}
+        ${studyTable(study)}` : '体检依据已变化，请重新打开查看';
+    }
+    if (view.result?.canBind && !view.revoked) {
+      const result = view.result;
+      editorFields.querySelectorAll('[data-study-bind]').forEach(b => { b.disabled = true; });
+      const request = view.versionRequest = {};
+      api.getBacktestVersions([view.code]).then(versions => {
+        if (view.versionRequest !== request) return;
+        if (view !== detail || view.result !== result || view.revoked) return;
+        if (versions.historyVersion !== result.historyVersion ||
+            (result.styleHistoryVersion && result.styleHistoryVersion !== versions.styleHistoryVersion)) return revokeStudy(view);
+        editorFields.querySelectorAll('[data-study-bind]').forEach(b => { b.disabled = Boolean(view.binding); });
+      }).catch(() => { if (view.versionRequest === request && view.result === result) revokeStudy(view); });
+    }
+  }
+
+  async function runStudy(view, button) {
+    if (view.running || view.blocked || view.binding) return;
+    const resultBox = editorFields.querySelector('[data-study-run]');
+    button.disabled = view.running = true;
+    view.chart?.destroy();
+    editorFields.querySelector('[data-study-chart]').hidden = true;
+    view.revoked = false;
+    view.result = null;
+    view.abort = new AbortController();
+    resultBox.textContent = '正在采集并核验完整回测…';
+    try {
+      const result = await api.runBacktest({ code: view.code, kind: view.item.kind, includeChart: true, ...view.identity },
+        { signal: view.abort.signal });
+      if (view !== detail || !editor.open) return;
+      view.result = result;
+      result.watchId = view.identity.expectedWatchId;
+      resultBox.innerHTML = `<h3>完整回测</h3><p class="hint" data-study-note>${result.watchId && result.canBind ? '请核对区间和费用后再绑定' : '只读结果'}</p>${studyTable(result, true)}`;
+      const plot = strategyResult => {
+        view.chart?.destroy();
+        view.chart = mountBacktestKlineChart(editorFields.querySelector('[data-study-chart]'), { chartData: result.chart, strategyResult });
+      };
+      editorFields.querySelector('[data-study-chart]').hidden = false;
+      plot(result.results[0]);
+      resultBox.querySelectorAll('[data-study-plot]').forEach(b => {
+        b.onclick = () => plot(result.results.find(r => r.strategyId === b.dataset.studyPlot));
+      });
+      resultBox.querySelectorAll('[data-study-bind]').forEach(b => {
+        b.onclick = async () => {
+          const strategy = b.dataset.studyBind;
+          const r = result.results.find(row => row.strategyId === strategy);
+          if (!r?.bindingToken || view.blocked || view.revoked || view.binding ||
+              !confirm(`确认将 ${view.item.name} 的实盘策略切换为「${r.strategyName}」？`)) return;
+          view.binding = true;
+          const ok = await runAction('bindWatchStrategy', { ...view.identity, id: view.item.id, decisionRevision: view.item.decisionRevision,
+            strategy, bindingRunId: result.bindingRunId, bindingToken: r.bindingToken, historyVersion: result.historyVersion,
+            styleHistoryVersion: r.styleHistoryVersion || undefined }, '实盘策略已更新', { button: b });
+          view.binding = false;
+          revokeStudy(view);
+          if (ok && detail === view) editor.close();
+        };
+      });
+      if (view.revoked || view.blocked) revokeStudy(view);
+    } catch (error) {
+      if (view === detail) resultBox.textContent = error.message;
+    } finally {
+      view.running = false;
+      if (view === detail) button.disabled = view.blocked;
+    }
+  }
+
   const showDialog = () => {
     editorForm.querySelector('[type="submit"]').disabled = false;
     editor.showModal();
@@ -499,5 +626,5 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     void updatePreview();
   }
 
-  return { openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
+  return { currentStudyId, openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
 }

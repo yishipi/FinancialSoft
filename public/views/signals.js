@@ -13,6 +13,8 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
     return true;
   });
 
+  const run = state.data.scorecardRun;
+  const runStatus = { empty: '无待验样本', partial: '部分失败', success: '成功', failed: '失败' };
   const sc = scorecard || { evaluatedTotal: 0, buyStats: { total: 0, d1: {}, d3: {}, d5: {} }, sellStats: { total: 0, d1: {}, d3: {}, d5: {} }, perTarget: [] };
   const fmtSc = (st, label) => st?.count ? `${label} 胜率 ${st.winRate}% (均 ${fmtPct(st.avgReturn)}, n=${st.count})` : `${label} 暂无满期样本`;
 
@@ -34,6 +36,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
       <div class="section-header">
         <div>
           <h2>历史信号胜率复盘（Signal Scorecard）${infoTip('scorecard', 'Signal Scorecard 胜率复盘')}</h2>
+          ${state.data.scorecardRun !== undefined ? `<p>本次运行内最近验准 · ${run ? (run.trigger === 'manual' ? '手动' : '计划') + ' · ' + runStatus[run.status] + (run.reason ? '（' + esc(run.reason) + '）' : '') + ' · ' + fmtTime(run.completedAt) : '未运行'}</p>` : ''}
           <p>买入信号看后市上涨为胜，卖出信号看后市下跌/避坑为胜；已验准历史可操作信号 ${sc.evaluatedTotal} 条</p>
         </div>
       </div>
