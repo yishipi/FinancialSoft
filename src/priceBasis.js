@@ -51,6 +51,12 @@ function basisFactorRange(samples, tick) {
   return [minFactor, maxFactor];
 }
 
+/** 单日四价至少要能由同一组复权参数映射。 */
+export function hasConsistentAdjustedOhlc(raw, adjusted, tick) {
+  const points = pricePoints(raw, adjusted);
+  return points.length === 4 && basisFactorRange(points, tick) !== null;
+}
+
 /** 在最近已收盘的稳定区间约束映射，保留舍入后两种解释都成立的情况。 */
 export function comparePriceBasis(rawPrev, qfqPrev, rawCur, qfqCur, { tick, history = [] }) {
   const previous = pricePoints(rawPrev, qfqPrev);

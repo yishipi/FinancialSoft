@@ -188,9 +188,14 @@ export function elapsedTradingMinutes(minutesOfDay) {
 
 /** 盘中用交易分钟计报价年龄，收盘后要求对应交易日的收盘报价。 */
 export function isMarketQuoteCurrent(quote, nowMs, holidays = []) {
+  return !quote?.quoteUnverified && Number.isFinite(quote?.price) && quote.price > 0 &&
+    isMarketObservationCurrent(quote, nowMs, holidays);
+}
+
+/** 板块榜和盘口共用时效规则，板块不需要个股成交价。 */
+export function isMarketObservationCurrent(quote, nowMs, holidays = []) {
   const observedAt = quote?.quoteObservedAt;
-  if (quote?.quoteUnverified || !Number.isFinite(quote?.price) || quote.price <= 0 ||
-      !Number.isFinite(observedAt) || observedAt > nowMs + 60_000) return false;
+  if (!Number.isFinite(observedAt) || observedAt > nowMs + 60_000) return false;
   const now = getShanghaiTime(nowMs);
   const observed = getShanghaiTime(observedAt);
   if (observed.dateStr !== quote.quoteDate) return false;

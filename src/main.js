@@ -1,3 +1,4 @@
+import { ScreenerService } from './screener.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
@@ -59,7 +60,7 @@ const STATIC_FILES = {
   '/vendor/NOTICE': ['vendor/NOTICE', 'text/plain; charset=utf-8'],
   ...Object.fromEntries([
     'app.js', 'api.js', 'dialogs.js', 'format.js', 'components/klineChart.js', 'views/shared.js',
-    'views/dashboard.js', 'views/watchlist.js', 'views/backtest.js',
+    'views/screener.js', 'views/dashboard.js', 'views/watchlist.js', 'views/backtest.js',
     'views/signals.js', 'views/sandboxes.js', 'views/settings.js'
   ].map(file => [`/${file}`, [file, 'text/javascript; charset=utf-8']]))
 };
@@ -73,7 +74,7 @@ export async function startApp({
   autoSchedule = true,
   autoDailyReview = autoSchedule,
   sandboxOptions,
-  collectorFactory,
+  collectorFactory, screenerFetch,
   dataEngine,
   marketMode,
   gatewayOptions,
@@ -93,7 +94,7 @@ export async function startApp({
       autoSchedule,
       autoDailyReview,
       sandboxOptions,
-      collectorFactory,
+      collectorFactory, screenerFetch,
       dataEngine,
       marketMode,
       gatewayOptions,
@@ -133,7 +134,7 @@ async function startLocalServer(directory, options) {
   }
 }
 
-async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
+async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, screenerFetch, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
   const savedSettings = store.settings({ strict: false });
   const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim().toLowerCase() || '';
@@ -310,8 +311,16 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   };
 
+  const screener = new ScreenerService({
+    getSettings: () => store.settings({ strict: true }),
+    getBenchmarkHistory: () => store.readMarketHistory('sh000001'),
+    getSourceDomain: () => collector.sourceDomain ?? store.activeSourceDomain,
+    isLiveScanBusy: () => scanner.isBusy(), now: () => collector.now?.() ?? Date.now(),
+    hithinkClient: collector.hithinkClient, fetchImpl: screenerFetch
+  });
+
   const api = createApiRoutes({
-    store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
+    screener, store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
     gatewayStatus, setMarketMode, withMarketOp,
     withLegacyMarket: fn => input => {
@@ -348,6 +357,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      if (request.method === 'GET' && ['/api/screener/sectors', '/api/screener/sector-stocks'].includes(urlPath)) {
+        const query = new URL(request.url, origin).searchParams;
+        return sendJson(response, 200, await screener.run(urlPath.split('/').at(-1), Object.fromEntries(query)));
+      }
       if (request.method === 'GET' && urlPath === '/api/backtest/version') {
         const params = new URL(request.url, origin).searchParams;
         requireDailyTimeframe(params.get('timeframe'));
@@ -438,7 +451,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       return sendJson(response, 200, await api.get(urlPath)(body));
     } catch (error) {
       if (error instanceof AppError) {
-        return sendJson(response, error.status, { error: error.message, code: error.code });
+        return sendJson(response, error.status, { error: error.message, code: error.code,
+          ...(error.code === 'watch_already_exists' && ALLOWED_POSITIONS.includes(error.existingStatus) ? { existingStatus: error.existingStatus } : {}) });
       }
       console.error(`请求处理失败: ${error?.message || error}`);
       return sendJson(response, 500, { error: error?.message || '本地操作失败', code: 'internal' });
@@ -523,7 +537,7 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
+function createApiRoutes({ screener, store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy) => createHmac('sha256', backtestBindingKey)
@@ -539,6 +553,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
     return { ...quote, name };
   };
   return new Map([
+    ['/api/screener/uptrend', input => screener.run('uptrend', input)],
     ['/api/scan/now', () => scanner.scanNow({ trigger: 'manual' })],
     ['/api/scan/target', input => scanner.scanSingleTarget(text(input.id, '标的ID'))],
     ['/api/scan/toggle', input => {
@@ -560,7 +575,22 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       const id = text(input.id, '标识', { optional: true, max: 80 }) || undefined;
       const existing = id ? store.watchItem(id) : null;
       const expectedRevision = id ? readWatchRevision(input) : undefined;
-      const sym = readSymbol(input);
+      if (input.createOnly !== undefined && typeof input.createOnly !== 'boolean') throw new AppError('仅新增标记无效');
+      if (input.createOnly && input.id !== undefined) throw new AppError('仅新增时不能指定标识');
+      if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new AppError('监控开关必须是布尔值');
+      if (input.note === null || (input.benchmarkCode !== undefined && !String(input.benchmarkCode ?? '').trim())) throw new AppError('备注或风格基准无效');
+      const enabled = input.enabled ?? (existing ? Boolean(existing.enabled) : true);
+      const sym = readSymbol({ ...input, code: input.code === undefined ? existing?.secid : input.code });
+      const checkDuplicate = () => {
+        const duplicate = input.createOnly && store.findWatchBySecid(sym.secid);
+        if (!duplicate) return;
+        const error = busyError('标的已在账本中', 'watch_already_exists');
+        error.existingStatus = duplicate.positionStatus;
+        throw error;
+      };
+      checkDuplicate();
+      const readPrice = (key, label) => input[key] === undefined ? existing?.[key] ?? null
+        : input[key] === null ? null : decimal(input[key], label, { min: 0.001, max: 100000 });
       let name = existing?.name;
       const preferredStrategy = input.preferredStrategy !== undefined
         ? text(input.preferredStrategy, '专属策略')
@@ -575,24 +605,25 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       if (!ALLOWED_POSITIONS.includes(positionStatus)) throw new AppError('持仓状态无效');
       const details = readPositionDetails(input);
       if ((!existing && !store.findWatchBySecid(sym.secid)) ||
-          (existing && input.enabled !== false && (!existing.enabled || !isTradableSymbol(existing)))) {
+          (existing && enabled && (!existing.enabled || !isTradableSymbol(existing)))) {
         name = (await verifiedWatchQuote(sym)).name;
       }
 
+      checkDuplicate();
       const saved = store.saveWatchItem({
         id,
         expectedRevision,
         ...sym,
         name: name || existing?.name || sym.code,
-        enabled: input.enabled !== false,
-        targetBuyPrice: decimal(input.targetBuyPrice, '目标买入价', { min: 0.001, max: 100000, optional: true }),
-        targetSellPrice: decimal(input.targetSellPrice, '目标卖出价', { min: 0.001, max: 100000, optional: true }),
-        stopLossPrice: decimal(input.stopLossPrice, '止损价', { min: 0.001, max: 100000, optional: true }),
+        enabled,
+        targetBuyPrice: readPrice('targetBuyPrice', '目标买入价'),
+        targetSellPrice: readPrice('targetSellPrice', '目标卖出价'),
+        stopLossPrice: readPrice('stopLossPrice', '止损价'),
         preferredStrategy,
         benchmarkCode,
         positionStatus,
         ...details,
-        note: text(input.note, '备注', { optional: true, max: 200 })
+        note: input.note === undefined ? existing?.note ?? '' : text(input.note, '备注', { optional: true, max: 200 })
       });
       if (!saved.enabled) scanner.forgetTarget(saved.secid);
       return saved;

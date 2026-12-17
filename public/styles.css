@@ -34,6 +34,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .brand-icon { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; color: #fff; font-size: 18px; background: linear-gradient(135deg, #d92d20, #294bd5); }
 .brand small { display: block; margin-top: 5px; color: #9fb0cf; font-size: 11px; font-weight: 500; }
 nav { display: grid; gap: 5px; }
+nav button[hidden] { display: none; }
 nav button { border: 0; background: transparent; color: #bac7e3; padding: 11px 12px; border-radius: 8px; text-align: left; font-size: 14px; display: flex; align-items: center; gap: 8px; }
 nav button > span[aria-hidden="true"] { display: inline-flex; width: 20px; justify-content: center; font-size: 15px; }
 nav button:hover { background: #1e293b; }
@@ -438,7 +439,7 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .table-scroll { max-width: 100%; overscroll-behavior-inline: contain; }
   .sidebar nav {
     position: fixed; z-index: 10; bottom: 0; inset-inline: 0;
-    display: grid; grid-template-columns: repeat(7, minmax(44px, 1fr)); gap: 0;
+    display: grid; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(40px, 1fr); gap: 0;
     overflow-x: auto; background: #0f172a;
     padding: 4px env(safe-area-inset-right) calc(4px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
   }
@@ -459,4 +460,14 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   dialog header { padding-top: max(14px, env(safe-area-inset-top)); }
   dialog footer { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   dialog input, dialog select, dialog textarea { font-size: 16px; }
+}
+
+/* 选股筛选项按可用宽度换行，表格保留独立滚动区域。 */
+.screen-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 14px; align-items: end; margin-top: 16px; }
+.screener .table-scroll { max-height: 55vh; margin-block: 12px; }
+.screener th { position: sticky; top: 0; background: #f3f6fb; }
+.screener h2 { font-size: 16px; }
+#screen-detail:not(:empty), #screen-results:not(:empty) { margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 14px; }
+@media (min-width: 901px) {
+  nav [data-view="screener"], nav [data-view="signals"] { margin-top: 12px; }
 }

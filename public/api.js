@@ -11,6 +11,7 @@ const commands = {
   updatePosition: '/api/watchlist/position',
   bindWatchStrategy: '/api/watchlist/strategy',
   deleteWatchItem: '/api/watchlist/delete',
+  runUptrendScreener: '/api/screener/uptrend',
   scanRadar: '/api/radar/scan',
   runRotationBacktest: '/api/rotation/backtest',
   evaluateScorecard: '/api/scorecard/evaluate',
@@ -84,6 +85,8 @@ export function createLocalHttpTransport({ fetchImpl = globalThis.fetch, storage
     }
     const error = new Error(data?.error || (response.ok ? '服务返回无效 JSON' : '请求失败 (' + response.status + ')'));
     error.code = data?.code;
+    if (response.status === 409 && error.code === 'watch_already_exists' &&
+        ['holding', 'sold_watch', 'flat'].includes(data.existingStatus)) error.existingStatus = data.existingStatus;
     error.status = response.status;
     throw error;
   }
@@ -131,6 +134,8 @@ export function createRemoteHttpTransport({
     }
     const error = new Error(data?.error || (response.ok ? '远程服务返回无效 JSON' : '远程请求失败 (' + response.status + ')'));
     error.code = data?.code;
+    if (response.status === 409 && error.code === 'watch_already_exists' &&
+        ['holding', 'sold_watch', 'flat'].includes(data.existingStatus)) error.existingStatus = data.existingStatus;
     error.status = response.status;
     throw error;
   }
@@ -175,6 +180,12 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     }
   }
   return {
+    getSectors(params, { signal } = {}) {
+      return request('GET', queryPath('/api/screener/sectors', new URLSearchParams(params)), undefined, signal);
+    },
+    getSectorStocks(params, { signal } = {}) {
+      return request('GET', queryPath('/api/screener/sector-stocks', new URLSearchParams(params)), undefined, signal);
+    },
     getState({ health = false, reviewDate, signal } = {}) {
       const query = new URLSearchParams();
       if (health) query.set('health', '1');

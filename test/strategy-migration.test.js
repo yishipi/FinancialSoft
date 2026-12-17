@@ -232,7 +232,7 @@ test('冷却清理失败回滚整批迁移，故障移除后重启只迁移一�
   }
 });
 
-test('Chrome 在看板和自选提供策略迁移确认，流水保留原策略名称', {
+test('Chrome 在看板和持仓提供策略迁移确认，流水保留原策略名称', {
   skip: process.env.FINSOFT_BROWSER_TESTS !== '1'
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-strategy-ui-'));
@@ -253,7 +253,7 @@ test('Chrome 在看板和自选提供策略迁移确认，流水保留原策略�
     await page.getByText(/原策略 RSRS.*已下线/).waitFor();
     await page.getByRole('button', { name: '去回测改绑' }).click();
     assert.equal(await page.locator('#bt-form [name=code]').inputValue(), 'SH600301');
-    await page.locator('nav [data-view=watchlist]').click();
+    await page.locator('nav [data-view=positions]').click();
     await page.getByText(/原策略 RSRS.*已下线/).waitFor();
     const confirmed = page.waitForResponse('**/api/watchlist/ack-migration');
     await page.getByRole('button', { name: '确认使用当前策略' }).click();

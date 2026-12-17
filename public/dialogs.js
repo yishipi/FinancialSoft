@@ -48,14 +48,19 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       prefilledQuoteObservedAt: positionPrefill.quote.levels.quoteObservedAt
     };
   }
-  function openWatchDialog(item = null) {
+  function openWatchDialog(item = null, addHolding = false) {
+    const native = state.data.marketGateway?.mode === 'native';
+    const required = ['enabled', 'preferredStrategy', 'benchmarkCode', 'targetBuyPrice', 'targetSellPrice',
+      'stopLossPrice', 'note', 'decisionRevision', 'positionStatus'];
+    const incomplete = native && item && required.some(k => item[k] === undefined ||
+      (item[k] === null && !k.endsWith('Price')));
     editorTitle.textContent = item ? `编辑标的 · ${item.name}` : '添加自选监控标的';
     editorError.hidden = true;
-    const curStrat = item?.preferredStrategy || 'auto';
+    const curStrat = item?.preferredStrategy || (!item && state.data.strategies.target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto');
     const curBench = item?.benchmarkCode || 'auto';
     const benchCodes = state.data.styleBenchmarks?.codes || ['auto', 'sh000300', 'sz399006', 'sh000688', 'sh000852', 'sh000001'];
     const benchLabels = state.data.styleBenchmarks?.labels || { auto: '自动按板块匹配', sh000300: '沪深300', sz399006: '创业板指', sh000688: '科创50', sh000852: '中证1000', sh000001: '上证指数' };
-    const curPos = item?.positionStatus || 'flat';
+    const curPos = item?.positionStatus || (addHolding ? 'holding' : 'flat');
     editorFields.innerHTML = `
       <label>A 股 / 场内 ETF 代码（自动识别）
         <div class="inline-input">
@@ -75,17 +80,17 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
             ${benchCodes.map(code => `<option value="${esc(code)}" ${curBench === code ? 'selected' : ''}>${esc(benchLabels[code] || code)}</option>`).join('')}
           </select>
         </label>
-        <label>持仓状态
+        <label ${curPos === 'flat' ? 'hidden' : ''}>持仓状态
           <select name="positionStatus">
             <option value="flat" ${curPos === 'flat' ? 'selected' : ''}>空仓观察</option>
-            <option value="holding" ${curPos === 'holding' ? 'selected' : ''}>持仓中（追踪移动止盈）</option>
+            <option value="holding" ${curPos === 'holding' ? 'selected' : ''}>持仓中</option>
             <option value="sold_watch" ${curPos === 'sold_watch' ? 'selected' : ''}>已卖待接回（回接雷达）</option>
           </select>
         </label>
         <label data-watch-field="holding">持仓股数（选填）<input name="holdingShares" type="number" min="0" step="1" value="${item?.holdingShares ?? ''}"></label>
         <label>目标买入价（选填）<input name="targetBuyPrice" type="number" step="0.001" value="${item?.targetBuyPrice ?? ''}"></label>
-        <label>目标卖出价（选填）<input name="targetSellPrice" type="number" step="0.001" value="${item?.targetSellPrice ?? ''}"></label>
-        <label>硬止损价（选填）<input name="stopLossPrice" type="number" step="0.001" value="${item?.stopLossPrice ?? ''}"></label>
+        <label data-watch-field="risk">目标卖出价（选填）<input name="targetSellPrice" type="number" step="0.001" value="${item?.targetSellPrice ?? ''}"></label>
+        <label data-watch-field="risk">硬止损价（选填）<input name="stopLossPrice" type="number" step="0.001" value="${item?.stopLossPrice ?? ''}"></label>
         <label data-watch-field="holding">持仓成本价（选填）<input name="costPrice" type="number" step="0.001" value="${item?.costPrice ?? ''}"></label>
         <label class="full" data-watch-field="sold">上次卖出价（已卖待接回时作为回接参考锚）<input name="lastSellPrice" type="number" step="0.001" value="${item?.lastSellPrice ?? ''}"></label>
         <label class="check full" data-watch-field="holding"><input name="trimmedOnce" type="checkbox" ${item?.trimmedOnce ? 'checked' : ''}> 已执行过趋势态高抛减半（勾选后同仓位不再重复建议减半）</label>
@@ -97,7 +102,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     const syncWatchFieldVisibility = () => {
       const pos = editorForm.elements.positionStatus.value;
       const strat = editorForm.elements.preferredStrategy.value;
-      const visible = { holding: pos === 'holding', sold: pos === 'sold_watch', benchmark: strat === 'atr_vol_trend' };
+      const visible = { risk: pos !== 'flat', holding: pos === 'holding', sold: pos === 'sold_watch', benchmark: strat === 'atr_vol_trend' };
       editorFields.querySelectorAll('[data-watch-field]').forEach(field => {
         field.hidden = !visible[field.dataset.watchField];
         for (const control of field.querySelectorAll('input, select')) control.disabled = field.hidden;
@@ -136,7 +141,8 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
       const f = editorForm.elements;
       const pos = f.positionStatus.value;
       const optionalNumber = field => field.value === '' ? null : Number(field.value);
-      await api.saveWatchItem({
+      if (incomplete) throw new Error('原始标的信息不完整，请刷新后再编辑');
+      const patch = {
         id: item?.id,
         decisionRevision: item?.decisionRevision,
         code: f.code.value.trim(),
@@ -145,17 +151,31 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
         benchmarkCode: f.benchmarkCode.disabled ? undefined : f.benchmarkCode.value,
         positionStatus: pos,
         targetBuyPrice: f.targetBuyPrice.value === '' ? null : Number(f.targetBuyPrice.value),
-        targetSellPrice: f.targetSellPrice.value === '' ? null : Number(f.targetSellPrice.value),
-        stopLossPrice: f.stopLossPrice.value === '' ? null : Number(f.stopLossPrice.value),
+        targetSellPrice: f.targetSellPrice.disabled ? undefined : f.targetSellPrice.value === '' ? null : Number(f.targetSellPrice.value),
+        stopLossPrice: f.stopLossPrice.disabled ? undefined : f.stopLossPrice.value === '' ? null : Number(f.stopLossPrice.value),
         ...(pos === 'holding' ? { holdingShares: optionalNumber(f.holdingShares), costPrice: optionalNumber(f.costPrice),
           trimmedOnce: f.trimmedOnce.checked } : {}),
         ...(pos === 'sold_watch' ? { lastSellPrice: optionalNumber(f.lastSellPrice) } : {}),
         note: f.note.value.trim(),
         enabled: f.enabled.checked
-      });
-      notify(item ? '标的已更新' : '标的已加入自选');
+      };
+      if (item) {
+        for (const key of required) {
+          const original = key === 'enabled' ? Boolean(item.enabled) : item[key];
+          if (native && patch[key] === undefined) patch[key] = original;
+          if (!native && key !== 'decisionRevision' && patch[key] === original) delete patch[key];
+        }
+      }
+      await api.saveWatchItem(patch);
+      notify(item ? '标的已更新' : pos === 'holding' ? '已登记持仓' : '标的已加入自选');
+      return pos === 'flat' ? 'watchlist' : 'positions';
     };
     showDialog();
+    if (incomplete) {
+      editorError.textContent = '原始标的信息不完整，请刷新后再编辑';
+      editorError.hidden = false;
+      editorForm.querySelector('[type="submit"]').disabled = true;
+    }
   }
 
   /** 首次建仓记录实际成交价和股数，其余状态沿用持仓账本操作。 */
@@ -183,6 +203,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
     ` : isBuy ? `
       <p class="hint">${usesChandelier
         ? '第 9 套按定稿日 K 推进吊灯保护线。暂停时可确认当前持仓基准恢复。'
+        : item.preferredStrategy === 'boll_top_bottom_v2' ? '布林顶底 2.0 使用成本下方 6.5% 的固定止损线。'
         : '登记实际建仓成本后，系统会在盘中追踪持仓最高价，浮盈达到 +8% 后启用移动止盈。'}</p>
       <div class="field-grid">
         ${needsBasisConfirmation ? '<p class="hint full">请填写实际持仓股数和成本，再勾选确认当前持仓基准。</p>' : ''}
@@ -221,7 +242,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
           holdingShares
         });
         notify(`已建仓 ${item.name} · ${holdingShares} 股`);
-        return;
+        return 'positions';
       }
       if (isBuy) {
         const rawCost = f.costPrice.value.trim();
@@ -243,6 +264,7 @@ export function createDialogs({ editor, editorForm, editorTitle, editorFields, e
           trimmedOnce
         });
         notify(`已更新持仓 ${item.name}（${costPrice != null ? `成本 ${costPrice}` : '未设成本'}${trimmedOnce ? '，已减半留底仓' : ''}）`);
+        if (!alreadyHolding) return 'positions';
       } else {
         const lastSellPrice = Number(f.lastSellPrice.value);
         await api.updatePosition({

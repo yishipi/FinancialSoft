@@ -329,8 +329,13 @@ export function renderDashboard({ workspace, state, api, notify, refresh, naviga
   const radarBtn = document.getElementById('btn-dash-radar');
   radarBtn.onclick = () => runAction('scanRadar', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
   document.getElementById('btn-go-radar').onclick = () => {
-    state.backtestTab = 'rotation';
-    navigate('backtest');
+    if (state.data.marketGateway?.mode === 'native') {
+      state.backtestTab = 'rotation';
+      navigate('backtest');
+    } else {
+      state.screenerTab = 'radar';
+      navigate('screener');
+    }
   };
   document.getElementById('btn-go-watch').onclick = () => navigate('watchlist');
   workspace.querySelectorAll('[data-dash-bt]').forEach(btn => {

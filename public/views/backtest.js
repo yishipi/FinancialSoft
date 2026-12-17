@@ -647,40 +647,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
     </section>` : ''}
 
     ${activeTab === 'rotation' ? `
-    <section class="section">
-      <div class="section-header">
-        <div>
-          <h2>主流 18 只行业 ETF 轮动雷达 ${infoTip('radar', '行业 ETF 轮动雷达')}</h2>
-          <p>${radar?.error ? esc(radar.error) : radar ? `已核验 ${radar.rankedCount}/${radar.poolSize ?? 18} 只 ETF · 更新时间 ${fmtTime(radar.capturedAt)}` : '一键扫描宽基 + 热门赛道 18 只高流动性 ETF，发现当下最强主线与由弱转强板块'}</p>
-        </div>
-        <button class="primary" id="btn-scan-radar">立即扫描 18 只主线 ETF</button>
-      </div>
-      <div class="table-scroll">
-        <table>
-          <thead><tr><th>排名</th><th>ETF / 赛道</th><th>现价</th><th>当日</th><th>5日动量</th><th>HMM 状态 ${infoTip('hmm', 'HMM 状态')}</th><th>RSRS ${infoTip('rsrs', 'RSRS')}</th><th>卡尔曼速度 ${infoTip('kalman', '卡尔曼滤波')}</th><th>轮动分</th><th>快捷操作</th></tr></thead>
-          <tbody>
-            ${radar?.all?.length ? radar.all.map((etf, idx) => `
-              <tr>
-                <td class="num"><strong>#${idx + 1}</strong></td>
-                <td><strong>${esc(etf.name)}</strong> <span class="muted">${esc(etf.code)} · ${esc(etf.sector)}</span>${etf.turningStrong ? ' <span class="badge buy">由弱转强</span>' : ''}</td>
-                <td class="num">${fmtPrice(etf.price)}${etf.dailyKlineAligned === false ? `<br><small>${esc(etf.quoteDate)} 收盘</small>` : ''}</td>
-                <td class="num ${pctClass(etf.pctChange)}">${fmtPct(etf.pctChange)}</td>
-                <td class="num ${pctClass(etf.ret5d)}">${fmtPct(etf.ret5d)}</td>
-                <td><span class="badge ${etf.regime === 'trend_up' ? 'buy' : etf.regime === 'downtrend' ? 'sell' : 'warn'}">${esc(etf.regimeLabel)}</span></td>
-                <td class="num">${etf.rsrs ?? '--'}</td>
-                <td class="num">${etf.kalmanVel != null ? `${etf.kalmanVel >= 0 ? '+' : ''}${etf.kalmanVel}%` : '--'}</td>
-                <td class="num"><strong class="${scoreColor(etf.radarScore)}">${etf.radarScore}</strong></td>
-                <td>
-                  <div class="actions">
-                    <button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>
-                    <button type="button" class="small" data-radar-watch="${esc(etf.code)}" data-radar-name="${esc(etf.name)}">加自选</button>
-                  </div>
-                </td>
-              </tr>`).join('') : `<tr><td colspan="10" class="empty">${radar?.capturedAt ? `上次成功扫描于 ${fmtTime(radar.capturedAt)}。当前暂无有效排名。` : '暂无有效排名，请重新扫描。'}</td></tr>`}
-          </tbody>
-        </table>
-      </div>
-    </section>
+    ${state.data.marketGateway?.mode === 'native' ? renderRadarTable(radar) : ''}
 
     <section class="section" id="bt-rotation-section">
       <div class="section-header">
@@ -1378,4 +1345,42 @@ function renderEquitySvg(curve = [], inSampleEnd = '') {
       <polyline class="svg-bench" points="${benchPts}" />
       <polyline class="svg-strat" points="${stratPts}" />
     </svg>`;
+}
+
+/** 两个入口使用相同的 ETF 实时榜。 */
+export function renderRadarTable(radar) {
+  return `    <section class="section">
+      <div class="section-header">
+        <div>
+          <h2>主流 18 只行业 ETF 轮动雷达 ${infoTip('radar', '行业 ETF 轮动雷达')}</h2>
+          <p>${radar?.error ? esc(radar.error) : radar ? `已核验 ${radar.rankedCount}/${radar.poolSize ?? 18} 只 ETF · 更新时间 ${fmtTime(radar.capturedAt)}` : '一键扫描宽基 + 热门赛道 18 只高流动性 ETF，发现当下最强主线与由弱转强板块'}</p>
+        </div>
+        <button class="primary" id="btn-scan-radar">立即扫描 18 只主线 ETF</button>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>排名</th><th>ETF / 赛道</th><th>现价</th><th>当日</th><th>5日动量</th><th>HMM 状态 ${infoTip('hmm', 'HMM 状态')}</th><th>RSRS ${infoTip('rsrs', 'RSRS')}</th><th>卡尔曼速度 ${infoTip('kalman', '卡尔曼滤波')}</th><th>轮动分</th><th>快捷操作</th></tr></thead>
+          <tbody>
+            ${radar?.all?.length ? radar.all.map((etf, idx) => `
+              <tr>
+                <td class="num"><strong>#${idx + 1}</strong></td>
+                <td><strong>${esc(etf.name)}</strong> <span class="muted">${esc(etf.code)} · ${esc(etf.sector)}</span>${etf.turningStrong ? ' <span class="badge buy">由弱转强</span>' : ''}</td>
+                <td class="num">${fmtPrice(etf.price)}${etf.dailyKlineAligned === false ? `<br><small>${esc(etf.quoteDate)} 收盘</small>` : ''}</td>
+                <td class="num ${pctClass(etf.pctChange)}">${fmtPct(etf.pctChange)}</td>
+                <td class="num ${pctClass(etf.ret5d)}">${fmtPct(etf.ret5d)}</td>
+                <td><span class="badge ${etf.regime === 'trend_up' ? 'buy' : etf.regime === 'downtrend' ? 'sell' : 'warn'}">${esc(etf.regimeLabel)}</span></td>
+                <td class="num">${etf.rsrs ?? '--'}</td>
+                <td class="num">${etf.kalmanVel != null ? `${etf.kalmanVel >= 0 ? '+' : ''}${etf.kalmanVel}%` : '--'}</td>
+                <td class="num"><strong class="${scoreColor(etf.radarScore)}">${etf.radarScore}</strong></td>
+                <td>
+                  <div class="actions">
+                    <button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>
+                    <button type="button" class="small" data-radar-watch="${esc(etf.code)}" data-radar-name="${esc(etf.name)}">加自选</button>
+                  </div>
+                </td>
+              </tr>`).join('') : `<tr><td colspan="10" class="empty">${radar?.capturedAt ? `上次成功扫描于 ${fmtTime(radar.capturedAt)}。当前暂无有效排名。` : '暂无有效排名，请重新扫描。'}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
 }

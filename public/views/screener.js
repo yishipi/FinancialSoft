@@ -1,0 +1,154 @@
+import { esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
+import { renderRadarTable } from './backtest.js';
+
+const tabs = { sectors: '板块与代表股', uptrend: '强势股主升浪', radar: 'ETF 轮动雷达' };
+const stage = { near_ma20: '接近 MA20', recent_high: '近期新高', trend_hold: '多头趋势' };
+const score = x => Number.isFinite(x) ? x.toFixed(1) : '—';
+const percent = x => Number.isFinite(x) ? x.toFixed(1) + '%' : '—';
+const strategyKey = 'finsoft.screener.strategy';
+const options = (obj, selected) => Object.entries(obj).map(([id, title]) =>
+  `<option value="${esc(id)}" ${selected === id ? 'selected' : ''}>${esc(title)}</option>`).join('');
+
+function stocks(items, trend = false) {
+  return `<div class="table-scroll"><table><thead><tr><th>股票 / 行业</th><th>现价</th><th>涨跌幅</th><th>成交额</th>
+    ${trend ? '<th>主升浪分 / 阶段</th><th>RS20 / 乖离率</th><th>核验 / 布林 2.0</th>' : '<th>60日涨幅</th><th>主力净流入</th>'}<th>操作</th>
+    </tr></thead><tbody>${items.map(s => `<tr>
+      <td><strong>${esc(s.name)}</strong><div class="hint">${esc(s.code)} · ${esc(s.industry || '—')}</div></td>
+      <td>${fmtPrice(s.price)}</td><td class="${pctClass(s.pctChange)}">${fmtPct(s.pctChange)}</td><td>${fmtMoney(s.amount)}</td>
+      ${trend ? `<td><strong>${score(s.uptrendScore)}</strong> · ${stage[s.stageTag] || '待确认'}
+        <div class="hint">均线多头 · 趋势拟合 ${score(s.r2 * 100)}% · 量比 ${score(s.volRatio20)}</div></td>
+        <td>${s.rs20Pct == null ? '未核验' : fmtPct(s.rs20Pct)} / ${percent(s.bias20Pct)}</td>
+        <td>${s.verified ? '双源核验 · ' + esc(s.bollV2Signal || '未共振') : s.status === 'budget_skipped' ? '超时未核验' : '缺独立来源'}</td>`
+        : `<td>${fmtPct(s.ret60d)}</td><td>${fmtMoney(s.mainNetInflow)}</td>`}
+      <td><div class="actions"><button class="small" data-pick-watch="${esc(s.code)}">加自选</button>
+        <button class="small" data-pick-bt="${esc(s.code)}">回测</button></div></td>
+    </tr>`).join('')}</tbody></table></div>`;
+}
+
+function boardList(data) {
+  return `<p class="hint">${data.source === 'tencent' ? '腾讯分类 · 不支持查看成分股' : '东财 · 涨幅与主力净流入各前 100 名的并集'}${data.degraded ? ' · 部分来源不可用' : ''} · ${fmtTime(data.capturedAt)}</p>
+    <div class="table-scroll"><table><thead><tr><th>板块</th><th>强度</th><th>涨跌幅</th><th>上涨占比</th><th>主力净流入</th><th>领涨股</th></tr></thead>
+    <tbody>${data.items.map(b => `<tr><td>${b.drilldownSupported ?
+      `<button class="small" data-board="${esc(b.code)}">${esc(b.name)}</button>` : esc(b.name)}</td>
+      <td>${score(b.strengthScore)}</td><td class="${pctClass(b.pctChange)}">${fmtPct(b.pctChange)}</td>
+      <td>${percent(b.upRatio)}</td><td>${fmtMoney(b.mainNetInflow)}</td><td>${esc(b.leaderName || '—')}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+function representatives(data, name) {
+  const { pioneerLeader: p, coreLeader: c } = data;
+  const leaders = p?.leaderRole === 'dual' ? [['双料代表', p]] : [['涨幅先锋', p], ['成交核心', c]];
+  return `<h2>${esc(name)} · 代表股</h2><p class="hint">按当日快照及 60 日涨幅识别，样本取涨幅前 60、成交额和净流入各前 20 的并集。${data.degraded ? '部分榜单缺失。' : ''}</p>
+    <div class="filter-bar">${leaders.map(([title, s]) => `<span>${title}　<strong>${s ? esc(s.name) + ' ' + fmtPct(s.pctChange) : '暂无'}</strong></span>`).join('')}</div>
+    ${stocks(data.items)}`;
+}
+
+function trendResult(data) {
+  const { stats: s, verifiedItems, referenceItems } = data;
+  const empty = s.missingCount ? '行情证据不足，暂无通过核验的股票。'
+    : s.conflictCount ? '已剔除冲突行情，暂无通过核验的股票。' : '本轮没有符合条件的股票。';
+  return `<p class="hint">实收 ${s.received} · 去重有效 ${s.unique} · 精筛 ${s.shortlisted} · 符合 ${s.qualified} · 双源核验 ${s.verified} · 冲突 ${s.conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</p>
+    <p class="hint">${fmtTime(data.capturedAt)} · 相对强度截至 ${esc(data.requiredDate)}${data.benchmarkDegraded ? ' · 上证基准不足，未核验相对强度' : ''}${data.degraded ? ' · 部分榜单不可用' : ''}</p>
+    ${[...verifiedItems, ...referenceItems].some(s => s.intraday) ? '<p class="badge warn">盘中参考 · 基于实时价与累计量，尾盘可能变化</p>' : ''}
+    ${data.partialBudgetExceeded ? '<p class="badge warn">预算内未完成核验，结果可能不全</p>' : ''}
+    ${verifiedItems.length ? '<h2>已核验</h2>' + stocks(verifiedItems, true) : data.partialBudgetExceeded ? '' :
+      `<p class="empty">${empty}</p>`}
+    ${referenceItems.length ? '<h2>仅供参考 · 未完成核验</h2>' + stocks(referenceItems, true) : ''}`;
+}
+
+/** 数据只在本次视图内展示。交互产生的请求按序号交付，切页和断线后丢弃旧响应。 */
+export function renderScreener({ workspace, state, api, runAction, refresh, openBacktest, strategyLabel, render }, active) {
+  const tab = state.screenerTab ??= 'sectors';
+  const target = state.data.strategies.target;
+  let strategy = target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto';
+  try {
+    const value = localStorage.getItem(strategyKey);
+    if (target.includes(value)) strategy = value;
+  } catch { /* 禁用本地存储时仍可使用默认策略。 */ }
+  const draft = state.screenerDraft ??= {};
+  const fields = [['minMarketCapYi', '最低市值（亿）', 50, 0, 5000], ['minAmountYi', '最低成交额（亿）', 3, 0.5, 500],
+    ['maxBias20Pct', '最大乖离率（%）', 15, 3, 35], ['limit', '显示条数', 20, 5, 40]];
+  workspace.innerHTML = `<div class="page-heading"><div><h1>选股中心</h1><p>${tab === 'radar' ? '沿用主行情快照缓存' : '只读筛选 · 不产生实盘信号或推送'}</p></div>
+    <label>一键加自选默认策略 <select id="pick-strategy" class="inline-select">
+    ${options(Object.fromEntries(target.map(k => [k, strategyLabel(k)])), strategy)}</select></label></div>
+    <div class="filter-bar"><div class="seg-group">${Object.entries(tabs).map(([key, text]) =>
+      `<button class="seg-btn ${key === tab ? 'active' : ''}" data-screen-tab="${key}">${text}</button>`).join('')}</div></div>
+    ${tab === 'radar' ? renderRadarTable(state.data.radar) : `<section class="section section-body screener">
+      <form id="screen-form">${tab === 'sectors' ? `<div class="actions">
+        <label>板块 <select name="type" class="inline-select">${options({ industry: '行业', concept: '概念' }, draft.type)}</select></label>
+        <label>排序 <select name="sort" class="inline-select">${options({ strength: '综合强度', pctChange: '涨幅', mainNetInflow: '主力净流入', upRatio: '上涨占比' }, draft.sort)}</select></label>
+        <button class="primary">刷新板块</button></div>` :
+        `<h2>强势股主升浪筛选（沪深 A 股两榜粗筛 + 日 K 精筛）</h2>
+        <div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
+          `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
+          <label class="check"><input type="checkbox" name="onlyBollV2" ${draft.onlyBollV2 ? 'checked' : ''}>仅看布林 2.0 共振</label>
+          <button class="primary">开始筛选</button></div>`}</form>
+      <div id="screen-detail" aria-live="polite"></div><div id="screen-results" aria-live="polite"></div>
+    </section>`}`;
+
+  const select = workspace.querySelector('#pick-strategy');
+  select.onchange = () => {
+    try { localStorage.setItem(strategyKey, select.value); } catch { /* 本次有效 */ }
+  };
+  for (const btn of workspace.querySelectorAll('[data-screen-tab]')) btn.onclick = () => {
+    if (tab !== btn.dataset.screenTab) { state.screenerTab = btn.dataset.screenTab; render(); }
+  };
+  function bindActions(root) {
+    for (const button of root.querySelectorAll('[data-pick-watch], [data-radar-watch]')) button.onclick = () => {
+      if (!active()) return;
+      const code = button.dataset.pickWatch || button.dataset.radarWatch;
+      return runAction('saveWatchItem', { code, preferredStrategy: select.value, createOnly: true },
+        '已加入自选观察', { button, busyText: '添加中…', refreshAfter: false }).then(ok => {
+          if (ok && active()) void refresh(true, true);
+          if (ok && button.isConnected) { button.disabled = true; button.textContent = '已添加'; }
+        });
+    };
+    for (const button of root.querySelectorAll('[data-pick-bt], [data-radar-bt]')) button.onclick = () =>
+      openBacktest({ code: button.dataset.pickBt || button.dataset.radarBt });
+  }
+  if (tab === 'radar') {
+    bindActions(workspace);
+    const button = workspace.querySelector('#btn-scan-radar');
+    button.onclick = () => runAction('scanRadar', {}, '轮动雷达已更新', { button });
+    return;
+  }
+  const form = workspace.querySelector('#screen-form');
+  const results = workspace.querySelector('#screen-results');
+  const detail = workspace.querySelector('#screen-detail');
+  let sequence = 0;
+  async function load(root, request, template) {
+    const serial = ++sequence;
+    root.textContent = '正在采集并核验…';
+    try {
+      const data = await request();
+      if (!active() || serial !== sequence) return;
+      root.innerHTML = template(data);
+      const expires = Date.parse(data.validUntil);
+      if (Number.isFinite(expires)) {
+        const content = root.firstChild;
+        setTimeout(() => {
+          if (active() && root.firstChild === content) root.textContent = '结果已过期，请重新筛选或刷新榜单。';
+        }, Math.max(0, expires - Date.now()));
+      }
+      bindActions(root);
+      for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
+        detail.scrollIntoView({ block: 'start' });
+        void load(detail, () => api.getSectorStocks({ code: btn.dataset.board }), data => representatives(data, btn.textContent));
+      };
+    } catch (error) {
+      if (active() && serial === sequence) root.textContent = error.message;
+    }
+  }
+  form.oninput = () => {
+    Object.assign(draft, Object.fromEntries(new FormData(form)));
+    if (tab === 'uptrend') draft.onlyBollV2 = form.elements.onlyBollV2.checked;
+  };
+  function submit(force) {
+    form.oninput();
+    detail.textContent = '';
+    if (tab === 'sectors') return load(results, () => api.getSectors({ type: draft.type, sort: draft.sort, force: force ? 1 : 0 }), boardList);
+    const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
+    return load(results, () => api.runUptrendScreener({ ...numbers, onlyBollV2: draft.onlyBollV2, force }), trendResult);
+  }
+  form.onsubmit = event => { event.preventDefault(); void submit(true); };
+  if (tab === 'sectors') void submit(false);
+}

@@ -820,7 +820,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
 
     // 空仓提交忽略隐藏的非法仓位输入，账本也清空已有的成本和数量。
     app.store.updateWatchPosition(etfItem.id, { positionStatus: 'holding', holdingShares: 100, costPrice: 1 });
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
     const updatedWatchState = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.ok());
     await page.clock.fastForward(8000);
     await updatedWatchState;

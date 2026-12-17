@@ -2499,7 +2499,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.getByText(/已开启推送.*Bark/).waitFor();
     await page.locator('nav [data-view="watchlist"]').click();
     const stale = page.getByRole('row', { name: /回测验证/ });
-    await stale.getByRole('button', { name: '建仓', exact: true }).click();
+    await stale.getByRole('button', { name: '我买了', exact: true }).click();
     const openingForm = page.getByRole('dialog');
     const shares = openingForm.getByLabel('建仓股数');
     assert.equal(await shares.evaluate(field => field.validity.valueMissing), true);
@@ -2520,7 +2520,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
       confidence: 0, levels: { watchId: watch.id, decisionRevision: opened.decisionRevision, dataPausedReason: '报价已过期' },
       dimensions: [], reasons: [], risks: [] });
     await page.reload();
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
     await stale.getByText('报价已过期', { exact: true }).waitFor();
     assert.equal(await stale.getByText('8.500', { exact: true }).count(), 0);
     await stale.getByRole('button', { name: '标记卖出', exact: true }).click();
@@ -2533,7 +2533,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
         marketHistoryRevision: app.store.readMarketHistory(watch.tencentCode).priceRevision },
       dimensions: [], reasons: [], risks: [] });
     await page.reload();
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
     await stale.getByText('8.500', { exact: true }).waitFor();
     const statePath = '**/api/state';
     await page.route(statePath, route => route.abort());
@@ -2625,7 +2625,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     });
     await page.locator('nav [data-view="dashboard"]').click();
     await page.getByText('正在核验最新行情…', { exact: true }).waitFor();
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
     await page.getByText('正在核验最新行情…', { exact: true }).waitFor();
     assert.equal(await page.getByText('8.500', { exact: true }).count(), 0);
     releaseRefresh.resolve();
@@ -2639,7 +2639,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.equal(app.store.watchItem(watch.id).positionStatus, 'holding');
     page.once('dialog', dialog => dialog.accept());
     await clearPosition.click();
-    await stale.getByRole('button', { name: '标记买入' }).waitFor();
+    await stale.getByRole('button', { name: '我买了' }).waitFor();
     assert.equal(await stale.getByRole('button', { name: '建仓', exact: true }).count(), 0);
     await page.locator('nav [data-view="dashboard"]').click();
     const prompt = page.waitForEvent('dialog').then(async dialog => {
@@ -2652,7 +2652,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.getByText(/请在 Chrome 窗口完成验证/).waitFor();
     assert.equal(verificationOpened, 1);
     await page.locator('#btn-go-radar').click();
-    assert.equal(await page.locator('[data-bt-tab=rotation]').getAttribute('aria-selected'), 'true');
+    await page.locator('[data-screen-tab=radar].active').waitFor();
+    await page.locator('#btn-scan-radar').waitFor();
+    await page.locator('nav [data-view=backtest]').click();
     await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
     await page.route('**/api/backtest/run', async route => {
@@ -2670,7 +2672,7 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     assert.equal(verificationOpened, 1, '取消验证后仍保留已完成的回测');
     await page.locator('nav [data-view="dashboard"]').click();
     await page.route('**/api/backtest/version?*', route => route.fulfill({ status: 401, json: { error: '授权已失效', code: 'session_required' } }));
-    await page.locator('#btn-go-radar').click();
+    await page.locator('nav [data-view=backtest]').click();
     await page.locator('#workspace').getByRole('heading', { name: '控制台授权已失效' }).waitFor();
     assert.equal(await page.locator('#bt-form').count(), 0);
     assert.deepEqual(errors, []);

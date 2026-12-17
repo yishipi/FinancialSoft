@@ -16,8 +16,9 @@ export function isTencentMarketUrl(url) {
 }
 
 /** 脱离 Playwright 沙盒时使用 Node 24 原生 fetch 读取上游 HTTP 响应。 */
-async function nativeGet(url, { headers, timeout = 10_000 }) {
-  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', ...headers }, signal: AbortSignal.timeout(timeout) });
+export async function nativeGet(url, { headers, timeout = 10_000, signal, fetchImpl = fetch, redirect }) {
+  const deadline = AbortSignal.timeout(timeout);
+  const res = await fetchImpl(url, { redirect, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', ...headers }, signal: signal ? AbortSignal.any([deadline, signal]) : deadline });
   const headerMap = Object.fromEntries([...res.headers.entries()].map(([k, v]) => [k.toLowerCase(), v]));
   let cachedBuffer = null;
   const readBuffer = async () => {

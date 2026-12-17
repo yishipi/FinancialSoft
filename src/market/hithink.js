@@ -8,6 +8,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_NEWS_BODY_BYTES = 1024 * 1024;
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_CONCURRENCY = 4;
+const LOW_MAX_INFLIGHT = 2;
 const MAX_HOLDING_NOTICE_SYMBOLS = 6;
 const MAX_FLASH_ITEMS = 12;
 const MAX_NEWS_ITEMS = 20;
@@ -157,7 +158,9 @@ async function readBoundedBody(response, maxBytes, apiKey) {
  */
 export class HithinkClient {
   #inFlight = 0;
-  #queue = [];
+  #lowInFlight = 0;
+  #highQueue = [];
+  #lowQueue = [];
   #throttledUntil = 0;
   #dailyCache = new Map();
   #lastBaseUrl = '';
@@ -200,7 +203,7 @@ export class HithinkClient {
     this.#throttledUntil = 0;
   }
 
-  getCachedDaily(thscode, mode, endDate, limit, epoch = this.#epoch) {
+  getCachedDaily(thscode, mode, endDate, limit, epoch = this.#epoch, requiredDate = '', minimum = limit) {
     this.assertEpoch(epoch);
     const key = `${thscode}:${mode}:${endDate}`;
     const entry = this.#dailyCache.get(key);
@@ -213,7 +216,7 @@ export class HithinkClient {
       this.#dailyCache.delete(key);
       return null;
     }
-    if (entry.requestedLimit < limit) return null;
+    if (entry.bars.length < minimum || (requiredDate && !entry.bars.some(b => b.date === requiredDate))) return null;
     return entry.bars.slice(-limit);
   }
 
@@ -221,7 +224,14 @@ export class HithinkClient {
     this.assertEpoch(epoch);
     if (!Array.isArray(bars) || !bars.length) return;
     const key = `${thscode}:${mode}:${endDate}`;
-    if (this.#dailyCache.get(key)?.startedAt > startedAt) return;
+    const end = [{ date: endDate }];
+    if (filterCompletedDailyBars(end, startedAt).length !== filterCompletedDailyBars(end, this.now()).length) return;
+    const prior = this.#dailyCache.get(key);
+    if (prior && this.getCachedDaily(thscode, mode, endDate, 1, epoch)) {
+      const last = prior.bars.at(-1).date;
+      if (last > bars.at(-1).date || (last === bars.at(-1).date &&
+          (prior.bars.length > bars.length || (prior.bars.length === bars.length && prior.startedAt > startedAt)))) return;
+    }
     this.#dailyCache.delete(key);
     this.#dailyCache.set(key, { bars, requestedLimit, startedAt });
     while (this.#dailyCache.size > BATCH_CACHE_MAX_ENTRIES) {
@@ -235,21 +245,36 @@ export class HithinkClient {
     this.#dailyCache.clear();
   }
 
-  async #acquire() {
-    if (this.#inFlight < MAX_CONCURRENCY) {
+  // 低优先级任务最多占两槽。授予槽位后由 getData 的 finally 独占释放责任。
+  #drain() {
+    while (this.#inFlight < MAX_CONCURRENCY) {
+      const next = this.#highQueue.shift() ?? (this.#lowInFlight < LOW_MAX_INFLIGHT && this.#lowQueue.shift());
+      if (!next) break;
       this.#inFlight++;
-      return;
+      if (next.low) this.#lowInFlight++;
+      next.grant();
     }
-    await new Promise(resolve => this.#queue.push(resolve));
   }
 
-  #release() {
-    const next = this.#queue.shift();
-    if (next) next();
-    else this.#inFlight--;
+  #acquire(low, signal) {
+    signal?.throwIfAborted();
+    const queue = low ? this.#lowQueue : this.#highQueue;
+    return new Promise((resolve, reject) => {
+      const entry = { low, grant: () => {
+        signal?.removeEventListener('abort', cancel);
+        resolve();
+      } };
+      const cancel = () => {
+        queue.splice(queue.indexOf(entry), 1);
+        reject(signal.reason);
+      };
+      queue.push(entry);
+      signal?.addEventListener('abort', cancel, { once: true });
+      this.#drain();
+    });
   }
 
-  async getData(cfg, path, params = {}, { signal, maxBytes = MAX_BODY_BYTES, epoch, fetchImpl = this.fetchImpl } = {}) {
+  async getData(cfg, path, params = {}, { priority = 'high', signal, maxBytes = MAX_BODY_BYTES, epoch, fetchImpl = this.fetchImpl } = {}) {
     if (!cfg?.apiKey || !cfg?.baseUrl) {
       throw new AppError('同花顺 API 未配置', { code: 'hithink_missing', status: 400 });
     }
@@ -264,7 +289,8 @@ export class HithinkClient {
     };
 
     checkRequest();
-    await this.#acquire();
+    const low = priority === 'low';
+    await this.#acquire(low, signal);
     try {
       checkRequest();
       const url = new URL(path, `${cfg.baseUrl}/`);
@@ -294,9 +320,10 @@ export class HithinkClient {
         );
       }
 
-      if (epoch !== this.#epoch) {
+      if (epoch !== this.#epoch || signal?.aborted) {
         await response.body?.cancel().catch(() => {});
         this.assertEpoch(epoch);
+        signal?.throwIfAborted();
       }
       const status = response.status;
       if (status >= 300 && status < 400) {
@@ -319,6 +346,7 @@ export class HithinkClient {
         throw error;
       });
       this.assertEpoch(epoch);
+      signal?.throwIfAborted();
       let payload;
       try {
         payload = JSON.parse(body);
@@ -347,7 +375,9 @@ export class HithinkClient {
       this.assertEpoch(epoch);
       throw error;
     } finally {
-      this.#release();
+      this.#inFlight--;
+      if (low) this.#lowInFlight--;
+      this.#drain();
     }
   }
 }
@@ -504,7 +534,7 @@ function computeHistoricalRange(kind, { limit, day, through = '', now = Date.now
 export async function prefetchHithinkDailyBatch(
   symbols,
   settings,
-  { modes = ['raw', 'qfq'], limit = 262, day = '', through = '', client, now = Date.now, fetchImpl = globalThis.fetch, signal } = {}
+  { requiredDate = '', priority = 'high', modes = ['raw', 'qfq'], limit = 262, day = '', through = '', client, now = Date.now, fetchImpl = globalThis.fetch, signal } = {}
 ) {
   const cfg = activeHithinkConfig(settings);
   if (!cfg || !Array.isArray(symbols) || !symbols.length) return 0;
@@ -534,14 +564,15 @@ export async function prefetchHithinkDailyBatch(
     if (startMs == null || endMs == null) continue;
     for (const mode of modes) {
       if (!hithinkSupportsDaily({ kind }, mode)) continue;
-      const missing = group.filter(entry => !cli.getCachedDaily(entry.thscode, mode, endDate, limit, epoch));
+      const missing = group.filter(entry => !cli.getCachedDaily(entry.thscode, mode, endDate, limit, epoch, requiredDate || through));
       for (let i = 0; i < missing.length; i += BATCH_CHUNK_SIZE) {
         const chunk = missing.slice(i, i + BATCH_CHUNK_SIZE);
         const byCode = new Map(chunk.map(entry => [entry.thscode, entry.sym]));
         const params = batchDailyParams(kind, [...byCode.keys()], mode, startMs, endMs);
         jobs.push((async () => {
           const startedAt = cli.now();
-          const data = await cli.getData(cfg, DAILY_BATCH_PATHS[kind], params, { signal, epoch });
+          const data = await cli.getData(cfg, DAILY_BATCH_PATHS[kind], params, { signal, epoch, priority });
+          signal?.throwIfAborted();
           const groups = parseHithinkDailyBatch(data, byCode, { kind, limit, endDate, mode });
           let cached = 0;
           for (const [code, bars] of groups) {
@@ -556,6 +587,7 @@ export async function prefetchHithinkDailyBatch(
   }
   const results = await Promise.allSettled(jobs);
   cli.assertEpoch(epoch);
+  signal?.throwIfAborted();
   return results.reduce((sum, r) => sum + (r.status === 'fulfilled' ? r.value : 0), 0);
 }
 

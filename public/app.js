@@ -3,7 +3,7 @@ import { createDialogs } from './dialogs.js';
 import { esc, fmtTime } from './format.js';
 import { renderDashboard } from './views/dashboard.js';
 import { currentWatchSignal, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
-import { renderWatchlist } from './views/watchlist.js';
+import { renderPositions, renderWatchlist } from './views/watchlist.js';
 import { backtestBusy, invalidateAtrBacktest, readBacktestParams, renderBacktest, renderBacktestMatrix } from './views/backtest.js';
 import { destroyActiveCharts } from './components/klineChart.js';
 import { renderSignals } from './views/signals.js';
@@ -231,14 +231,18 @@ function updateNavBadges(data) {
   };
   if (!data || state.offline) {
     setBadge('watchlist', '');
+    setBadge('positions', '');
     setBadge('signals', '');
     setBadge('sandboxes', '');
     return;
   }
   const options = { scanner: data.scanner ?? {} };
   const items = data.watchlist ?? [];
-  const issues = items.filter(item => hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
-  setBadge('watchlist', issues > 0 ? issues : '', 'warn');
+  for (const view of ['positions', 'watchlist']) {
+    const issues = items.filter(item => (item.positionStatus === 'flat') === (view === 'watchlist') &&
+      hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
+    setBadge(view, issues || '', 'warn');
+  }
 
   const today = data.scanner?.session?.time?.dateStr ?? data.dailyReview?.today;
   const targets = items.map(item => {
@@ -278,7 +282,26 @@ function openBacktest(item, { autoRun = true } = {}) {
   }
 }
 
+let screenGeneration = 0;
+function renderScreenerPage(context) {
+  const serial = screenGeneration;
+  const active = () => serial === screenGeneration && state.view === 'screener' && !state.offline &&
+    !state.sessionExpired && state.data.marketGateway?.mode !== 'native';
+  workspace.innerHTML = '<p class="muted">正在加载选股中心…</p>';
+  if (!active()) {
+    workspace.textContent = '行情连接已暂停，选股暂不可用。';
+    return;
+  }
+  import('./views/screener.js').then(module => {
+    if (active()) module.renderScreener(context, active);
+  }).catch(() => {
+    if (active()) workspace.textContent = '选股中心加载失败，请刷新后重试。';
+  });
+}
+
 const views = {
+  positions: renderPositions,
+  screener: renderScreenerPage,
   dashboard: renderDashboard,
   watchlist: renderWatchlist,
   backtest: renderBacktest,
@@ -308,6 +331,8 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     const wasOffline = state.offline;
     state.data = data;
+    document.querySelector('nav [data-view="screener"]').hidden = data.marketGateway?.mode === 'native';
+    if (data.marketGateway?.mode === 'native' && state.view === 'screener') state.view = 'dashboard';
     state.lastSyncedAt = new Date().toISOString();
     state.offline = false;
     updateOfflineStatus();
@@ -322,6 +347,8 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     if (sequence !== refreshSequence || state.sessionExpired || editor.open || pollSignal?.aborted) return;
     const wasRefreshingView = state.refreshingView;
     state.refreshingView = false;
+    if (healthOnly && state.view === 'screener' && renderedView === 'screener' &&
+        state.screenerTab !== 'radar' && !wasRefreshingView && !wasOffline && !state.renderedOffline) return;
     if (healthOnly && isBacktestView(state.view) && !invalidated) {
       if (renderedView === state.view && !wasRefreshingView && !state.renderedOffline && !wasOffline &&
           lastRenderedBacktestHealth === backtestHealthKey(state.data, state.view)) return;
@@ -483,6 +510,7 @@ function applyDynamicStyles() {
 
 function render({ refreshSettings = false } = {}) {
   if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
+  screenGeneration++;
   const tableOffsets = renderedView === state.view
     ? [...workspace.querySelectorAll('.table-scroll')].map(table => table.scrollLeft) : [];
   const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;
@@ -563,7 +591,9 @@ async function runAction(operation, body, okMsg, { refreshAfter = true, button =
     return true;
   } catch (error) {
     if (error.status === 401) return false;
-    notify(error.message, true);
+    const location = error.existingStatus === 'flat' ? '自选观察' : '持仓管理';
+    notify(error.code === 'watch_already_exists' ? '该标的已在「' + location + '」中' : error.message, true);
+    if (error.code === 'watch_already_exists') await refresh(true, true);
     if (error.code === 'market_verification_required') await promptMarketVerification();
     if (refreshAfter && (['watch_revision_changed', 'data_unavailable', 'market_verification_required', 'scorecard_history_changed', 'not_found']
       .includes(error.code) || (operation === 'pushDailyReview' && error.code === 'notify_failed'))) await refresh(true);
@@ -652,8 +682,14 @@ editorForm.onsubmit = async event => {
   try {
     if (dialogs.hasAutomaticPositionPrice() && !await refreshDialogHealth()) return;
     if (!stillActive() || !editorForm.reportValidity()) return;
-    if (submitDialog) await submitDialog();
-    if (stillActive()) editor.close();
+    const nextView = await submitDialog?.();
+    if (stillActive()) {
+      editor.close();
+      if (['positions', 'watchlist'].includes(nextView) && nextView !== state.view) {
+        state[nextView === 'positions' ? 'positionsFilter' : 'watchFilter'] = 'all';
+        navigate(nextView);
+      }
+    }
   } catch (err) {
     if (!stillActive()) return;
     if (err.code === 'position_prefill_expired') dialogs.checkPositionPrefill(null);
@@ -682,7 +718,7 @@ function startStatePolling() {
     lastStarted = performance.now();
     try {
       if (editor.open) await refreshDialogHealth(controller.signal);
-      else await refresh(true, isBacktestView(state.view), null, controller.signal);
+      else await refresh(true, isBacktestView(state.view) || state.view === 'screener', null, controller.signal);
     } finally {
       if (activePoll === controller) activePoll = null;
     }
