@@ -20,6 +20,77 @@ const clock = m => [Math.floor(m / 60), m % 60].map(n => String(n).padStart(2, '
 const east = (trends, overrides = {}) => JSON.stringify({ rc: 0, data: { market: 1, code: stock.code, preClose: 10, trends, ...overrides } });
 const rows = date => [570, ...SLOTS].map(m => date + ' ' + clock(m) + ',10,10,10,10,1,1000,10');
 const day = date => parseMinuteDays('eastmoney', stock, east(rows(date)), now).get(date);
+
+test('OCR 北交所分钟能力不影响日线双源取证',async () => {
+  const bj = normalizeSymbol('bj920002');
+  const source = new IntradaySources({now:()=>now,fetchImpl:async url => {
+    if (url.includes('fqkline')) return Response.json({code:0,data:{bj920002:{day:[[today,10,10,10,10,100]]}}});
+    if (url.includes('kline/get')) return Response.json({data:{code:bj.code,market:0,klines:[today+',10,10,10,10,100']}});
+    return new Response('',{status:502});
+  }});
+  const proof = await source.proveHistory(bj,[daily(today)],new AbortController().signal);
+  assert.deepEqual(proof.get(today),new Set(['eastmoney','tencent']));
+});
+
+test('OCR 午休保留上午收柱，未收齐末桶标形成中，缺尾不伪装完整', () => {
+  const body = 'var _x=(' + JSON.stringify(['10:30','11:30','14:00'].map(time => ({
+    day:today+' '+time+':00',open:10, high:10, low:10, close:10, volume:100, amount:1000
+  }))) + ');';
+  const get = time => parseMinuteDays('sina',stock,body,at(time),[],60).get(today).bars;
+  assert.deepEqual(get('12:30').map(b=>b.minute),[630,690]);
+  assert.equal(get('13:01').at(-1).forming,true);
+  const bars = day(today).bars.slice(0,2);
+  assert.equal(resampleMinuteBars(bars,'5m')[0].forming,true);
+  const {timeline} = buildTimelineSeries(bars,{}, {isToday:true,nowMinute:925});
+  assert.equal(timeline.length,240);
+  assert.equal(timeline.at(-1).missing,true);
+});
+
+test('OCR 延迟发布双源证明和更正较早日线可重新唤醒已耗尽的补档',async t => {
+  let time = now, proofs = 0, requests = 0;
+  const raw = dates.map(daily);
+  const sources = {
+    async collect(sym,{ dates:pending }) {
+      requests++;
+      return new Map(pending.map(d => {
+        const data = day(d);
+        data.bars[0].high = raw.find(b => b.date === d).high;
+        data.capturedAt = time;
+        return [d,data];
+      }));
+    },
+    async proveHistory(sym,bars) {
+      proofs++;
+      return new Map(bars.map(b => [b.date,['sina','tencent']]));
+    },
+    async close() {}
+  };
+  const {store,archive,read} = setup(t,{sources,now:()=>time});
+  store.db.exec('UPDATE watchlist SET enabled=0');
+  store.saveWatchItem({ ...stock,name:'中芯国际' });
+  const tick = async () => { time += 16 * 60000; await archive.tick(); };
+  await tick(); await tick(); await tick();
+  assert.equal(requests,2);
+  publish(store);
+  await Promise.resolve();
+  assert.ok(read().meta.finalized);
+  await tick();
+  assert.equal(requests,2);
+  assert.equal(proofs,1);
+  assert.ok(dates.every(d => read(d).meta.finalized));
+  raw[1].high = 10.3;
+  publish(store,{raw,adjusted:raw,priceRevision:2});
+  await Promise.resolve();
+  assert.equal(read(dates[1]).meta.finalized,false);
+  await tick();
+  assert.equal(proofs,2);
+  assert.equal(read(dates[1]).meta.finalized,true);
+  publish(store,{raw,adjusted:raw,priceRevision:2});
+  await Promise.resolve();
+  await tick();
+  assert.equal(proofs,2);
+  assert.equal(requests,3);
+});
 const daily = date => ({ date, open: 10, high: 10, low: 10, close: 10, volume: 24100, referencePrevClose: 10 });
 function publish(store, override = {}) {
   const raw = dates.map(daily);

@@ -1,5 +1,6 @@
 import { AppError, isBarDate, isSupportedTradingCode, normalizeSymbol } from './input.js';
-import { getShanghaiTime, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { getShanghaiTime, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+import { minuteCoverage } from './intradayStore.js';
 import { adjustMultiDayMinuteBars, buildTimelineSeries, resampleMinuteBars } from './intradayResample.js';
 import { prepareDailyReplay } from './market/replay.js';
 import { rawDailyLots } from './market/intradaySources.js';
@@ -29,8 +30,10 @@ export async function intradayChart(archive, params, signal) {
   const current = () => {
     signal.throwIfAborted();
     const ctx = archive.context(sym);
+    const delivered = getShanghaiTime(ctx.now);
+    const opened = delivered.minutesOfDay >= 570 && tradingDateState(delivered.dateStr, calendar) !== 'closed';
     if (ctx.domain !== start.domain || ctx.calendar !== start.calendar || ctx.last !== start.last ||
-        getShanghaiTime(ctx.now).dateStr !== clock.dateStr) {
+        delivered.dateStr !== clock.dateStr || (!date && liveDay !== opened)) {
       throw new AppError('行情口径或交易日已变化，请刷新', { status: 409, code: 'chart_changed' });
     }
     return ctx;
@@ -70,34 +73,42 @@ export async function intradayChart(archive, params, signal) {
   let record = minutes.readDay(sym, through, start);
   let context = start;
   let cached = false;
-  if (!record || (!record.meta.finalized && (refresh === '1' || (!date && through === clock.dateStr)))) {
+  if (!record?.bars.length || (!record.meta.finalized && (refresh === '1' || through === clock.dateStr))) {
     const selected = await archive.collectDays(sym, [through], start, signal, 'chart', true);
     context = current();
     const day = selected.get(through);
     if (day && start.forDate(through).fingerprint === context.forDate(through).fingerprint) {
-      minutes.saveDayBars(sym, through, day, context);
+      cached = !minutes.saveDayBars(sym, through, day, context);
     } else cached = true;
     record = minutes.readDay(sym, through, context);
   }
-  if (!record) throw unavailable();
+  if (!record?.bars.length) throw unavailable();
   const { bars, meta } = record;
+  const coverage = minuteCoverage(through, bars, context.now);
+  const referenceReady = (meta.finalized || (through > context.last && meta.referenceObserved)) &&
+    (sym.kind === 'index' || !meta.limitsEstimated);
+  const prevClose = referenceReady ? meta.prevClose : null;
   const result = summary(context, {
     source: meta.source, name: meta.name || store.findWatchBySecid(sym.secid)?.name || key,
     finalized: meta.finalized, sampledOhlc: meta.sampledOhlc, hasAmount: meta.hasAmount, reason: meta.reason,
-    prevClose: meta.prevClose, limitDown: meta.limitDown, limitUp: meta.limitUp, limitsEstimated: meta.limitsEstimated,
-    capturedAt: meta.capturedAt, minuteVersion: meta.minuteVersion, cached, missingMinutes: meta.missingMinutes.length, basis: 'raw'
+    prevClose, limitDown: referenceReady ? meta.limitDown : null, limitUp: referenceReady ? meta.limitUp : null,
+    limitsEstimated: meta.limitsEstimated, behind: coverage.behind, referenceReady,
+    capturedAt: meta.capturedAt, minuteVersion: meta.minuteVersion, cached: cached || coverage.behind,
+    missingMinutes: meta.missingMinutes.length, basis: 'raw'
   });
   const snapshot = store.readMarketHistory(key);
   if (timeframe === 'timeline') {
-    Object.assign(result, buildTimelineSeries(bars, meta, { isToday: through === clock.dateStr, nowMinute: clock.minutesOfDay }));
+    Object.assign(result, buildTimelineSeries(bars, { ...meta, prevClose }, {
+      isToday: through === clock.dateStr, nowMinute: getShanghaiTime(context.now).minutesOfDay }));
     result.bars = bars;
     // 只在参考前收与同口径日柱相符时提供前日线，未核验的除权边界不外推。
-    if (snapshot?.valid && context.forDate(context.last).eligible && through <= clock.dateStr) {
+    if (referenceReady && snapshot?.valid && context.forDate(context.last).eligible && !result.cached) {
       const rawBars = snapshot.raw.filter(b => b.date <= through);
       const replay = prepareDailyReplay({ rawBars, adjustedBars: snapshot.adjusted, kind: sym.kind, holidays,
         allowCorporateActions: sym.kind === 'stock', unverifiedBoundaryDates: snapshot.unverifiedBoundaryDates });
       const prior = replay.windowAt(rawBars.length - 1, 2).findLast(b => b.date < through);
-      if (prior && Math.abs(prior.close - meta.prevClose) < 0.0001) result.rBreaker = calcRBreaker(prior);
+      const expected = latestCompletedTradingDate(Date.parse(through + 'T09:00:00+08:00'), holidays);
+      if (prior?.date === expected && Math.abs(prior.close - prevClose) < 0.0001) result.rBreaker = calcRBreaker(prior);
     }
   } else if (date || timeframe === '1m') {
     result.bars = resampleMinuteBars(bars, timeframe);
@@ -105,12 +116,12 @@ export async function intradayChart(archive, params, signal) {
     const map = new Map();
     for (const d of result.archivedMinuteDates.filter(d => d <= through).slice(-60)) {
       const entry = d === through ? record : minutes.readDay(sym, d, context);
-      if (entry.meta.finalized || d === through) map.set(d, entry.bars);
+      if (entry?.meta.finalized || d === through) map.set(d, entry.bars);
     }
     // 盘中主库只到昨收。只有当日上游前收或核验报价与昨收同口径，才接上已复原的历史。
     const previous = snapshot?.raw.at(-1);
     const liveTail = through > context.last && previous?.date === context.last &&
-      map.has(context.last) && meta.prevClose === previous.close && meta.referenceObserved;
+      map.has(context.last) && prevClose === previous.close && meta.referenceObserved;
     if (liveTail) map.delete(through);
     const adjusted = adjustMultiDayMinuteBars(map, snapshot && { ...snapshot, holidays }, sym.kind);
     if (liveTail) adjusted.bars = adjusted.bars.concat(bars);

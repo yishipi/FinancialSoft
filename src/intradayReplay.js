@@ -111,6 +111,11 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
   for (const minute of SLOTS) {
     if (minute > throughMinute) break;
     const bar = byTime.get(minute);
+    const traded = bar && !bar.forming && bar.volumeLots > 0;
+    // 无成交收盘柱不能独立证明封板。须先有实际成交触板，后续槽持续封死且没有缺口。
+    const sealed = bar && !bar.forming && (bar.low >= inputs.limits.limitUp ? 't_buy'
+      : bar.high <= inputs.limits.limitDown ? 't_sell' : null);
+    state.sealed = traded || state.sealed === sealed ? sealed : null;
     if (pending?.due === minute) {
       const order = pending;
       pending = null;
@@ -120,7 +125,7 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
         blocked.push({ minute, action: order.action, reason: fill.blocked, leg: entry ? 'exit' : 'entry' });
         if (!entry) entryBlocked++;
         else if (minute === 900) {
-          const locked = fill.blocked === 'limit';
+          const locked = fill.blocked === 'limit' || (fill.blocked === 'no_trade' && state.sealed === order.action);
           const mark = bar?.close;
           pairs.push({ ...entry, exitSignalMinute: order.signalMinute, exitMinute: null, exitPrice: null,
             netSpreadPct: null, netYuan: null, win: locked ? false : null,
@@ -145,7 +150,6 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
       }
     }
 
-    const traded = bar && !bar.forming && bar.volumeLots > 0;
     if (traded) {
       if (minute === 571) state.open = bar.open;
       state.volume += bar.volumeLots;
@@ -166,7 +170,7 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
     } else if (traded && rb && conditions.amplitude && minute <= 870 &&
                minute >= cooldownUntil && (sameDay || remaining >= shares)) {
       const suggestion = candidate(state, bar, inputs, conditions);
-      if (!suggestion) continue;
+      if (!suggestion || (suggestion.action === 't_sell' && remaining < shares)) continue;
       const estimateAtSignal = estimate(inputs, suggestion.action, bar.close, 'simulation');
       if (!estimateAtSignal.breakevenReachable || !estimateAtSignal.targetReachable) skippedUnreachableCost++;
       else submit(minute, suggestion);

@@ -45,7 +45,8 @@ export class MarketScanner {
 
   /** 按连续命中预占一次日预算，部分成功只允许原事件的失败渠道补发。 */
   async notifyIntraday(signal, { suppressPerSignalAlert = false, wave, observedEvent } = {}) {
-    if (wave?.delivered.length && observedEvent) {
+    const aligned = observedEvent?.action === 't_sell' ? ['sell','strong_sell'] : ['buy','strong_buy'];
+    if (wave?.delivered.length && observedEvent && aligned.includes(signal?.action)) {
       this.#archive(db => db.markDelivery(observedEvent.archiveId, true));
       observedEvent.sent = true;
       observedEvent.retry = [];
@@ -192,7 +193,8 @@ export class MarketScanner {
       }
       const count = episode?.hitSeq ?? (event?.count ?? 0) + 1;
       observed = { watchId: item.id, positionOpenedAt: item.positionOpenedAt, revision: item.decisionRevision,
-        quoteDate, action, triggerPrice: signal.price, quoteObservedAt, detectedAt: now, reason: status.reason,
+        quoteDate, action, triggerPrice: episode?.price ?? signal.price, quoteObservedAt: episode?.quoteObservedAt ?? quoteObservedAt,
+        detectedAt: episode?.createdAt ? Date.parse(episode.createdAt) : now, reason: episode?.reason ?? status.reason,
         active: true, count, archiveId: episode?.id, sent: Boolean(episode?.pushed || episode?.waveCovered), sending: false, retry: [] };
       this.#intradayEvents.set(key, observed);
     }

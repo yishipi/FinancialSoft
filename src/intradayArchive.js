@@ -2,7 +2,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isTradableSymbol } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate } from './tradingClock.js';
 import { IntradaySources } from './market/intradaySources.js';
-import { inspectMinuteDay, IntradayStore, minuteContext } from './intradayStore.js';
+import { inspectMinuteDay, IntradayStore, minuteContext, minuteCoverage } from './intradayStore.js';
+
+const proofWindow = (ctx, dates) => JSON.stringify(dates.map(date => ctx.forDate(date).fingerprint));
 
 /** 15:05 至 15:11 暂不请求当日分钟，盘前及休市日可补上一次收盘。 */
 export function archiveDates(now, holidays) {
@@ -51,7 +53,13 @@ export class IntradayArchive {
     return this.sources.collect(sym, { dates, holidays: this.holidays(context.now), signal, mode, refresh,
       accept(day, date) {
         const meta = inspectMinuteDay(sym, date, day, context);
-        if (date > context.last || meta.finalized || ['proof_pending', 'daily_pending'].includes(meta.reason)) return true;
+        if (date > context.last) {
+          const { complete, last, count } = minuteCoverage(date, day.bars, context.now);
+          if (complete && !meta.sampledOhlc && (!meta.limitsEstimated || sym.kind === 'index')) return true;
+          // 尾部时效优先，其次是实际覆盖，最后优先采用非抽样源。
+          return last * 1000 + count * 2 + (meta.sampledOhlc ? 1 : 2);
+        }
+        if (meta.finalized || ['proof_pending', 'daily_pending'].includes(meta.reason)) return true;
         if (meta.reason === 'daily_mismatch') return false;
         return meta.barCount + (meta.sampledOhlc ? 0 : 240);
       }
@@ -63,19 +71,18 @@ export class IntradayArchive {
     const item = this.store.findWatchBySecid(sym.secid);
     if (!item || !tracked(item)) return;
     const ctx = this.context(sym);
+    const attempt = this.#attempts.get(sym.tencentCode);
+    if (attempt && attempt.proof !== proofWindow(ctx, attempt.dates)) this.#attempts.delete(sym.tencentCode);
     const old = this.minutes.readDay(sym, ctx.last, ctx);
-    if (!old || old.meta.finalized || !ctx.forDate(ctx.last).eligible) return;
+    if (!old?.bars.length || old.meta.finalized || !ctx.forDate(ctx.last).eligible) return;
     const day = { ...old.meta, bars: old.bars };
     if (inspectMinuteDay(sym, ctx.last, day, ctx).finalized) {
       this.minutes.saveDayBars(sym, ctx.last, day, ctx);
-    } else if (old.meta.reason === 'daily_changed') {
-      this.#attempts.delete(sym.tencentCode);
     }
   }
 
   /** 整批请求只产生按日独立的证明，不将最新收盘日的供应商名单复制到往日。 */
-  async archiveSymbol(sym, dates, signal) {
-    const before = this.context(sym);
+  async archiveSymbol(sym, dates, signal, before = this.context(sym)) {
     const previous = new Map(dates.map(date => [date, this.minutes.readDay(sym, date, before)]));
     const pending = dates.filter(date => !previous.get(date)?.meta.finalized);
     if (!pending.length) return true;
@@ -83,7 +90,7 @@ export class IntradayArchive {
     const candidates = new Map();
     for (const date of pending) {
       const old = previous.get(date);
-      if (!old) continue;
+      if (!old?.bars.length) continue;
       const day = { ...old.meta, bars: old.bars };
       const meta = inspectMinuteDay(sym, date, day, before);
       if (meta.finalized || meta.reason === 'proof_pending') candidates.set(date, day);
@@ -129,15 +136,22 @@ export class IntradayArchive {
       this.#attempts.clear();
       this.minutes.pruneUnwatched(new Set(watchlist.map(item => item.tencentCode)), 60, clock.dateStr);
     }
-    const due = watchlist.filter(item => tracked(item) && (this.#attempts.get(item.tencentCode) ?? 0) <= now);
+    const due = watchlist.filter(item => tracked(item) && (this.#attempts.get(item.tencentCode)?.next ?? 0) <= now);
     if (!due.length) return;
     this.lastError = '';
     for (const [i, item] of due.entries()) {
       if (i) await sleep(200, undefined, { signal });
       if (this.busy() || signal.aborted) return;
-      let complete = false;
+      let complete = false, proof;
       try {
-        complete = await this.archiveSymbol(item, dates, signal);
+        const before = this.context(item);
+        proof = proofWindow(before, dates);
+        complete = await this.archiveSymbol(item, dates, signal, before);
+        // 在途期间换了日线证据，本次失败不占用新证据的重试次数。
+        if (!complete && proof !== proofWindow(this.context(item), dates)) {
+          this.#attempts.delete(item.tencentCode);
+          continue;
+        }
       } catch (error) {
         signal.throwIfAborted();
         this.lastError = error.message;
@@ -145,7 +159,7 @@ export class IntradayArchive {
       signal.throwIfAborted();
       // 供应商历史缺字段时重复请求也无法补齐，每个交易日窗口最多再试一次。
       const done = complete || this.#attempts.has(item.tencentCode);
-      this.#attempts.set(item.tencentCode, done ? Infinity : this.now() + 15 * 60000);
+      this.#attempts.set(item.tencentCode, { dates, proof, next: done ? Infinity : this.now() + 15 * 60000 });
     }
   }
 

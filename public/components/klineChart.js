@@ -392,7 +392,7 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       const price = timeline ? `价 ${fmt(b.close)}  均 ${fmt(b.vwap)}` :
         `开 ${fmt(b.open)}  高 ${fmt(b.high)}  低 ${fmt(b.low)}  收 ${fmt(b.close)}`;
       readout.textContent = `${label}  ${price}  量 ${b.volumeLots?.toLocaleString('zh-CN') ?? '—'} 手` +
-        (b.missingMinutes ? ' · 缺 ' + b.missingMinutes + ' 分钟' : '') +
+        (b.forming ? ' · 形成中' : b.missingMinutes ? ' · 缺 ' + b.missingMinutes + ' 分钟' : '') +
         (daily && dates.has(b.time) ? ' · 已归档，点击查看分时' : '');
     }
     chart.subscribeCrosshairMove(p => show(daily ? dateLabel(p.time) : p.time));

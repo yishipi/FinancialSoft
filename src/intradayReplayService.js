@@ -62,6 +62,7 @@ function replayDay({ minutes, sym, ctx, options, windows }, date) {
   const day = minutes.readDay(sym, date, ctx);
   if (!day) return { skippedReason: '无分钟归档' };
   const { meta, bars } = day;
+  if (meta.reason === 'minute_changed') return { skippedReason: '分钟版本与归档不符' };
   if (meta.sampledOhlc || bars.length !== SLOTS.length || bars.some((b,i) => b.minute !== SLOTS[i] || b.forming))
     return { skippedReason: '分钟缺柱、未收柱或仅有抽样价格' };
   if (!meta.finalized) return { skippedReason: '日线双源证明或分钟对账未通过' };

@@ -11,6 +11,7 @@ import { IntradayArchive } from '../src/intradayArchive.js';
 import { replayMinutes, summarizeReplay } from '../src/intradayReplay.js';
 import { intradayReplayQuery } from '../src/intradayReplayService.js';
 import { latestCompletedTradingDate } from '../src/tradingClock.js';
+import { IntradayStore } from '../src/intradayStore.js';
 
 const date = '2026-12-17';
 const at = time => Date.parse(date + 'T' + time + ':00+08:00');
@@ -37,6 +38,25 @@ const sell = { 571:high, 572:candle(10.1) };
 const buy = { 571:{ high:10.1, low:9.55, close:9.9 }, 572:candle(9.9) };
 const win = { ...sell, 573:candle(9.8), 574:candle(9.8) };
 const query = { code, date, shares:'100' };
+
+test('OCR 已有事件库升级后延续首次命中，旧记录按上海分钟恢复', async t => {
+  const root = await mkdtemp(join(tmpdir(),'finsoft-episode-'));
+  const path = join(root,'intraday.sqlite');
+  let db = new IntradayStore(path);
+  t.after(async () => { db.close(); await rm(root,{recursive:true,force:true}); });
+  const item = { ...stock,id:'test',positionOpenedAt:date,decisionRevision:1 };
+  const status = {status:'eligible',action:'t_sell',effectivePolicy:'core_t0'};
+  const signal = {price:10,levels:{quoteDate:date,quoteObservedAt:at('10:00') + 32000}};
+  const event = db.observeEvent(item,signal,status,'sandbox',at('10:01'));
+  db.markDelivery(event.id,false);
+  db.db.exec('ALTER TABLE intraday_t0_events DROP COLUMN quoteObservedAt');
+  db.close();
+  db = new IntradayStore(path);
+  const restored = db.observeEvent(item,signal,status,'sandbox',at('10:05'));
+  assert.equal(restored.id,event.id);
+  assert.equal(restored.quoteObservedAt,at('10:00'));
+  assert.equal(restored.pushed,1);
+});
 
 test('因果回放 · 全日 240 个前缀的委托、成交、阻断与结算一致，未来分钟不改写此前决策', () => {
   const rows = series({ ...win, 645:high, 646:candle(10.1), 647:candle(10.4), 648:candle(11), 649:candle(10.3) });
@@ -91,6 +111,9 @@ test('配对库存 · 成交才扣昨仓，60 分钟冷却，T+0 ETF 复用，�
   assert.equal(replayMinutes(inputs,rows).pairs.length,1);
   for (const config of [{ ...inputs,baseShares:200 },{ ...inputs,symbol:normalizeSymbol('518880') }])
     assert.deepEqual(replayMinutes(config,rows).pairs.map(t => t.signalMinute),[571,634]);
+  const etf = { ...inputs,symbol:normalizeSymbol('518880'),shares:200,baseShares:100 };
+  assert.equal(replayMinutes(etf,rows).orders.length,0);
+  assert.equal(replayMinutes(etf,series({ ...buy,573:candle(10.2),574:candle(10.2) })).pairs.length,1);
   const locked = replayMinutes(inputs,series({ 571:high,572:candle(9) }));
   assert.equal(locked.remainingYesterdayShares,100);
   assert.equal(locked.entryBlocked,1);
@@ -110,6 +133,14 @@ test('尾盘 · 没有 14:56 时仅用真实收盘竞价，连续封板失败、
   assert.equal(locked.pairs[0].exitPrice,null);
   assert.ok(locked.pairs[0].markedYuan < 0);
   assert.equal(missing.pairs[0].netYuan,null);
+  const sealed = Object.fromEntries(SLOTS.filter(m => m >= 894).map(m =>
+    [m,{ ...candle(11), volumeLots:m === 894 ? 100 : 0 }]));
+  const stopped = replayMinutes(inputs,series({ ...sell,...sealed })).pairs[0];
+  assert.equal(stopped.exitType,'limit_locked_fail');
+  assert.equal(stopped.exitPrice,null);
+  assert.equal(stopped.netYuan,null);
+  assert.equal(replayMinutes(inputs,series({ ...sell,...sealed,900:{volumeLots:0} })).pairs[0].exitType,'unresolved');
+  assert.equal(replay({900:{...candle(11),volumeLots:0}}).pairs[0].exitType,'unresolved');
   const summary = summarizeReplay([...locked.pairs,...missing.pairs,...replayMinutes(inputs,series(win)).pairs]);
   assert.deepEqual([summary.pairCount,summary.unresolvedCount,summary.limitLockedCount,summary.winRatePct],[1,1,1,50]);
 });
@@ -147,6 +178,9 @@ test('回放缓存 · 参数、主库指纹、分钟修订、行情域变化均�
   assert.equal(intradayReplayQuery(a,{ ...query,targetSpreadPct:'20' }).pairs.length,0);
   assert.equal(daily().pairs.length,1);
   a.minutes.db.exec('UPDATE minute_bars SET volumeLots=999 WHERE minute=600');
+  const invalid = a.minutes.readDay(stock,date,a.context(stock));
+  assert.equal(invalid.meta.finalized,false);
+  assert.deepEqual(invalid.bars,[]);
   assert.match(daily().skippedReason,/版本/);
   a.minutes.db.exec('UPDATE minute_bars SET volumeLots=1000 WHERE minute=600');
   const changed = [...history,{ ...today,close:10.01 }];
@@ -255,17 +289,29 @@ test('实盘归档 · 异步回执、重启接续去重、撤回再触发及删�
   assert.ok(await sending);
   assert.equal(events()[0].pushed,1);
   app = await fixture.restart();
+  signal.price = 10.3;
+  Object.assign(signal.levels,{ quoteObservedAt:clock+600000, watchId:item.id, decisionRevision:item.decisionRevision });
   app.scanner.notifier.sendSignal = async () => { sent++; return {channels:['bark']}; };
   app.scanner.currentIntraday = () => eligible;
   assert.equal(await app.scanner.notifyIntraday(signal),false);
   assert.equal(sent,1);
   assert.equal(events().length,1);
+  const [first] = app.scanner.intradayEvents([item],{ [item.secid]:signal },clock+600000,[],{targetDataErrors:{}});
+  assert.equal(first.quoteObservedAt,clock);
+  assert.equal(first.triggerPrice,10.1);
+  assert.equal(first.changePct,1.98);
   app.scanner.currentIntraday = () => ({status:'wait'});
   await app.scanner.notifyIntraday(signal);
   app.scanner.currentIntraday = () => eligible;
   await app.scanner.notifyIntraday(signal);
   assert.deepEqual(events().map(e => e.hitSeq),[1,2]);
-  await app.scanner.notifyIntraday(signal,{ wave:{ delivered:['bark'] },observedEvent:{ archiveId:events()[1].id } });
+  const observedEvent = { action:'t_sell',archiveId:events()[1].id,sent:false };
+  const wave = { delivered:['bark'] };
+  await app.scanner.notifyIntraday({ ...signal,action:'buy' },{wave,observedEvent});
+  assert.equal(observedEvent.sent,false);
+  assert.equal(events()[1].waveCovered,0);
+  await app.scanner.notifyIntraday({ ...signal,action:'strong_sell' },{wave,observedEvent});
+  assert.equal(observedEvent.sent,true);
   assert.deepEqual(events().map(e => e.waveCovered),[0,1]);
   app.store.deleteWatchItem(item.id,item.decisionRevision);
   assert.equal(await app.scanner.notifyIntraday(signal),false);

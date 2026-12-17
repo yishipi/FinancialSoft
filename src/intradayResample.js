@@ -6,7 +6,7 @@ export const SLOTS = Object.freeze(Array.from({ length: 240 }, (_, i) => i < 120
 /** 只平画已确认的零成交槽。未知缺口不推测成交，也不再累计伪全天均价。 */
 export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = false } = {}) {
   const byMinute = new Map(bars.map(bar => [bar.minute, bar]));
-  const end = isToday ? Math.min(nowMinute, bars.at(-1)?.minute ?? 0) : 900;
+  const end = isToday ? nowMinute : 900;
   const timeline = [];
   let close = meta.prevClose ?? null;
   let sum = 0, volume = 0, complete = true;
@@ -51,6 +51,8 @@ export function resampleMinuteBars(bars, timeframe) {
     group.missingMinutes--;
     if (bar.forming) group.forming = true;
   }
+  // 当前五分钟等桶在最后一分钟收柱前只表示形成中的行情。
+  if (group && group.minute > bars.at(-1).minute) group.forming = true;
   return result;
 }
 

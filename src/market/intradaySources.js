@@ -87,6 +87,10 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
         day.set(571, { ...opening, minute: 571, forming: true });
       } else continue;
     }
+    // 午休时部分长周期接口提前给出午后第一桶，不能用它否决已收齐的上午时段。
+    if (date === clock.dateStr && clock.minutesOfDay >= 690 && clock.minutesOfDay < 780) {
+      day.delete(780 + width);
+    }
     const bars = [...day.values()].sort((a, b) => a.minute - b.minute);
     const end = bars.at(-1);
     if (!end) continue;
@@ -224,7 +228,8 @@ export class IntradaySources {
     const day = getShanghaiTime(this.now()).dateStr;
     const tol = priceTick(sym.kind) / 2 + 1e-8;
     for (const id of ['tencent', 'sina', 'eastmoney', 'sohu']) {
-      if (!supported(id, sym) || [...proof.values()].every(ids => ids.size >= 2)) continue;
+      // 日线适配器自己判断市场支持范围。腾讯北交所日线可用，分钟接口不可用。
+      if ([...proof.values()].every(ids => ids.size >= 2)) break;
       signal?.throwIfAborted();
       const source = dailySources.find(s => s.id === id);
       const rows = await source.bars(ctx, sym, { mode: 'raw', limit: 12, day }).catch(() => []);

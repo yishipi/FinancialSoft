@@ -129,6 +129,54 @@ test('盘中五分钟图按核验昨收衔接已归档日，除权前收有差�
 });
 
 const chrome = { skip: process.env.FINSOFT_BROWSER_TESTS !== '1' };
+
+test('OCR 今日快翻选完整备源，无前收证据不画旧刻度，拒写短窗标明滞后',async t => {
+  const { app, clock } = await fixture(t);
+  const raw = [{date:prior,open:10,close:10,high:10.1,low:9.9,volume:24000}];
+  app.store.publishMarketHistory(sym,{kind:sym.kind,raw,adjusted:raw,sources:['sina','sina'],priceRevision:1,
+    proofCalendar:'[]',finalizedVendors:['tencent','sina'],finalizedDate:prior,revisionDates:[]});
+  const get = await client(app);
+  const request = async () => (await get('code=688981&date='+day)).json();
+  let count = 60;
+  app.intraday.sources.get = async url => ({
+    ok:()=>true,dispose:async()=>{},
+    text:async()=> {
+      if (url.includes('trends2')) return JSON.stringify(trends(day,2));
+      if (!url.includes('sina')) return '{}';
+      return 'var _x=(' + JSON.stringify(trends(day,count).data.trends.map(row => ({
+        day:row.split(',')[0],open:5,close:5,high:5,low:5,volume:10000,amount:50000
+      }))) + ');';
+    }
+  });
+  const first = await request();
+  assert.equal(first.source,'sina');
+  assert.equal(first.bars.length,60);
+  assert.equal(first.prevClose,null);
+  assert.equal(first.rBreaker,undefined);
+  clock.now = at('11:30');
+  count = 20;
+  const late = await request();
+  assert.equal(late.bars.length,60);
+  assert.equal(late.cached,true);
+  assert.equal(late.behind,true);
+  assert.equal(late.timeline.at(-1).missing,true);
+  clock.now = at('13:20');
+  count = 140;
+  const fresh = await request();
+  assert.equal(fresh.bars.at(-1).minute,800);
+  assert.equal(fresh.cached,false);
+});
+
+test('OCR 盘前发出的最新图表请求跨开盘后须重选日期',async t => {
+  const { app, clock } = await fixture(t);
+  clock.now = at('09:29');
+  clock.suspend = () => {
+    clock.now = at('09:31');
+    return Response.json({ code:0,data:{[code]:{qfqday:[[prior,10,10,10.1,9.9,10000]]}} });
+  };
+  const get = await client(app);
+  assert.equal((await get('code=688981&timeframe=1d')).status,409);
+});
 async function openPage(t,app) {
   const { chromium } = await import('playwright-core');
   const browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless:true });

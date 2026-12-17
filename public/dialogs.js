@@ -127,7 +127,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       const sig = current?.enabled && raw?.quoteCurrent && !watchSignalPauseReason(current, raw, { scanner: health.scanner })
         ? currentWatchSignal(current, raw) : null;
       const holding = current?.positionStatus === 'holding' && !current.valuationBasisPending &&
-        !date && sig?.levels?.quoteDate === payload.date && payload.date === health?.serverDate && !payload.cached && timeframe !== '1d';
+        !date && sig?.levels?.quoteDate === payload.date && payload.date === health?.serverDate &&
+        payload.referenceReady && !payload.cached && !payload.historicalUpstreamOnly && !payload.bars.at(-1)?.forming &&
+        payload.reason !== 'daily_changed' && timeframe !== '1d';
       const lines = [];
       find('holding').parentElement.hidden = !holding;
       if (holding && find('holding').checked) {
@@ -166,6 +168,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       else if (data.finalized) notes.push('已核验');
       else notes.push(data.reason === 'daily_changed' ? '日线已变更 · 待复核' : '未定稿 · 仅供看图');
       if (data.cached) notes.push('上次采集 ' + fmtTime(data.capturedAt));
+      if (data.behind) notes.push('末段分钟缺失，行情滞后');
+      if (data.referenceReady === false) notes.push('前收待核验');
+      if (data.bars.at(-1)?.forming) notes.push('末柱形成中');
       if (data.sampledOhlc) notes.push('高低价为抽样值');
       if (data.vwapEstimated) notes.push('均价为估算');
       if (data.exRightTruncatedAt) notes.push('口径断点，已从 ' + data.exRightTruncatedAt + ' 截取');
@@ -201,7 +206,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       } finally {
         if (controller === request) {
           controller = null;
-          if (visible() && !date && timeframe !== '1d') timer = setTimeout(() => load(true), 20000);
+          const today = (view.health ?? state.data)?.serverDate;
+          if (visible() && (!date || (date === today && !payload?.finalized)) && timeframe !== '1d')
+            timer = setTimeout(() => load(true), 20000);
         }
       }
     }

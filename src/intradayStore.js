@@ -10,6 +10,19 @@ import { rawDailyLots } from './market/intradaySources.js';
 import { getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const minuteVersion = bars => digest(bars.map(b =>
+  [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]));
+
+/** 按上海已收分钟槽衡量覆盖。午休不增加应有根数，形成中的柱不抵扣缺口。 */
+export function minuteCoverage(date, bars, now) {
+  const clock = getShanghaiTime(now);
+  const end = date === clock.dateStr ? clock.minutesOfDay : 900;
+  const expected = SLOTS.filter(m => m <= end);
+  const closed = bars.filter(b => !b.forming && b.minute <= end);
+  const last = closed.at(-1)?.minute ?? 0;
+  return { last, count: closed.length, complete: closed.length === expected.length,
+    behind: last < (expected.at(-1) ?? 0) };
+}
 
 /** 固定一次读写的主库视图。逐日证明绑定同一原价日柱、前收、日历和数据域。 */
 export function minuteContext(store, sym, now, holidays) {
@@ -78,8 +91,7 @@ export function inspectMinuteDay(sym, date, day, context, proof = []) {
     verifiedDailyHigh: bar?.high, verifiedDailyLow: bar?.low, verifiedDailyVolumeLots: volume,
     verifiedSourceDomain: context.domain, fingerprint, vendors: ids, prevClose: prevClose ?? null,
     referenceObserved: Boolean(quote?.prevClose > 0 || (day.referenceObserved ?? (day.prevClose > 0))),
-    limitUp, limitDown, limitsEstimated: outside || !limited, minuteVersion: digest(bars.map(b =>
-      [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]))
+    limitUp, limitDown, limitsEstimated: outside || !limited, minuteVersion: minuteVersion(bars)
   };
 }
 
@@ -108,7 +120,7 @@ export class IntradayStore {
           hitSeq INTEGER NOT NULL, action TEXT NOT NULL, triggerSource TEXT, price REAL NOT NULL, policy TEXT NOT NULL,
           reason TEXT NOT NULL, riskConflict INTEGER NOT NULL, alignedWithWave INTEGER NOT NULL,
           positionOpenedAt TEXT NOT NULL, pushed INTEGER NOT NULL DEFAULT 0, waveCovered INTEGER NOT NULL DEFAULT 0,
-          createdAt TEXT NOT NULL, endedAt TEXT, UNIQUE(symbol,watchId,positionOpenedAt,tradeDate,action,hitSeq)
+          createdAt TEXT NOT NULL, endedAt TEXT, quoteObservedAt INTEGER, UNIQUE(symbol,watchId,positionOpenedAt,tradeDate,action,hitSeq)
         );
         CREATE INDEX IF NOT EXISTS idx_t0_events_sym_date ON intraday_t0_events(symbol,tradeDate);
         CREATE INDEX IF NOT EXISTS idx_t0_active ON intraday_t0_events(watchId) WHERE endedAt IS NULL;
@@ -120,6 +132,9 @@ export class IntradayStore {
           symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, cacheKey TEXT NOT NULL, resultJson TEXT NOT NULL,
           createdAt TEXT NOT NULL, PRIMARY KEY(symbol,tradeDate,cacheKey)
         );`);
+      if (!this.db.prepare('PRAGMA table_info(intraday_t0_events)').all().some(c => c.name === 'quoteObservedAt')) {
+        this.db.exec('ALTER TABLE intraday_t0_events ADD COLUMN quoteObservedAt INTEGER');
+      }
     } catch (error) {
       this.close();
       throw error;
@@ -151,19 +166,22 @@ export class IntradayStore {
     const at = item.positionOpenedAt;
     if (!at || !['t_sell','t_buy'].includes(action)) return this.endEvents(item.id, now);
     const key = [symbol, item.id, at, quoteDate, action];
-    const latest = this.db.prepare(`SELECT id,hitSeq,pushed,waveCovered,endedAt FROM intraday_t0_events
+    const latest = this.db.prepare(`SELECT id,hitSeq,pushed,waveCovered,endedAt,price,minute,createdAt,quoteObservedAt,reason FROM intraday_t0_events
       WHERE symbol=? AND watchId=? AND positionOpenedAt=? AND tradeDate=? AND action=? ORDER BY hitSeq DESC LIMIT 1`).get(...key);
     const identity = seq => digest([...key, domain, item.decisionRevision, status.effectivePolicy, seq]);
-    if (latest && !latest.endedAt && latest.id === identity(latest.hitSeq)) return latest;
+    if (latest && !latest.endedAt && latest.id === identity(latest.hitSeq)) {
+      latest.quoteObservedAt ??= Date.parse(quoteDate + 'T00:00:00+08:00') + latest.minute * 60000;
+      return latest;
+    }
     const seq = (latest?.hitSeq ?? 0) + 1;
     const id = identity(seq);
     this.#write(() => {
       this.endEvents(item.id, now);
       this.db.prepare(`INSERT INTO intraday_t0_events
-        (id,symbol,watchId,tradeDate,minute,hitSeq,action,triggerSource,price,policy,reason,riskConflict,alignedWithWave,positionOpenedAt,createdAt)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,symbol,item.id,quoteDate,getShanghaiTime(quoteObservedAt).minutesOfDay,
+        (id,symbol,watchId,tradeDate,minute,hitSeq,action,triggerSource,price,policy,reason,riskConflict,alignedWithWave,positionOpenedAt,createdAt,quoteObservedAt)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,symbol,item.id,quoteDate,getShanghaiTime(quoteObservedAt).minutesOfDay,
           seq,action,status.triggerSource ?? null,signal.price,status.effectivePolicy,status.reason ?? '',+!!status.riskConflict,
-          +!!status.alignedWithWave,at,stamp);
+          +!!status.alignedWithWave,at,stamp,quoteObservedAt);
     });
     return { id, hitSeq: seq };
   }
@@ -223,7 +241,11 @@ export class IntradayStore {
     const meta = { ...columns, ...JSON.parse(evidence) };
     for (const k of ['hasAmount', 'sampledOhlc', 'limitsEstimated', 'finalized']) meta[k] = Boolean(meta[k]);
     const bars = this.db.prepare('SELECT * FROM minute_bars WHERE symbol=? AND tradeDate=? ORDER BY minute').all(key, date);
+    if (!bars.length) return null;
     if (meta.forming) bars.at(-1).forming = true;
+    if (meta.minuteVersion !== minuteVersion(bars)) {
+      return { meta: { ...meta, vendors: [], finalized: false, reason: 'minute_changed' }, bars: [] };
+    }
     const input = context.forDate(date);
     if (!input.fingerprint || input.fingerprint !== meta.fingerprint || meta.verifiedSourceDomain !== context.domain ||
         (meta.finalized && new Set(meta.vendors).size < 2)) {
@@ -243,7 +265,7 @@ export class IntradayStore {
     const key = sym.tencentCode;
     const old = this.readDay(sym, date, context);
     const meta = inspectMinuteDay(sym, date, day, context, proof);
-    if (old) {
+    if (old?.bars.length) {
       const { meta: prev } = old;
       if (prev.finalized || capturedAt < prev.capturedAt || (!meta.finalized && prev.reason === 'daily_changed')) return false;
       if (!meta.finalized && (prev.lastMinute > meta.lastMinute || prev.barCount > bars.length ||
