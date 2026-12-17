@@ -2311,7 +2311,7 @@ test('只有第 9 套风格基准的长窗不足时，普通策略仍可按完�
     assert.equal(result.styleBenchmark.archiveLimited, true);
     assert.equal(result.verificationRequired, false);
     assert.equal(result.canBind, true);
-    assert.equal(result.results.filter(row => row.bindingToken).length, 2);
+    assert.equal(result.results.filter(row => row.bindingToken).length, 3);
     assert.doesNotMatch(result.accountingWarning, /本次只回测已核验的近窗/);
     const atr = result.results.find(row => row.strategyId === 'atr_vol_trend');
     assert.equal(atr.bindingToken, undefined);
@@ -2426,7 +2426,7 @@ test('回测交付前风格基准换版时只撤下第 9 套的排名和绑定',
     assert.equal(atr.inSampleRankScore, null);
     assert.match(atr.inSampleUnavailableReason, /风格基准日 K 已更新/);
     assert.equal(atr.bindingToken, undefined);
-    assert.equal(updated.results.filter(strategy => strategy.bindingToken).length, 2);
+    assert.equal(updated.results.filter(strategy => strategy.bindingToken).length, 3);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

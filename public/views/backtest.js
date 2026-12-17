@@ -33,7 +33,8 @@ export function invalidateAtrBacktest(data) {
 export const DAILY_STRATEGY_IDS = [
   'atr_vol_trend',
   'vp_mean_reversion',
-  'asymmetric_reentry'
+  'asymmetric_reentry',
+  'boll_top_bottom_v2'
 ];
 
 /** 保存回测草稿，空白证券代码和成本字段在重绘时保持原值。 */

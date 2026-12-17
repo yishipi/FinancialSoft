@@ -309,9 +309,10 @@ test('矩阵所有排名标准至少需要两套合格策略，平盘无基准�
   const bars = syntheticDailyBars(110).map(({ date, volume }) => ({ date, open: 10, close: 10, high: 10, low: 10, volume }));
   const actual = compareAllStrategies({ bars, symbol: { code: '600000', kind: 'stock' } });
   const first = actual.results.find(row => row.strategyId === 'asymmetric_reentry');
+  const bollV2 = actual.results.find(row => row.strategyId === 'boll_top_bottom_v2');
   assert.equal(actual.historyCoverage.canCompare, true);
   assert.equal(actual.bestStrategyId, null);
-  assert.deepEqual(actual.results.filter(row => !row.comparisonUnavailableReason), [first]);
+  assert.deepEqual(actual.results.filter(row => !row.comparisonUnavailableReason), [first, bollV2]);
 
   for (const [mode, metric] of [['best', 'inSampleRankScore'], ['totalReturnPct', 'totalReturnPct'],
     ['excessReturnPct', 'excessReturnPct'], ['oosReturnPct', 'oosReturnPct'], ['minDrawdown', 'maxDrawdownPct']]) {

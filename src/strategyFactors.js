@@ -1,10 +1,12 @@
-import { calcATR, calcBollinger, calcRSI, sma } from './indicators.js';
+import { calcATR, calcBollinger, calcRSI, macdSeries, sma } from './indicators.js';
 import { calcKalmanTrend, calcRSRS, detectMarketRegimeHMM } from './shortTermMath.js';
 
 const hasPositiveVolume = bar => Number.isFinite(bar?.volume) && bar.volume > 0;
 const hasKnownVolume = bar => Number.isFinite(bar?.volume) && bar.volume >= 0;
 export const VOLUME_PRICE_STRATEGIES = new Set(['vp_mean_reversion']);
 export const ATR_STYLE_STRATEGIES = new Set(['atr_vol_trend']);
+export const FIXED_HARD_STOP_STRATEGIES = new Set(['boll_top_bottom_v2']);
+export const BOLL_V2_HARD_STOP_PCT = 0.065;
 
 function mean(values) {
   return values.length ? values.reduce((acc, v) => acc + v, 0) / values.length : null;
@@ -225,6 +227,88 @@ export function calcStyleMarketGate(styleBars = [], shBars = [], targetBars = []
   return { ...gate, shSystemicCrash: false };
 }
 
+/**
+ * 计算通达信「布林顶底 2.0」因子：
+ * - MID=MA(C,20), TMP=STD(C,20)（样本标准差分母 N-1=19）, TOP/BOTTOM=MID±2*TMP, BOLLB=(C-BOTTOM)/(TOP-BOTTOM)
+ * - MACD(12,26,9): MACD_UP = MACD > REF(MACD,1) && DIF > DEA
+ * - OBV: VA=IF(C>REF(C,1),V,-V), OBV=SUM(IF(C=REF(C,1),0,VA),0), MAOBV=MA(OBV,30), OBV_UP=OBV>MAOBV
+ * - BUY1=CROSS(BOLLB,0)&&MACD_UP, BUY2=CROSS(BOLLB,0.5)&&OBV_UP&&MACD_UP
+ * - SELL1=CROSS(1,BOLLB), SELL2=CROSS(0.5,BOLLB)
+ */
+export function calcBollTopBottomV2(subBars = []) {
+  const n = subBars.length;
+  if (n < 35) return { ready: false, obvReady: false };
+  const closes = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const close = subBars[i]?.close;
+    if (!(Number.isFinite(close) && close > 0)) return { ready: false, obvReady: false };
+    closes[i] = close;
+  }
+
+  const sampleBollAt = endIdx => {
+    if (endIdx < 19) return null;
+    const start = endIdx - 19;
+    const base = closes[start];
+    let offsetSum = 0;
+    for (let i = start; i <= endIdx; i++) offsetSum += closes[i] - base;
+    const meanOffset = offsetSum / 20;
+    const mid = base + meanOffset;
+    let sqSum = 0;
+    for (let i = start; i <= endIdx; i++) {
+      const diff = (closes[i] - base) - meanOffset;
+      sqSum += diff * diff;
+    }
+    const tmp = Math.sqrt(Math.max(0, sqSum / 19));
+    const span = 4 * tmp;
+    if (!(span > Number.EPSILON * Math.abs(mid))) return null;
+    const bottom = mid - 2 * tmp;
+    return { mid, top: mid + 2 * tmp, bottom, bollB: (closes[endIdx] - bottom) / span };
+  };
+
+  const currBoll = sampleBollAt(n - 1);
+  const prevBoll = sampleBollAt(n - 2);
+  const obvReady = n >= 31 && subBars.slice(n - 30).every(hasKnownVolume);
+  if (!currBoll || !prevBoll) return { ready: false, obvReady };
+
+  const { dif, dea, hist } = macdSeries(closes, 12, 26, 9);
+  const last = n - 1;
+  const prev = n - 2;
+  const macdUp = hist[last] > hist[prev] && dif[last] > dea[last];
+
+  let obvUp = false;
+  if (obvReady && hasPositiveVolume(subBars[last])) {
+    const obv = new Array(n);
+    obv[0] = 0;
+    for (let i = 1; i < n; i++) {
+      const vol = hasKnownVolume(subBars[i]) ? subBars[i].volume : 0;
+      let delta = 0;
+      if (closes[i] > closes[i - 1]) delta = vol;
+      else if (closes[i] < closes[i - 1]) delta = -vol;
+      obv[i] = obv[i - 1] + delta;
+    }
+    let obvSum = 0;
+    for (let i = n - 30; i < n; i++) obvSum += obv[i];
+    obvUp = obv[last] > obvSum / 30;
+  }
+
+  const crossAbove = (p, c, level) => p <= level && c > level;
+  const crossBelow = (p, c, level) => p >= level && c < level;
+
+  return {
+    ready: true,
+    obvReady,
+    bollB: +currBoll.bollB.toFixed(3),
+    prevBollB: +prevBoll.bollB.toFixed(3),
+    macd: +hist[last].toFixed(4),
+    macdUp,
+    obvUp,
+    buy1: crossAbove(prevBoll.bollB, currBoll.bollB, 0) && macdUp,
+    buy2: crossAbove(prevBoll.bollB, currBoll.bollB, 0.5) && obvUp && macdUp,
+    sell1: crossBelow(prevBoll.bollB, currBoll.bollB, 1),
+    sell2: crossBelow(prevBoll.bollB, currBoll.bollB, 0.5)
+  };
+}
+
 /** 实盘绑定和历史回放共享同一窗口及指标输入。 */
 export function prepareDailyStrategyFactors(history, marketDailyBars = [], styleMarketBars = null) {
   const subBars = history.slice(-120);
@@ -236,6 +320,7 @@ export function prepareDailyStrategyFactors(history, marketDailyBars = [], style
     boll: calcBollinger(subCloses, 20, 2), rsi6: calcRSI(subCloses, 6), atr: calcATR(subBars, 14),
     rsrs: calcRSRS(subBars, 18, 60),
     vp: calcVolumePriceFactors(subBars),
+    bollV2: calcBollTopBottomV2(subBars),
     styleVp: Array.isArray(styleMarketBars) ? calcVolumePriceFactors(subBars, { strict: true }) : null,
     marketGate: calcMarketVolumePriceRegime(marketDailyBars, subBars),
     realizedVol20: calcRealizedVol20(subBars),

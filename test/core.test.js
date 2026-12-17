@@ -505,10 +505,11 @@ test('local historical backtester enforces T+1 and fees across the three support
 
   const comp = compareAllStrategies({ bars, symbol: { code: '600519', kind: 'stock' }, name: '测试标的',
     historyEvidence: { marketDailyBars: bars, styleMarketDailyBars: bars } });
-  assert.equal(comp.results.length, 3);
+  assert.equal(comp.results.length, 4);
   assert.ok(comp.results.some(r => r.strategyId === 'vp_mean_reversion'));
   assert.ok(comp.results.some(r => r.strategyId === 'asymmetric_reentry'));
   assert.ok(comp.results.some(r => r.strategyId === 'atr_vol_trend'));
+  assert.ok(comp.results.some(r => r.strategyId === 'boll_top_bottom_v2'));
   assert.ok(comp.bestStrategyId && comp.diagnosis.length > 10);
 });
 

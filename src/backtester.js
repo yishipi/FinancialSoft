@@ -10,7 +10,7 @@ import {
   detectMarketRegimeHMM
 } from './shortTermMath.js';
 
-import { ATR_STYLE_STRATEGIES, calcVolumePriceFactors, prepareDailyStrategyFactors, VOLUME_PRICE_STRATEGIES } from './strategyFactors.js';
+import { ATR_STYLE_STRATEGIES, calcBollTopBottomV2, calcVolumePriceFactors, FIXED_HARD_STOP_STRATEGIES, prepareDailyStrategyFactors, VOLUME_PRICE_STRATEGIES } from './strategyFactors.js';
 import { affordableBuyShares, DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION, DEFAULT_SLIPPAGE_RATE, halfSaleShares, saleFee, settleSale, stampDutyRateFor, tradeFee } from './tradingCosts.js';
 
 export const BACKTEST_WARMUP = 60;
@@ -19,7 +19,8 @@ export const MIN_BACKTEST_BARS = 75;
 export const BACKTEST_STRATEGIES = [
   { id: 'atr_vol_trend', name: 'ATR 波动率定仓 + 吊灯止盈', description: '按风格基准大盘闸门（叠加沪指系统性暴跌兜底）与 20 日实现波动率动态定仓，入场后以精准含费成本保护线与单调吊灯追踪止盈护航' },
   { id: 'vp_mean_reversion', name: '量价确认均值回归', description: '在大盘非放量破位前提下，仅于布林/RSI 超卖叠加地量缩量企稳、放量探底长下影或 OBV 底背离时低吸，并配 7 日时间止损防下跌中继接飞刀' },
-  { id: 'asymmetric_reentry', name: '宽卖严买 + 卖后回接 V3', description: '针对 A 股高波动设计：震荡冲高果断落袋、趋势态先减半防卖飞，卖后自动盯「折价企稳低吸」与「右侧突破纠错」双路径接回' }
+  { id: 'asymmetric_reentry', name: '宽卖严买 + 卖后回接 V3', description: '针对 A 股高波动设计：震荡冲高果断落袋、趋势态先减半防卖飞，卖后自动盯「折价企稳低吸」与「右侧突破纠错」双路径接回' },
+  { id: 'boll_top_bottom_v2', name: '布林顶底 2.0', description: '通达信布林顶底 2.0：下轨回升配 MACD 走强（BUY1）或突破中轨配 OBV/MACD 共振（BUY2）买入，上轨回落（SELL1）或跌破中轨（SELL2）卖出，叠加 -6.5% 兜底硬止损' }
 ];
 export const BACKTEST_BOUND_IDS = new Set(BACKTEST_STRATEGIES.map(strategy => strategy.id));
 export const ORIGINAL_BACKTEST_IDS = new Set(BACKTEST_STRATEGIES.filter(s => !ATR_STYLE_STRATEGIES.has(s.id)).map(s => s.id));
@@ -45,6 +46,7 @@ export function runBacktest({
   const stampDutyRate = stampDutyRateFor(symbol.kind);
   const fractional = symbol.kind === 'index';
   const isAtrStyle = ATR_STYLE_STRATEGIES.has(strategyId);
+  const isFixedHardStop = FIXED_HARD_STOP_STRATEGIES.has(strategyId);
   const tickSize = priceTick(symbol.kind);
   const baseSizingNote = fractional ? '指数标的按净值比例模拟（免征印花税）' : '按各笔成交价和含费现金计算可买数量，资金不足时跳过该笔委托';
   const sizingNote = corporateActionCount > 0
@@ -280,6 +282,19 @@ export function runBacktest({
             dayTrace.stage = chandelierStage;
           }
         }
+      } else if (isFixedHardStop) {
+        const avgCost = entryCost / shares;
+        if (stopTrack) {
+          const hardStop = avgCost * (1 - stopLossPct);
+          stopTrack.push({ time: bar.date, value: toDisplay(i, hardStop), rawValue: +hardStop.toFixed(3), stage: 'stop' });
+        }
+        if (unrealized <= -stopLossPct) {
+          pending = upgradeExitOrder(pending, {
+            side: 'sell',
+            reason: `触发 -${(stopLossPct * 100).toFixed(1)}% 兜底硬止损(${(unrealized * 100).toFixed(1)}%)`,
+            isStopLoss: true
+          });
+        }
       } else {
         const maxGain = peakValue / entryCost - 1;
         const drawdown = (peakValue - value) / peakValue;
@@ -323,7 +338,9 @@ export function runBacktest({
     ? factors.slice(warmup, -1).findIndex(factor => !factor?.styleGate?.available || !factor?.styleVp?.volReady)
     : VOLUME_PRICE_STRATEGIES.has(strategyId)
       ? factors.slice(warmup, -1).findIndex(factor => !factor?.marketGate?.available || !factor?.vp?.volReady)
-      : -1;
+      : isFixedHardStop
+        ? factors.slice(warmup, -1).findIndex(factor => !factor?.bollV2?.obvReady)
+        : -1;
   // 样本内最后一个收盘信号最早在样本外成交，因此不影响样本内参评资格。
   const unverifiedSubject = isAtrStyle ? '风格基准或量价' : '量价';
   const inSampleUnavailableReason = firstUnverifiedDay >= 0 && series[warmup + firstUnverifiedDay].date < metrics.inSampleEnd
@@ -662,6 +679,27 @@ export function evaluateStrategySignal(strategyId, subBars, subCloses, holding, 
     }
     if (hmm.state === 'range' && aboveMA60 && (!rsrs || rsrs.rightSkewScore > -0.4) && boll && rsi6 != null && boll.percentB <= 0.12 && rsi6 <= 28) {
       return { action: 'buy', reason: `严买震荡低吸：布林%B=${boll.percentB}, RSI6=${rsi6}` };
+    }
+    return { action: 'hold' };
+  }
+
+  if (strategyId === 'boll_top_bottom_v2') {
+    const v2 = factors?.bollV2 ?? calcBollTopBottomV2(subBars);
+    if (!v2?.ready) return { action: 'hold' };
+    if (holding) {
+      if (v2.sell1) {
+        return { action: 'sell', reason: `布林顶底 2.0 SELL1：跌回布林上轨下方(%B ${v2.prevBollB}→${v2.bollB})，冲高落袋` };
+      }
+      if (v2.sell2) {
+        return { action: 'sell', reason: `布林顶底 2.0 SELL2：跌破布林中轨(%B ${v2.prevBollB}→${v2.bollB})，防守离场` };
+      }
+      return { action: 'hold' };
+    }
+    if (v2.buy1) {
+      return { action: 'buy', reason: `布林顶底 2.0 BUY1：上穿布林下轨(%B ${v2.prevBollB}→${v2.bollB})且 MACD 走强(${v2.macd})` };
+    }
+    if (v2.buy2) {
+      return { action: 'buy', reason: `布林顶底 2.0 BUY2：突破布林中轨(%B ${v2.prevBollB}→${v2.bollB}) + OBV 站上 30日均线 + MACD 走强(${v2.macd})` };
     }
     return { action: 'hold' };
   }

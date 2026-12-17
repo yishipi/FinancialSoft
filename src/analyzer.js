@@ -4,7 +4,7 @@ import { isBarDate } from './input.js';
 import { canSellOnPurchaseDay } from './market/exchangeRules.js';
 import { atrStopThreshold, evaluateHoldingRisk, evaluatePostSaleReentry, holdingSaleAvailability, REENTRY_DIP_DISCOUNT, REENTRY_WINDOW_DAYS, STOP_LOSS_COOLDOWN_DAYS, toShanghaiDateStr } from './positionRisk.js';
 import { ACTION_LABELS, ACTION_RANK, CHANDELIER_EXIT_BASIS, clampScore as clamp, mapScoreToAction } from './signalActions.js';
-import { ATR_STYLE_STRATEGIES, prepareDailyStrategyFactors, VOLUME_PRICE_STRATEGIES } from './strategyFactors.js';
+import { ATR_STYLE_STRATEGIES, BOLL_V2_HARD_STOP_PCT, FIXED_HARD_STOP_STRATEGIES, prepareDailyStrategyFactors, VOLUME_PRICE_STRATEGIES } from './strategyFactors.js';
 import { analyzeMarketShortTerm, analyzeTargetShortTerm } from './shortTermEngine.js';
 import { elapsedTradingMinutes, getShanghaiTime, isQuoteTradePending } from './tradingClock.js';
 
@@ -416,6 +416,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   // 指标窗口由行情模块核验，持仓和回接仍需真实成交基准有效。
   const hasBoundStrategy = BACKTEST_BOUND_IDS.has(activeStrategy);
   const isAtrStyle = ATR_STYLE_STRATEGIES.has(activeStrategy);
+  const isFixedHardStop = FIXED_HARD_STOP_STRATEGIES.has(activeStrategy);
   const chandelier = isAtrStyle ? bundle.chandelierState : null;
   const chandelierExit = posStatus === 'holding' && !sellLocked && positionBasisReady &&
     chandelier?.status === 'active' && chandelier.triggered === true;
@@ -476,9 +477,15 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
     if (boundStrategySignal.action === 'buy') {
       score = Math.max(buyTh + 3, clamp(baseScore * 0.4 + shortTerm.score * 0.6));
       reasons.unshift(`【绑定策略买点(${activeStrategy})】${boundStrategySignal.reason}`);
+      if (isFixedHardStop && bundle.marketHistoryLastDate !== quote.quoteDate) {
+        risks.unshift('当前信号基于盘中实时价与累计成交量计算，尾盘回落可能变化');
+      }
     } else if (!sellLocked && (boundStrategySignal.action === 'sell' || boundStrategySignal.action === 'sell_half')) {
       score = Math.min(sellTh - 2, clamp(baseScore * 0.4 + shortTerm.score * 0.6));
       reasons.unshift(`【绑定策略卖点(${activeStrategy})】${boundStrategySignal.reason}`);
+      if (isFixedHardStop && bundle.marketHistoryLastDate !== quote.quoteDate) {
+        risks.unshift('当前信号基于盘中实时价与累计成交量计算，尾盘回落可能变化');
+      }
     } else {
       // 同源规则未触发时，将综合分严格约束在观望区间内，绝不被后续通用逻辑覆盖成反向买卖信号
       score = clamp(Math.min(buyTh - 1, Math.max(sellTh + 1, Math.round(baseScore * 0.5 + shortTerm.score * 0.5))));
@@ -553,6 +560,14 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
         }
       }
       if (!overrideAction && canRunBoundSignal && (boundStrategySignal?.action === 'sell' || boundStrategySignal?.action === 'sell_half')) {
+        positionAdvice = boundStrategySignal.reason;
+      }
+    } else if (isFixedHardStop) {
+      if (!overrideAction && unrealizedRatio != null && unrealizedRatio <= -BOLL_V2_HARD_STOP_PCT) {
+        overrideAction = 'sell';
+        positionAdvice = `触发布林顶底 2.0 兜底硬止损（当前浮亏 ${(unrealizedRatio * 100).toFixed(1)}%，止损阈值 -${(BOLL_V2_HARD_STOP_PCT * 100).toFixed(1)}%）`;
+        reasons.unshift(`【触发兜底硬止损】${positionAdvice}`);
+      } else if (canRunBoundSignal && (boundStrategySignal?.action === 'sell' || boundStrategySignal?.action === 'sell_half')) {
         positionAdvice = boundStrategySignal.reason;
       }
     } else if (hasBoundStrategy && !overrideAction && unrealizedRatio != null && unrealizedRatio <= -atrStopPct) {
@@ -719,7 +734,11 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
   const atr = daily?.atr14;
   const support = daily?.support20 ?? null;
   const resistance = daily?.resistance20 ?? null;
-  const suggestedStopLoss = watchItem.stopLossPrice ?? (price && atr ? +(Math.max(0.01, price - atr * 2.2)).toFixed(3) : support);
+  const suggestedStopLoss = watchItem.stopLossPrice ?? (
+    isFixedHardStop && posStatus === 'holding' && holdingRisk?.atrCost > 0
+      ? +(Math.max(0.01, holdingRisk.atrCost * (1 - BOLL_V2_HARD_STOP_PCT))).toFixed(3)
+      : (price && atr ? +(Math.max(0.01, price - atr * 2.2)).toFixed(3) : support)
+  );
   const suggestedTakeProfit = watchItem.targetSellPrice ?? (price && atr ? +(price + atr * 3.0).toFixed(3) : resistance);
 
   const dims = [trendScore, momentumScore, capitalScore, marketScore, riskValueScore];
@@ -752,7 +771,7 @@ export function analyzeTarget(bundle, marketResult, settings = {}, marketOvervie
       ma20: daily?.ma20 ?? null,
       suggestedStopLoss: chandelierExit ? chandelier.stopEffectivePrice : suggestedStopLoss,
       suggestedTakeProfit,
-      trailingStopPrice: isAtrStyle ? null : trailingStopPrice,
+      trailingStopPrice: isAtrStyle || isFixedHardStop ? null : trailingStopPrice,
       chandelierStop: isAtrStyle && bundle.chandelierState ? {
         status: bundle.chandelierState.status,
         isStopLoss: Boolean(bundle.chandelierState.triggered && bundle.chandelierState.isStopLoss),

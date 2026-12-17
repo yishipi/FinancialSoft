@@ -82,7 +82,7 @@ test('旧库六套策略按仓位迁移，持仓账本保真，确认与清仓�
     assert.equal(response.status, 200);
     const { strategies, recentSignals, latestSignals } = response.data;
     assert.deepEqual(strategies.global, ['balanced', 'short_term', 'asymmetric_reentry', 'swing']);
-    assert.deepEqual(new Set(strategies.target), new Set(['auto', 'balanced', 'short_term', 'swing', 'atr_vol_trend', 'vp_mean_reversion', 'asymmetric_reentry']));
+    assert.deepEqual(new Set(strategies.target), new Set(['auto', 'balanced', 'short_term', 'swing', 'atr_vol_trend', 'vp_mean_reversion', 'asymmetric_reentry', 'boll_top_bottom_v2']));
     for (const id of RETIRED_STRATEGY_IDS) assert.equal(strategies.labels[id], LEGACY_STRATEGY_LABELS[id]);
     const holding = users.filter(item => item.positionStatus === 'holding');
     const item = holding[0];

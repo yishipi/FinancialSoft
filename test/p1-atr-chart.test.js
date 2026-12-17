@@ -98,7 +98,7 @@ test('M1-2: 另两套策略同费用口径逐位一致 & 风格基准不影响�
   // 另两套策略在有无风格基准下逐位一致，内部相对顺序完全一致
   const origA = withoutStyle.results.filter(r => ORIGINAL_BACKTEST_IDS.has(r.strategyId));
   const origB = withStyle.results.filter(r => ORIGINAL_BACKTEST_IDS.has(r.strategyId));
-  assert.equal(origA.length, 2);
+  assert.equal(origA.length, ORIGINAL_BACKTEST_IDS.size);
   assert.deepEqual(origA.map(r => r.strategyId), origB.map(r => r.strategyId));
   for (let i = 0; i < origA.length; i++) {
     assert.equal(origA[i].totalReturnPct, origB[i].totalReturnPct);

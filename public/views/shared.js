@@ -95,6 +95,7 @@ export const GLOSSARY = {
   'strat:vp_mean_reversion': '量价确认均值回归：大盘未放量破位时，专等个股超跌后出现「缩量地量企稳」「放量长下影探底」或「资金 OBV 底背离」才低吸，并配 7 天时间止损防接飞刀。',
   'strat:asymmetric_reentry': '宽卖严买 + 卖后回接 V3：针对 A 股高波动设计——买点严格筛选，涨多了果断先卖一半落袋防坐过山车；卖出后自动盯着低位折价接回或突破纠错买回。',
   'strat:atr_vol_trend': 'ATR 波动率定仓 + 吊灯止盈：按标的板块自动匹配风格基准大盘闸门（叠加沪指暴跌兜底），用 20 日实现波动率动态控制仓位，入场后以精准含费成本保护线与单调吊灯追踪止盈护航。',
+  'strat:boll_top_bottom_v2': '布林顶底 2.0（通达信口径）：20日样本标准差布林 %B 上穿下轨(0)配 MACD 走强（BUY1）或突破中轨(0.5)配 OBV 站上30日均线与 MACD 走强（BUY2）入场；回落跌破上轨(1)止盈或跌破中轨(0.5)离场，叠加 -6.5% 兜底硬止损，支持盘中实时触发。',
   minCommission: '最低佣金（元）：券商单笔成交佣金下限，A股出厂默认 5 元；若您的账户开通了「免五」可设为 0 元。小资金交易时，最低佣金会显著抬高保本线。',
   volTargeting: '波动率目标定仓（Volatility Targeting）：近 20 日年化波动率越高、单笔建仓比例越低，反过来低波标的仓位更高，防止高波动品种单次大幅回撤。',
   breakevenStop: '成本保护线：按当前实际持仓股数、含买费总成本及双边佣金/最低佣金/印花税反推的保本卖出价（向上取整到分），浮盈脱离成本区后自动激活。',
@@ -107,7 +108,8 @@ export const GLOSSARY = {
 export const STRATEGY_SHORT_NAMES = {
   vp_mean_reversion: '量价均值回归',
   asymmetric_reentry: '宽卖严买 V3',
-  atr_vol_trend: 'ATR 波动吊灯'
+  atr_vol_trend: 'ATR 波动吊灯',
+  boll_top_bottom_v2: '布林顶底 2.0'
 };
 
 /** 渲染可悬停/聚焦的 ⓘ 术语说明小图标（零内联 style，严格符合 CSP）。 */

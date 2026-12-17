@@ -84,7 +84,7 @@ function strategyFixture() {
   }, index => index >= 116 && index <= 124 ? 400_000 : 1_200_000);
   const input = { symbol, bars: rawBars, historyEvidence: { marketDailyBars: market, styleMarketDailyBars: market }, ...fees };
   const result = compareAllStrategies({ ...input, includeTrace: true });
-  assert.equal(result.results.length, 3);
+  assert.equal(result.results.length, 4);
   for (const row of result.results) {
     assert.ok(row.trace.days.some(day => day.action === 'buy'), row.strategyId);
     assert.ok(row.trace.executions.some(fill => fill.side === 'buy'), row.strategyId);

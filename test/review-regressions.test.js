@@ -555,7 +555,7 @@ test('等待基准跨过五分钟时拒绝写峰值、历史信号及推送', as
 
 test('平盘回测无唯一最优，短区间年化和不足窗口按真实天数报告', () => {
   const bars = weekdays(110).map(day => closedBar(day));
-  const soleCandidate = compareAllStrategies({ symbol, bars });
+  const soleCandidate = compareAllStrategies({ symbol, bars: bars.map(bar => ({ ...bar, volume: null })) });
   assert.equal(soleCandidate.bestStrategyId, null);
   assert.equal(soleCandidate.results.filter(row => !row.inSampleUnavailableReason).length, 1);
   assert.match(soleCandidate.diagnosis, /不足两套/);
@@ -563,7 +563,7 @@ test('平盘回测无唯一最优，短区间年化和不足窗口按真实天�
   assert.equal(result.bestStrategyId, null);
   assert.equal(result.historyCoverage.canCompare, true);
   assert.equal(result.historyCoverage.canRank, false);
-  assert.equal(result.results.length, 3);
+  assert.equal(result.results.length, 4);
   assert.ok(result.results.every(r => r.tradeCount === 0 && r.excessReturnPct === 0));
   assert.match(result.diagnosis, /无差异/);
   assert.match(result.diagnosis, /持平/);
