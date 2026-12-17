@@ -161,10 +161,9 @@ const sohu = {
   }
 };
 
-// 腾讯行情的多个入口共用来源 ID，核验时只算一个供应商。
+// 腾讯日 K 仅保留新版 proxy.finance.qq.com；老镜像 web.ifzq.gtimg.cn / ifzq.gtimg.cn 常态触发 501 WAF，不再主动请求。
 const tencentFinance = tencent('https://proxy.finance.qq.com/ifzqgtimg/appstock/app', 'newfqkline/get');
-const tencentLegacy = tencent('https://ifzq.gtimg.cn/appstock/app');
-export const dailySources = [tencentFinance, tencent('https://web.ifzq.gtimg.cn/appstock/app'), tencentLegacy, eastmoney, sina, sohu];
+export const dailySources = [tencentFinance, eastmoney, sina, sohu];
 
 /** 新浪仅提供有标的身份且带日期的报价，用于独立回退。 */
 export async function fetchSinaQuote(context, code, name) {

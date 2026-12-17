@@ -1156,7 +1156,7 @@ test('备用源也失败时才提供行情验证入口，并使用原主沙盒�
     if (!url.includes('fqkline')) return offline;
     const code = new URL(url).searchParams.get('param').split(',')[0];
     if (code !== symbol.tencentCode) return offline;
-    if (!blocked && url.includes('ifzq.gtimg.cn')) return json({ data: { [code]: { day: [asRow(closedBar(previous))] } } });
+    if (!blocked && url.includes('proxy.finance.qq.com')) return json({ data: { [code]: { day: [asRow(closedBar(previous))] } } });
     return { ok: () => false, status: () => 501, text: async () => '<script>location.href="https://waf.tencent.com/"</script>' };
   });
   market.history.configure({ sources: withFixtureWitness(market.history.sources) });

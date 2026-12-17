@@ -105,7 +105,7 @@ test('每日首次读取核对 SQLite 日线，重启后保留新版本并撤销
   const adjustments = new Set();
   let store = new FinancialStore(file);
   const market = () => collector(store, async url => {
-    if (!url.startsWith('https://web.ifzq.gtimg.cn/') || !url.includes('fqkline')) return offline;
+    if (!url.startsWith('https://proxy.finance.qq.com/') || !url.includes('newfqkline')) return offline;
     const params = new URL(url).searchParams.get('param').split(',');
     assert.equal(params.length, 6);
     adjustments.add(params[5]);
@@ -2548,8 +2548,11 @@ test('首次日线主源只返回一根时选择覆盖完整的备用源', async
   const raw = dates.slice(0, 120).map(date => day(date));
   const store = new FinancialStore(':memory:');
   const market = collector(store, async url => {
-    if (!url.includes('fqkline')) return offline;
-    return tencent(url.includes('web.ifzq') ? raw.slice(-1) : raw);
+    if (url.includes('proxy.finance.qq.com')) return tencent(raw.slice(-1));
+    if (url.includes('push2his.eastmoney.com')) {
+      return json({ data: { market: 1, code: '600000', klines: raw.map(row => row.join(',')) } });
+    }
+    return offline;
   }, () => Date.parse(dates[119] + 'T16:00:00+08:00'), { fixtureWitness: true });
   try {
     assert.equal((await market.collectDailyHistory(symbol, 120)).raw.length, 120);

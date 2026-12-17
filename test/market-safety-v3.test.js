@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MarketHistory, marketHistoryVersion } from '../src/market/history.js';
+import { dailySources } from '../src/market/sources.js';
 import { createHithinkDailySource, HithinkClient, parseHithinkAnnouncements, parseHithinkDaily, prefetchHithinkDailyBatch } from '../src/market/hithink.js';
 import { normalizeSymbol } from '../src/input.js';
 import { httpEndpoint } from '../src/notificationChannels.js';
@@ -293,6 +294,51 @@ test('四个 HTTP 通道拒绝 307/308，Bark 在配置与发送端均拒绝非�
     }
     assert.equal(httpEndpoint('http://[::1]:1234', 'Bark'), 'http://[::1]:1234');
     assert.equal(calls, 8);
+  } finally {
+    store.close();
+  }
+});
+
+test('腾讯日 K 不再请求 501 老镜像，且同厂来源已覆盖完整窗口时跳过冗余镜像', async () => {
+  const tencentSources = dailySources.filter(item => item.id === 'tencent');
+  assert.equal(tencentSources.length, 1);
+  const visited = [];
+  const context = {
+    request: {
+      get: async url => {
+        visited.push(url);
+        return { ok: () => true, status: () => 200, headers: () => ({}), json: async () => ({ code: 0, data: {} }) };
+      }
+    }
+  };
+  await tencentSources[0].bars(context, symbol, { mode: 'raw', limit: 2, day: date });
+  assert.equal(visited.length, 1);
+  assert.equal(new URL(visited[0]).hostname, 'proxy.finance.qq.com');
+  assert.ok(visited.every(url => !/^(web\.)?ifzq\.gtimg\.cn$/.test(new URL(url).hostname)));
+
+  const store = new FinancialStore(':memory:');
+  try {
+    let mirrorCalls = 0;
+    const history = new MarketHistory(store, now, [
+      source('tencent'),
+      { id: 'tencent', async bars() { mirrorCalls++; throw Object.assign(new Error('501 WAF'), { code: 'market_verification_required' }); } },
+      source('sina')
+    ]);
+    const proved = await history.read(null, symbol, 2);
+    assert.deepEqual(new Set(proved.finalizedVendors), new Set(['tencent', 'sina']));
+    assert.equal(mirrorCalls, 0);
+
+    // 主镜像覆盖不足时仍可回退到同厂备用源（如网关回退直连）
+    store.invalidateMarketHistory(symbol.tencentCode);
+    let fallbackCalls = 0;
+    const fallbackHistory = new MarketHistory(store, now, [
+      source('tencent', () => bars.slice(-1)),
+      source('tencent', () => { fallbackCalls++; return bars; }),
+      source('sina')
+    ]);
+    const recovered = await fallbackHistory.read(null, symbol, 2, { force: true });
+    assert.equal(recovered.raw.length, 2);
+    assert.ok(fallbackCalls >= 1);
   } finally {
     store.close();
   }

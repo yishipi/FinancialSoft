@@ -1235,12 +1235,26 @@ export class MarketHistory {
       return boundaries.length === existing.length ? snapshot : { ...snapshot, unverifiedBoundaryDates: boundaries };
     };
     const waitForAllSources = needsFinalAnchor && force;
+    const coveredModes = new Map();
     for (const source of this.sources) {
+      const covered = coveredModes.get(source.id) ?? new Set();
+      coveredModes.set(source.id, covered);
+      if (covered.has('raw') && (symbol.kind === 'index' || covered.has('qfq'))) continue;
       const received = {};
-      const rawRequest = read(source, 'raw', received);
-      const [raw, adjusted] = await Promise.all([rawRequest, symbol.kind === 'index' ? rawRequest : read(source, 'qfq', received)]);
+      const rawRequest = covered.has('raw') ? Promise.resolve([]) : read(source, 'raw', received);
+      const qfqRequest = symbol.kind === 'index'
+        ? rawRequest
+        : covered.has('qfq') ? Promise.resolve([]) : read(source, 'qfq', received);
+      const [raw, adjusted] = await Promise.all([rawRequest, qfqRequest]);
       this.#assertConfigEpoch(configEpoch);
       const accepted = observeSource(source.id, received);
+      if (raw.length >= requestedCount && accepted.raw.length === raw.length && !accepted.rejected.size) {
+        covered.add('raw');
+      }
+      if (adjusted.length >= requestedCount && accepted.qfq.length === adjusted.length &&
+          accepted.adjustedWindowTrustworthy && !accepted.rejected.size) {
+        covered.add('qfq');
+      }
       const byDate = new Map(accepted.raw.map(bar => [bar.date, bar]));
       // 即使整窗不足，通过校验的单柱仍可核验成交。配对继续要求窗口覆盖。
       if (byDate.size) rawVolumeSources.push({ id: source.id, byDate });
