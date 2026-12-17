@@ -482,9 +482,11 @@ export function renderSafeMarkdown(markdown = '') {
 /** 服务端负责交易资格，页面只呈现已核验观察条件。 */
 export function renderIntradayObservation(status) {
   if (!status) return '';
-  if (!status.available) return `<div class="hint">日内观察 · ${esc(status.pauseReason)}</div>`;
+  if (status.status === 'off') return '';
+  if (!status.available) return `<div class="hint">日内观察 · ${esc(status.filterReason || status.pauseReason)}</div>`;
   const r = status.levels;
-  return `<div class="detail-band"><strong>${esc(status.label)}</strong> · 可卖 ${status.sellableShares ?? '—'} 股
-    <p>${esc(status.reason)}</p>${r ? `<div class="hint">上方观察位 ${fmtPrice(r.sellSetup)} · 回落确认位 ${fmtPrice(r.sellReversal)}<br>
+  return `<div class="detail-band">${status.riskConflict ? `<p class="badge warn">${esc(status.conflictLabel)}</p>` : ''}<strong>${esc(status.label)}</strong> · 可卖 ${status.sellableShares ?? '—'} 股
+    <p>${esc(status.reason)}</p>${status.alignedWithWave ? '<span class="hint">与主策略同向</span>' : ''}
+    ${r ? `<div class="hint">上方观察位 ${fmtPrice(r.sellSetup)} · 回落确认位 ${fmtPrice(r.sellReversal)}<br>
       下方观察位 ${fmtPrice(r.buySetup)} · 反抽确认位 ${fmtPrice(r.buyReversal)}</div>` : ''}</div>`;
 }

@@ -39,7 +39,7 @@ export class NotificationService {
   }
 
   /** 正常通知发送到全部已启用通道，简报补发可指定尚未覆盖的通道。 */
-  async sendSignal(signal, marketSignal, reasonNote = '', { channels: requestedChannels } = {}) {
+  async sendSignal(signal, marketSignal, reasonNote = '', { channels: requestedChannels, intraday } = {}) {
     const settings = this.store.settings();
     const channels = this.enabledChannels(settings).filter(channel => !requestedChannels || requestedChannels.includes(channel));
     if (!channels.length) return { sent: false, error: '未启用任何推送通道', channels: [] };
@@ -49,9 +49,6 @@ export class NotificationService {
     const bodyLines = [
       reasonNote ? `触发：${reasonNote}` : '',
       `理由：${(signal.reasons || []).slice(0, 2).join('；')}`,
-      signal.intradayT0?.available && signal.intradayT0.action !== 'wait'
-        ? `做T：${signal.intradayT0.label}（${signal.intradayT0.reason}）`
-        : '',
       signal.levels?.trailingStopPrice
         ? `移动止盈线：${signal.levels.trailingStopPrice}`
         : (signal.levels?.suggestedStopLoss ? `参考止损：${signal.levels.suggestedStopLoss} | 目标：${signal.levels.suggestedTakeProfit ?? '--'}` : ''),
@@ -60,11 +57,13 @@ export class NotificationService {
     ].filter(Boolean);
     const shortBody = bodyLines.join('\n');
 
+    // 做 T 仅接受独立发送入口传入的评估结果，波段快照中的同名字段不参与文案。
+    const message = intraday ? intradayMessage(signal, intraday)
+      : { title, shortBody: shortBody.replaceAll('（冲高回落做T卖点）', '') };
     const tasks = channels.map(ch => this.dispatchOne(ch, {
-      kind: 'signal',
+      kind: intraday ? 'intraday' : 'signal',
       targetKey: signal.targetKey,
-      title,
-      shortBody,
+      ...message,
       signal,
       marketSignal,
       reasonNote,
@@ -181,7 +180,9 @@ export class NotificationService {
   async dispatchOne(channel, ctx) {
     if (channel === 'smtp') {
       try {
-        const r = await this.mailService.sendSignalAlert(ctx.signal, ctx.marketSignal, ctx.reasonNote);
+        const r = ctx.kind === 'intraday'
+          ? await this.mailService.sendIntradayAlert(ctx.targetKey, ctx.title, ctx.shortBody)
+          : await this.mailService.sendSignalAlert(ctx.signal, ctx.marketSignal, ctx.reasonNote);
         return { channel: 'smtp', ok: Boolean(r.sent), error: r.error || '' };
       } catch (err) {
         return { channel: 'smtp', ok: false, error: err?.message || String(err) };
@@ -310,4 +311,20 @@ export class NotificationService {
       clearTimeout(timer);
     }
   }
+}
+
+/** 渠道与 SMTP 共用独立日内提醒，不把波段理由混入做 T 消息。 */
+function intradayMessage(signal, status) {
+  const policy = status.effectivePolicy === 'core_t0' ? '底仓' : '保守';
+  const direction = status.action === 't_buy' ? '低吸' : '高抛';
+  const aligned = status.alignedWithWave ? ' · 与主策略同向' : '';
+  return {
+    title: `[${policy}做T·${direction}] ${signal.targetName} 现价 ${signal.price}${aligned}`,
+    shortBody: [
+      status.reason + aligned,
+      `已核验可卖 ${status.sellableShares ?? '未知'} 股。${status.canSellSameDay ? '该品种当日买入可当日卖出' : '新买份额受 T+1 锁定'}`,
+      `估算双边费率 ${status.roundTripCostPct.toFixed(3)}%（含滑点，未计最低佣金）`,
+      '仅作盘中做T参考，不替代主策略风控，不自动改动持仓成本'
+    ].join('\n')
+  };
 }

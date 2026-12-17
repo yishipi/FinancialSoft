@@ -504,3 +504,9 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .compact-ledger tr td:nth-child(n) { min-width:0; max-width:none; border:none; padding:8px; }
   .compact-ledger tr td:nth-child(n+3), .compact-ledger tr td.empty { grid-column:1/-1; }
 }
+
+.stock-drawer .t0-panel { min-width:0; margin:12px 0; border:0; padding:0 0 12px; }
+.t0-panel legend { font-weight:600; padding:0 0 8px; }
+.t0-panel .t0-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:10px; margin:12px 0; }
+.t0-panel .actions { flex-wrap:wrap; }
+.t0-panel button[hidden] { display:none; }

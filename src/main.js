@@ -25,6 +25,7 @@ import { SandboxMarketCollector, requireLegacyMarketEngine } from './marketData.
 import { httpEndpoint, NOTIFICATION_CHANNELS, restoreBoundSecret, restoreNotificationConfig, restoreNotificationSecret, SECRET_MASK } from './notificationChannels.js';
 import { NotificationService } from './notifier.js';
 import { BrowserSandboxRuntime } from './sandbox.js';
+import { checkPolicy, intradayPolicy, intradaySettings } from './intradayT0.js';
 import { MarketScanner, evaluateIntradayT0Status } from './scanner.js';
 import { summarizeScorecard } from './scorecard.js';
 import { isChandelierExitSignal } from './signalActions.js';
@@ -418,7 +419,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const params = new URL(request.url, origin).searchParams;
         const features = {
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
-          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, autoBacktest: true },
+          capabilities: { screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -432,10 +433,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         }]));
         for (const item of watchlist) {
           const signal = displaySignals[item.secid];
-          if (!signal) continue;
           const targetPause = status.targetDataErrors?.[item.secid];
           const marketPause = status.marketDataError || status.marketDecisionError;
-          signal.intradayT0 = evaluateIntradayT0Status({ watchItem: item, signal, now, holidays, marketPause, targetPause });
+          const context = { watchItem: item, signal, settings, now, holidays, marketPause, targetPause, marketSignal: currentMarketSignal };
+          const observation = evaluateIntradayT0Status(context);
+          if (item.positionStatus === 'holding') item.intradayT0 = observation;
+          item.intradayT0Leg = scanner.intradayLegs.status(context, today);
+          if (!signal) continue;
+          signal.intradayT0 = observation;
           if (signal.quoteCurrent && !targetPause && (!marketPause || isChandelierExitSignal(signal)) &&
               signal.levels.watchId === item.id && signal.levels.decisionRevision === item.decisionRevision) {
             item.effectiveDefense = signal.levels.effectiveDefense;
@@ -452,6 +457,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           marketGateway,
           ...engine,
           currentMarketSignal,
+          intradayT0PolicySummary: { overridden: watchlist.filter(w => w.enabled && w.intradayT0?.policySource === 'target').length },
           intradayT0Events: scanner.intradayEvents(watchlist, latestSignals, now, holidays, status),
           marketSnapshot,
           watchlist,
@@ -762,8 +768,34 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       return store.saveWatchItem({ ...sym, name, enabled: true, preferredStrategy: strategy,
         benchmarkCode: requestedBenchmark ?? 'auto' });
     })],
+    ['/api/intraday-t0/leg', input => {
+      const now = collector.now?.() ?? Date.now();
+      const settings = store.settings();
+      const item = store.watchItem(text(input.watchId, '持仓ID'));
+      const risk = store.holdingRiskStatus(item, now, parseHolidays(settings.holidays));
+      return scanner.intradayLegs.save({ ...item, ...risk }, input, scanner, settings, now);
+    }],
+    ['/api/intraday-t0/leg/clear', input => {
+      const item = store.watchItem(text(input.watchId, '持仓ID'));
+      return scanner.intradayLegs.remove(item, getShanghaiTime(collector.now?.() ?? Date.now()).dateStr, input.legId);
+    }],
+    ['/api/intraday-t0/policy', input => {
+      const item = store.watchItem(text(input.watchId, '持仓ID'));
+      const settings = store.settings();
+      const targets = settings.intradayT0Targets;
+      if (!Object.hasOwn(input, 'expectedPolicy')) throw new AppError('缺少原做 T 模式', { code: 'invalid_request' });
+      if (readWatchRevision(input) !== item.decisionRevision || item.positionStatus !== 'holding' ||
+          (targets[item.secid] ?? null) !== input.expectedPolicy) throw busyError('持仓或做 T 模式已变更，请刷新');
+      if (input.policy === null) delete targets[item.secid];
+      else targets[item.secid] = checkPolicy(input.policy);
+      store.saveSettings({ intradayT0Targets: targets });
+      if (input.policy !== input.expectedPolicy) scanner.invalidateIntradayNotifications(item.id);
+      return intradayPolicy(item, settings);
+    }],
     ['/api/watchlist/delete', input => {
       const item = store.deleteWatchItem(text(input.id, '标的ID'), readWatchRevision(input));
+      scanner.intradayLegs.discard(item.id);
+      scanner.invalidateIntradayNotifications(item.id);
       scanner.forgetTarget(item.secid);
       return item;
     }],
@@ -847,7 +879,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       scanner.assertSignalAvailable(signal);
       store.pinSignalToHistory(signal);
       const latestMarket = isChandelierExitSignal(signal) ? null : scanner.marketDecision().currentMarketSignal;
-      const result = await notifier.sendSignal(scanner.withIntraday(signal), latestMarket, '手动推送');
+      const result = await notifier.sendSignal(signal, latestMarket, '手动推送');
       if (!result.sent) throw new AppError(`推送失败：${result.error}`, { status: 502 });
       store.updateSignalEmail(signal.id, { emailed: true, emailStatus: `手动${result.summary || '已推送'}` });
       return result;
@@ -1020,6 +1052,12 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       }
       if (input.alertCooldownMinutes != null) patch.alertCooldownMinutes = readInteger(input.alertCooldownMinutes, '提醒冷却分钟数', 1, 1440);
       if (input.alertOnMarketSignal != null) patch.alertOnMarketSignal = Boolean(input.alertOnMarketSignal);
+      if (Object.hasOwn(input, 'intradayT0Targets')) throw new AppError('请在单标的详情修改做 T 模式', { code: 'invalid_request' });
+      if ('intradayT0DefaultPolicy' in input || 'intradayT0AlertBudget' in input) {
+        const next = intradaySettings(input, current);
+        patch.intradayT0DefaultPolicy = next.intradayT0DefaultPolicy;
+        patch.intradayT0AlertBudget = next.intradayT0AlertBudget;
+      }
       if (Object.hasOwn(input, 'alertOnIntradayT0')) {
         if (typeof input.alertOnIntradayT0 !== 'boolean') throw new AppError('日内做 T 通知开关必须是布尔值');
         patch.alertOnIntradayT0 = input.alertOnIntradayT0;
@@ -1135,6 +1173,10 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       }
 
       store.saveSettings(patch);
+      if (patch.alertOnIntradayT0 === false && current.alertOnIntradayT0 ||
+          patch.alertOnWatchlistSignal === false && current.alertOnWatchlistSignal ||
+          patch.intradayT0DefaultPolicy !== undefined && patch.intradayT0DefaultPolicy !== current.intradayT0DefaultPolicy)
+        scanner.invalidateIntradayNotifications();
       if (patch.hithink && (
         patch.hithink.enabled !== current.hithink?.enabled ||
         patch.hithink.baseUrl !== current.hithink?.baseUrl ||

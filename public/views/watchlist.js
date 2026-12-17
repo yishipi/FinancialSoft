@@ -84,6 +84,9 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                 <tr>
                   <td>
                     <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
+                    ${state.data.capabilities?.coreIntradayT0 && item.intradayT0?.effectivePolicy === 'core_t0' ? '<span class="badge">底仓T</span>' : ''}
+                    ${state.data.capabilities?.coreIntradayT0 && !state.offline && !paused && item.intradayT0Leg?.inTargetZone === true
+                      ? `<div class="hint">回接参考 · 估算净差 ${fmtPct(item.intradayT0Leg.netSpreadPct)}</div>` : ''}
                     <span class="muted">${esc(item.market)}.${esc(item.code)} · ${esc(kindLabel(item.kind))}</span>
                     <div class="chip-row">
                       <span class="badge ${item.enabled ? 'ok' : ''}">${item.enabled ? '监控中' : '已停用'}</span>

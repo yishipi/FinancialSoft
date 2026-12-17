@@ -118,6 +118,19 @@ export class MailService {
     }
   }
 
+  /** 独立提醒与推送共用同一正文，不套用波段建议模板。 */
+  async sendIntradayAlert(targetKey, subject, body) {
+    const { smtp } = this.store.settings();
+    try {
+      const transport = this.buildTransport(smtp);
+      await transport.sendMail({ from: smtp.from || smtp.user, to: smtp.to, subject, text: body });
+      this.store.logEmail({ kind: 'intraday', targetKey, recipient: smtp.to, subject, status: 'sent' });
+      return { sent: true, subject };
+    } catch (error) {
+      return { sent: false, error: this.#logFailure(smtp, { kind: 'intraday', targetKey, subject }, error) };
+    }
+  }
+
   async sendSignalAlert(signal, marketSignal, reasonNote = '') {
     const cfg = this.store.settings();
     const smtp = cfg.smtp;
@@ -142,7 +155,6 @@ export class MailService {
     const stBlock = signal.shortTerm?.regime ? `
       <div style="margin-top:14px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;font-size:12.5px;line-height:1.6;">
         <div style="font-weight:600;color:#0f172a;margin-bottom:4px;">短线自适应数学诊断 · ${esc(signal.shortTerm.regime.label)}（短线评分 ${signal.shortTerm.score ?? '--'}）</div>
-        ${signal.intradayT0?.available && signal.intradayT0.action !== 'wait' ? `<div><strong>日内做T提示：</strong>${esc(signal.intradayT0.label)}（${esc(signal.intradayT0.reason)}）</div>` : ''}
         ${signal.shortTerm.algorithms?.rsrs ? `<div>RSRS右偏分：<strong>${signal.shortTerm.algorithms.rsrs.rightSkewScore}</strong> | 卡尔曼速度：<strong>${signal.shortTerm.algorithms.kalman?.velocityPct ?? '--'}%/日</strong></div>` : ''}
         ${signal.shortTerm.algorithms?.dtw ? `<div>${esc(signal.shortTerm.algorithms.dtw.label)}</div>` : ''}
       </div>` : '';
@@ -167,7 +179,7 @@ export class MailService {
           ${marketSignal && signal.targetKey !== 'MARKET' ? `<p style="margin:0 0 14px;padding:10px 12px;background:#f8fafc;border-radius:6px;font-size:13px;color:#334155;"><strong>大盘背景：</strong>${esc(marketSignal.summary)}</p>` : ''}
           <h3 style="margin:0 0 8px;font-size:15px;">核心触发理由</h3>
           <ul style="margin:0 0 14px;padding-left:18px;font-size:13px;line-height:1.65;color:#1e293b;">
-            ${signal.reasons.map(r => `<li>${esc(r)}</li>`).join('')}
+            ${signal.reasons.map(r => `<li>${esc(r.replaceAll('（冲高回落做T卖点）', ''))}</li>`).join('')}
           </ul>
           ${signal.risks?.length ? `
             <h3 style="margin:0 0 8px;font-size:15px;color:#991b1b;">风险与注意项</h3>

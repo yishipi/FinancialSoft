@@ -83,11 +83,18 @@ test('T04–06 当日成交核对预填、精确均价、部分锁定、跨日�
   assert.equal(store.watchItem(item.id).lastSellAt, new Date(now).toISOString());
 });
 
+function observationEvidence() {
+  return { version: 1, prevBar: { date: '2026-12-17', high: 10, low: 9.6, close: 9.8 },
+    quote: { open: 9.8, high: 10.3, low: 9.8, prevClose: 9.8, limitDown: 8.82, limitUp: 10.78 },
+    targetHmmSufficient: true, targetHmmState: 'range' };
+}
+const algorithms = { rBreaker: { pivot: 9.8, sSetup: 10.2, bSetup: 9.4 } };
+
 test('T07 日内观察校验半场、吊灯和主波段优先级', () => {
   const watchItem = { id: 'A', positionStatus: 'holding', enabled: 1, decisionRevision: 1 };
   const status = (time, stamp, action = 'hold', hint = 't_sell', extra = {}) => evaluateIntradayT0Status({
     watchItem, now: at(time), signal: { price: 10, action, levels: { quoteDate: day, quoteObservedAt: at(stamp),
-      watchId: 'A', decisionRevision: 1, sellableShares: 50, ...extra }, shortTerm: { t0Hint: { action: hint } } } });
+      watchId: 'A', decisionRevision: 1, sellableShares: 50, intradayEvidence: observationEvidence(), ...extra }, shortTerm: { algorithms, t0Hint: { action: hint, triggerSource: 'r_breaker' } } } });
   assert.equal(status('10:30','10:29').action, 't_sell');
   for (const time of ['09:17','11:30','12:35','14:57','15:10']) assert.equal(status(time,time).available, false);
   assert.equal(status('13:00','11:29').available, false);
@@ -189,6 +196,9 @@ test('T01/T03 体检零外部采集零写库，争议撤下及复用，费率和
   assert.equal(original.strategies.length, BACKTEST_STRATEGIES.length);
   assert.ok(original.strategies.every(s => !s.bindingToken && !s.trades && !s.equityCurve));
   const light = await get('/api/state?health=1');
+  store.saveSettings({ intradayT0DefaultPolicy: 'core_t0', intradayT0Targets: { [item.secid]: 'off' } });
+  const unchanged = (await get('/api/state')).autoBacktests[item.secid];
+  assert.deepEqual(unchanged, original, '做 T 偏好不使体检结果或代次失效');
   assert.equal(light.autoBacktests, undefined);
   const detail = await get('/api/state?health=1&studyId=' + item.id);
   assert.deepEqual(Object.keys(detail.autoBacktests), [item.secid]);
@@ -281,7 +291,7 @@ test('T08 独立做 T 通知总开关、单条抑制、并发及逐渠道冷却�
   const push = store.settings().push;
   store.saveSettings({ push: { ...push, bark: { ...push.bark, enabled: true }, pushplus: { ...push.pushplus, enabled: true } } });
   const signal = { targetKey: item.secid, action: 'hold', price: 10, levels: { quoteDate: day, watchId: item.id,
-    sellableShares: 200, decisionRevision: item.decisionRevision }, shortTerm: { t0Hint: { action: 't_sell', label: '高抛' } } };
+    sellableShares: 200, intradayEvidence: observationEvidence(), decisionRevision: item.decisionRevision }, shortTerm: { algorithms, t0Hint: { action: 't_sell', triggerSource: 'r_breaker', label: '高抛' } } };
   scanner.currentIntraday = s => evaluateIntradayT0Status({ signal: s, watchItem: store.watchItem(item.id), now });
   const calls = [];
   scanner.notifier.sendSignal = async (s, market, note, { channels }) => {
@@ -314,6 +324,8 @@ test('T08 独立做 T 通知总开关、单条抑制、并发及逐渠道冷却�
   assert.equal(await notify(), true);
   assert.deepEqual(calls.at(-1), ['bark','pushplus']);
   scanner.endModeSwitch(true);
+  assert.equal(await notify(), false, '切域后当日两次成功额度仍保留');
+  store.saveSettings({ intradayT0AlertBudget: { maxSellAlertsPerDay: 3 } });
   const delayed = Promise.withResolvers();
   scanner.notifier.sendSignal = () => delayed.promise;
   const old = notify();
@@ -468,7 +480,7 @@ test('日内观察价差随大盘和个股核验资格暂停，展示参考价�
   const item = store.saveWatchItem({ ...stock, positionStatus: 'holding', holdingShares: 200, costPrice: 15,
     positionOpenedAt: '2026-12-01T10:00:00+08:00' });
   for (const sym of [item, market]) publish(store, sym);
-  scanner.currentIntraday = () => ({ available: true, action: 't_sell', reason: '受控触发' });
+  scanner.currentIntraday = () => ({ status: 'eligible', available: true, action: 't_sell', reason: '受控触发' });
   await scanner.scanSingleTarget(item.id);
   const data = await get('/api/state');
   const raw = data.latestSignals[item.secid];

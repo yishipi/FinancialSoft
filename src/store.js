@@ -7,6 +7,7 @@ import { AppError, isTradableSymbol, mustFind, record } from './input.js';
 import { LEGACY_STRATEGY_LABELS, RETIRED_STRATEGY_IDS } from './legacyStrategies.js';
 import { chandelierHistoryStart, createStopInputSnapshot, hasChandelierCheckpoint, holdingValuationStatus, parseStopInputSnapshot, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { currentStyleBenchmark, normalizeBenchmarkCode } from './market/styleBenchmark.js';
+import { intradaySettings } from './intradayT0.js';
 import { DEFAULT_COMMISSION_RATE, DEFAULT_MIN_COMMISSION, DEFAULT_SLIPPAGE_RATE } from './tradingCosts.js';
 import { NOTIFICATION_CHANNELS, publicNotificationConfig, SECRET_MASK } from './notificationChannels.js';
 import { DEFAULT_REVIEW_TIME, getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, parseHolidays, reviewScheduleMinutes, tradingDateEvidence, tradingDateState } from './tradingClock.js';
@@ -250,6 +251,7 @@ const schema = `
 export const DATA_ENGINES = Object.freeze(['legacy', 'simple']);
 
 export const DEFAULT_SETTINGS = {
+  ...intradaySettings({}),
   dataEngine: 'legacy',
   marketMode: 'sandbox', // 'sandbox' | 'hybrid' | 'gateway'
   strategyMode: 'balanced', // 'balanced' | 'short_term' | 'asymmetric_reentry' | 'swing'
@@ -1297,6 +1299,11 @@ export class FinancialStore {
   deleteWatchItem(id, expectedRevision) {
     const item = this.watchItem(id);
     checkWatchRevision(item, expectedRevision);
+    const { intradayT0Targets } = this.settings();
+    if (Object.hasOwn(intradayT0Targets, item.secid)) {
+      delete intradayT0Targets[item.secid];
+      this.saveSettings({ intradayT0Targets });
+    }
     const deleted = this.db.prepare('DELETE FROM watchlist WHERE id=? AND decisionRevision=?').run(id, item.decisionRevision);
     if (!deleted.changes) throw watchRevisionChanged();
     this.db.prepare('DELETE FROM latest_target_snapshots WHERE targetKey=?').run(item.secid);
@@ -2021,6 +2028,7 @@ function mergeSettings(raw) {
   return {
     ...DEFAULT_SETTINGS,
     ...src,
+    ...intradaySettings(src),
     marketMode,
     dataEngine: DATA_ENGINES.includes(src.dataEngine) ? src.dataEngine : DEFAULT_SETTINGS.dataEngine,
     tradingCosts: {

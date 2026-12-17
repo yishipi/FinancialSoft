@@ -33,12 +33,33 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     editorError.hidden = true;
     editor.classList.add('stock-drawer');
     editorFields.innerHTML = `<section class="detail-band" data-live></section>
+      ${state.data.capabilities?.coreIntradayT0 && item.positionStatus === 'holding' ? `<fieldset class="detail-band t0-panel" data-t0-panel disabled>
+        <legend>日内做 T</legend>
+        <label>单只模式 <select data-t0-policy><option value="">跟随默认</option><option value="off">关闭</option>
+          <option value="conservative">保守</option><option value="core_t0">底仓做 T</option></select></label>
+        <p class="hint" data-t0-effective></p>
+        <p data-t0-result aria-live="polite"></p>
+        <div class="actions"><button type="button" data-t0-clear hidden>清除跟踪</button>
+          <button type="button" data-t0-renew hidden>按当前持仓和费率确认继续</button></div>
+        <details><summary>半边跟踪与试算 · 仅跟踪，不记账，仅本次运行内</summary>
+          <div class="t0-fields">
+            <label>方向<select data-t0-direction><option value="t_sell">高抛后盯买回</option><option value="t_buy">低吸后盯卖出</option></select></label>
+            <label>口径<select data-t0-mode><option value="simulation">试算（双边滑点）</option><option value="executed">已成交（单边滑点）</option></select></label>
+            <label>参考价<input type="number" min="0.001" step="0.001" data-t0-price></label>
+            <label>股数（选填）<input type="number" min="1" step="1" data-t0-shares></label>
+          </div>
+          <div class="actions"><button type="button" data-t0-entry>先去记一笔</button>
+            <button type="button" data-t0-quote>使用当前报价</button><button type="button" data-t0-reset>重置输入</button>
+            <button type="button" data-t0-save>开始跟踪</button></div>
+        </details><p class="hint" data-t0-message role="status"></p>
+      </fieldset>` : ''}
       ${state.data.capabilities?.autoBacktest ? `<section class="detail-band">
         <div data-study></div>
         <button type="button" data-run-study>运行完整回测与 K 线（可能联网）</button>
         <div data-study-run></div><div data-study-chart hidden><div class="kline-readout"></div><div class="kline-canvas"></div></div>
       </section>` : ''}
       <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>`;
+    mountIntraday(view);
     save.hidden = true;
     editorFields.querySelector('[data-full-backtest]').onclick = () => {
       editor.close();
@@ -59,6 +80,122 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
   }
 
+  /** 抽屉轮询只更新只读输出。首次编辑时锁定原登记和日期，避免跨窗口覆盖。 */
+  function mountIntraday(view) {
+    const panel = editorFields.querySelector('[data-t0-panel]');
+    if (!panel) return;
+    const find = name => panel.querySelector('[data-t0-' + name + ']');
+    const policy = find('policy'), price = find('price'), shares = find('shares');
+    const direction = find('direction'), mode = find('mode');
+    const message = find('message');
+    const resetDraft = () => {
+      view.draft = view.prefill = null;
+      price.value = shares.value = '';
+      message.textContent = '';
+    };
+    const edit = () => {
+      view.draft ??= { expectedLegId: view.leg?.legId ?? null, expectedTradeDate: view.health.serverDate };
+    };
+    for (const field of [price, shares, direction, mode]) field.oninput = () => {
+      edit();
+      if (field === price) view.prefill = null;
+    };
+    find('reset').onclick = resetDraft;
+    find('quote').onclick = () => {
+      if (!view.quote) return;
+      edit();
+      price.value = view.quote.price;
+      view.prefill = { prefilledSignalId: view.quote.id, prefilledQuoteObservedAt: view.quote.levels.quoteObservedAt };
+    };
+    find('entry').onclick = () => editorFields.querySelector('[data-entry]')?.click();
+    async function send(command, body) {
+      if (view.sending || view.blocked) return;
+      view.sending = true;
+      panel.disabled = true;
+      message.textContent = '';
+      try {
+        const result = await api[command]({ watchId: view.item.id, ...body });
+        if (detail !== view) return;
+        if (command !== 'setIntradayPolicy') resetDraft();
+        notify(result.feesChanged ? '已重新登记，按最新费率试算' : result.quantityWarning || '已保存');
+      } catch (error) {
+        if (detail !== view) return;
+        message.textContent = error.message;
+        if (command === 'setIntradayPolicy') policy.value = view.expectedPolicy ?? '';
+      } finally {
+        if (detail === view) {
+          view.sending = false;
+          await refreshDialogHealth();
+        }
+      }
+    }
+    policy.onchange = () => send('setIntradayPolicy', { decisionRevision: view.item.decisionRevision,
+      expectedPolicy: view.expectedPolicy, policy: policy.value || null });
+    find('save').onclick = () => {
+      if (!price.value || !price.reportValidity() || !shares.reportValidity()) {
+        message.textContent = '请核对参考价和数量';
+        return;
+      }
+      edit();
+      void send('saveIntradayLeg', { ...view.draft, ...view.prefill, decisionRevision: view.item.decisionRevision,
+        refPrice: price.value, shares: shares.value ? Number(shares.value) : null, mode: mode.value, legAction: direction.value });
+    };
+    find('clear').onclick = () => send('clearIntradayLeg', { legId: view.leg.legId });
+    find('renew').onclick = () => {
+      const leg = view.leg;
+      void send('saveIntradayLeg', { expectedLegId: leg.legId, expectedTradeDate: leg.expectedTradeDate,
+        decisionRevision: view.item.decisionRevision, refPrice: leg.refPrice, shares: leg.shares, mode: leg.mode, legAction: leg.legAction });
+    };
+    view.updateIntraday = () => {
+      const { current, health } = view;
+      panel.disabled = view.sending || view.blocked || !health?.capabilities?.coreIntradayT0;
+      const raw = health?.latestSignals[view.item.secid];
+      view.quote = !panel.disabled && raw?.quoteCurrent && !watchSignalPauseReason(current, raw, { scanner: health.scanner })
+        ? currentWatchSignal(current, raw) : null;
+      if (view.prefill && (view.quote?.id !== view.prefill.prefilledSignalId ||
+          view.quote?.levels.quoteObservedAt !== view.prefill.prefilledQuoteObservedAt || view.quote.price !== Number(price.value))) {
+        view.prefill = null;
+        price.value = '';
+        message.textContent = '参考报价已变化，请重新取价或填写实际成交价';
+      }
+      find('quote').disabled = !view.quote;
+      if (panel.disabled) {
+        find('result').textContent = view.sending ? '正在保存…' : '实时跟踪已暂停，请重新核验持仓和行情';
+        return;
+      }
+      const status = current.intradayT0;
+      const leg = view.leg = current.intradayT0Leg;
+      if (view.draft && view.draft.expectedLegId !== (leg?.legId ?? null))
+        message.textContent = '跟踪记录已变化，请先重置输入并核对最新记录';
+      view.expectedPolicy = status?.policySource === 'target' ? status.effectivePolicy : null;
+      policy.value = view.expectedPolicy ?? '';
+      find('effective').textContent = '当前生效 · ' + ({ conservative: '保守', off: '关闭',
+        core_t0: '底仓做 T · 高抛独立观察，低吸仍受大盘和防线限制' }[status?.effectivePolicy] ?? '待核验');
+      find('clear').hidden = !leg;
+      find('renew').hidden = leg?.status !== 'paused_revision';
+      find('save').textContent = leg ? '替换跟踪' : '开始跟踪';
+      find('result').textContent = leg ? legDescription(leg, current.kind) : '暂无跟踪';
+    };
+  }
+
+  function legDescription(leg, kind) {
+    const value = n => n == null ? '待核验' : n.toFixed(kind === 'etf' ? 3 : 2);
+    const parts = [`${leg.mode === 'executed' ? '已成交' : '试算'} · ${leg.legAction === 't_sell' ? '高抛后买回' : '低吸后卖出'} ${leg.refPrice} 元 · ${leg.shares ?? '未知'} 股`];
+    if (leg.quantityWarning) parts.push(leg.quantityWarning);
+    if (leg.reason) parts.push(leg.reason);
+    if (leg.status === 'active') {
+      parts.push('毛差 ' + fmtPct(leg.grossSpreadPct));
+      if (!leg.shares) parts.push('比例费率约 ' + leg.roundTripCostPct.toFixed(3) + '%，未计最低佣金');
+      else {
+        parts.push('估算净差 ' + fmtPct(leg.netSpreadPct));
+        parts.push('保本 ' + (leg.breakevenReachable ? value(leg.breakevenBackPrice) : '今日不可达'));
+        parts.push('+0.8% 目标 ' + (leg.targetReachable ? value(leg.targetBackPrice) : '今日不可达'));
+        if (leg.inTargetZone) parts.push('已进入回接参考区');
+      }
+    }
+    return parts.join(' · ');
+  }
+
   function updateDetail(health) {
     const view = detail;
     if (!view) return;
@@ -73,6 +210,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     view.blocked = !health || changed || expired;
     view.disabled = current && !current.enabled;
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
+    view.updateIntraday?.();
     updateStudy(view, health);
     if (view.blocked) {
       root.textContent = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
@@ -102,7 +240,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       <h3>${sig ? fmtPrice(sig.price) + ' · ' + fmtPct(sig.pctChange) : esc(pause || '待扫描')} ${pnl}</h3>
       ${held ? `<p>账本持有 ${esc(current.holdingShares ?? '未登记')} 股 · 成本 ${fmtPrice(current.costPrice)}</p>` : ''}
       ${renderHoldingDefense(current, sig, {})}
-      ${held ? renderIntradayObservation(sig?.intradayT0) : ''}
+      ${held ? renderIntradayObservation(current.intradayT0 ?? sig?.intradayT0) : ''}
       <p>买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>
       ${sig ? `<strong>${esc(sig.actionLabel)}</strong> ${esc(sig.levels.positionAdvice || sig.levels.reentryHint?.reason || '')}
         <ul>${[...sig.reasons, ...sig.risks].map(r => `<li>${esc(r)}</li>`).join('')}</ul>

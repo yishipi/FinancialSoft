@@ -1,7 +1,7 @@
 import { channelLabel, esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import {
   bindStrategyMigrationActions, buildDashboardTodos, decisionReason, infoTip, OFFLINE_QUOTE_REASON,
-  renderHoldingDefense, renderDimBars, renderPositionBadge, renderSafeMarkdown, renderStrategyMigrationNotice,
+  renderIntradayObservation, renderHoldingDefense, renderDimBars, renderPositionBadge, renderSafeMarkdown, renderStrategyMigrationNotice,
   runPauseQuickAction, showReviewFirst, summarizePortfolio
 } from './shared.js';
 
@@ -145,7 +145,7 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
 
     ${intradayT0.length || (!state.offline && state.data.intradayT0Events?.length) ? `<details class="section section-body" data-detail-id="intraday">
       <summary>日内做 T 参考 · 当前 ${intradayT0.length} 只 · 本次运行内记录</summary>
-      ${intradayT0.map(({item,sig}) => `<p><button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>${esc(sig.intradayT0.label)} · ${esc(sig.intradayT0.reason)}</p>`).join('')}
+      ${intradayT0.map(({item,sig}) => `<p><button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button></p>${renderIntradayObservation(sig.intradayT0)}`).join('')}
       ${(state.data.intradayT0Events || []).map(event => `<p class="hint">${esc(watchlist.find(w => w.id === event.watchId)?.name)} · ${event.action === 't_sell' ? '高抛' : '低吸'}观察 ${fmtTime(event.quoteObservedAt)} ${fmtPrice(event.triggerPrice)} · 触发 ${event.count} 次 · ${event.changePct == null ? '待核验' : '截至 ' + fmtTime(event.comparedAt) + ' 价差 ' + fmtPct(event.changePct)}</p>`).join('')}
     </details>` : ''}
     ${reviewFirst ? reviewCard : ''}

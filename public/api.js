@@ -1,4 +1,7 @@
 const commands = {
+  setIntradayPolicy: '/api/intraday-t0/policy',
+  saveIntradayLeg: '/api/intraday-t0/leg',
+  clearIntradayLeg: '/api/intraday-t0/leg/clear',
   scanNow: '/api/scan/now',
   scanTarget: '/api/scan/target',
   setScanEnabled: '/api/scan/toggle',

@@ -76,6 +76,11 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
             </select>
           </label>
           <label class="check full"><input name="alertOnMarketSignal" type="checkbox" ${s.alertOnMarketSignal ? 'checked' : ''}> 大盘触发买卖信号时自动推送</label>
+          ${state.data.capabilities?.coreIntradayT0 ? `<label class="full">默认持仓做 T 模式
+            <select name="intradayT0DefaultPolicy">${[['conservative','保守（随主策略）'],['off','关闭'],['core_t0','底仓做 T']]
+              .map(([key,title]) => `<option value="${key}" ${s.intradayT0DefaultPolicy === key ? 'selected' : ''}>${title}</option>`).join('')}</select>
+            <span class="hint">可在持仓详情单独设置，当前覆盖 ${state.data.intradayT0PolicySummary?.overridden ?? 0} 只持仓</span>
+          </label>` : ''}
           ${Object.hasOwn(s, 'alertOnIntradayT0') ? `<label class="check full"><input name="alertOnIntradayT0" type="checkbox" ${s.alertOnIntradayT0 ? 'checked' : ''}> 日内做 T 独立提醒（须开启自选提醒，按渠道冷却至少 60 分钟，仅本次运行内记忆，失败后 5 分钟重试）</label>` : ''}
           <label class="check full"><input name="alertOnWatchlistSignal" type="checkbox" ${s.alertOnWatchlistSignal ? 'checked' : ''}> 自选标的触发买卖信号/移动止盈/卖后回接时自动推送</label>
         </div>
@@ -297,6 +302,8 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
     strongSellThreshold: Number(form.elements.strongSellThreshold.value),
     alertMinLevel: form.elements.alertMinLevel.value,
     alertOnMarketSignal: form.elements.alertOnMarketSignal.checked,
+    ...(state.data.capabilities?.coreIntradayT0 && form.elements.intradayT0DefaultPolicy &&
+      { intradayT0DefaultPolicy: form.elements.intradayT0DefaultPolicy.value }),
     ...(form.elements.alertOnIntradayT0 && { alertOnIntradayT0: form.elements.alertOnIntradayT0.checked }),
     alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked,
     tradingCosts: {
