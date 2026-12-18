@@ -659,6 +659,9 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 .compact-ledger tr.row-risk-warn td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
 .compact-ledger tr.row-risk-buy td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .ledger-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.t0-check .t0-suit { margin-left: 6px; }
+.t0-check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px,100%), 1fr)); gap: 6px 14px; margin: 10px 0; color: var(--muted); font-size: 13px; }
+.t0-check-grid b { color: var(--ink); }
 .core-t0-badge { font-size: 11px; padding: 1px 6px; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); }
 .t0-target-hint { color: var(--down); font-weight: 600; margin-top: 2px; }
 .ledger-price-hero { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }

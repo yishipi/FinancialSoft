@@ -1,6 +1,30 @@
 import { mountBacktestKlineChart, mountIntradayTimelineChart } from './components/klineChart.js';
+import { suitabilityBadge } from './views/watchlist.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
 import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, formatFinancialStatus, formatIntelError, formatNewsMissingReason, matchExistingWatchItem, renderAiObservations, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
+
+/** 显示当次健康快照的试算依据，不读旧信号或覆盖用户表单。 */
+function suitabilityCard(item) {
+  const s = item.t0Suitability;
+  if (!s) return '';
+  if (s.grade === 'unavailable') return `<p class="hint">做 T 适配度 · ${esc(s.unavailableReason)}</p>`;
+  const basis = { half_holding: '半仓', full_holding: '整份可试算持仓', min_lot_fallback: '不足一手，按最小数量',
+    default_notional: '按约两万元' }[s.sampleBasis];
+  const amount = s.avgAmount10dYuan == null ? '样本不足' : (s.avgAmount10dYuan / 1e8).toFixed(2) + ' 亿元';
+  const cost = s.zeroCost ? '零成本' : s.effectiveRoundTripCostPct.toFixed(3) + '% · 振幅覆盖 ' +
+    s.ampToCostRatio.toFixed(2) + ' 倍' + (s.minCommissionImpact ? ' · 受最低佣金影响' : '');
+  const tr = item.kind === 'etf' ? 'ETF 不计换手' : s.turnoverRatePct == null ? '暂无有效换手' : s.turnoverRatePct.toFixed(2) + '%';
+  return `<section class="drawer-card mt-8 t0-check">
+    <strong>做 T 适配度体检</strong> ${suitabilityBadge(s)}
+    <div class="t0-check-grid">
+      <span>近 ${s.sampleDays} 日均振幅 <b>${s.avgAmp10dPct.toFixed(2)}%</b> · 截至 ${esc(s.asOfTradeDate)}</span>
+      <span>估算日均额 <b>${amount}</b> · ${s.liquidityValidDays} 日有效</span>
+      <span>往返成本 <b>${cost}</b></span><span>折算全日换手 <b>${tr}</b></span>
+    </div>
+    <p>${s.liveQuoteValid ? '实时价' : '历史收盘参考'} ${fmtPrice(s.refPrice)} · ${basis}试算 ${s.sampleShares} 股 · 本金约 ${s.sampleNotionalYuan.toLocaleString('zh-CN')} 元</p>
+    <p class="hint">历史回放默认按整份底仓试算。适配度仅衡量波动、流动性与摩擦成本，不代表盈利概率，不替代盘中风控与主防线。</p>
+  </section>`;
+}
 
 /** 管理共用编辑弹窗和各类表单提交。 */
 export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction, locateWatchItem }) {
@@ -830,6 +854,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       </div>` : ''}
       ${held ? renderPriceSafetyRuler(current, sig) : ''}
       ${renderHoldingDefense(current, sig, {})}
+      ${health.capabilities?.intradayT0Suitability ? suitabilityCard(current) : ''}
       ${held ? renderIntradayObservation(current.intradayT0 ?? sig?.intradayT0) : ''}
       <div class="drawer-card mt-8">
         <p class="hint">买目标 ${fmtPrice(current.targetBuyPrice)} · 卖目标 ${fmtPrice(current.targetSellPrice)} · 手设止损 ${fmtPrice(current.stopLossPrice)}</p>

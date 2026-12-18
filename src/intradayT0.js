@@ -1,4 +1,6 @@
-import { AppError, normalizeTradableSymbol } from './input.js';
+import { AppError, hasValidOhlc, normalizeTradableSymbol } from './input.js';
+import { priceTick } from './priceBasis.js';
+import { prepareDailyReplay } from './market/replay.js';
 import { barsBeforeQuoteDate, getMarketSession, getShanghaiTime, isMarketQuoteCurrent } from './tradingClock.js';
 import { canSellOnPurchaseDay, getExchangeLimitPrices } from './market/exchangeRules.js';
 import { isChandelierExitSignal } from './signalActions.js';
@@ -8,15 +10,77 @@ const EPS = 1e-9;
 const positive = n => Number.isFinite(n) && n > 0;
 const half = m => m >= 570 && m < 690 ? 1 : m >= 780 && m < 897 ? 2 : 0;
 
+/** 连续原价窗口先配前收再筛样本。零量日不计振幅，缺量仍保留价格证据。 */
+export function computeRollingAmplitude(rawBars, { window = 10, minBars = 5, corporateActions } = {}) {
+  const samples = [];
+  let suspendedCount = 0, missingVolumeCount = 0;
+  for (let i = rawBars.length - 1; i >= 1 && samples.length < window; i--) {
+    const bar = rawBars[i];
+    const ref = corporateActions?.get(bar.date)?.exRightPrevClose ?? rawBars[i - 1].close;
+    if (!positive(ref) || !hasValidOhlc(bar)) continue;
+    if (bar.volume === 0) { suspendedCount++; continue; }
+    if (bar.volume == null) missingVolumeCount++;
+    samples.push({ date: bar.date, pct: (bar.high - bar.low) / ref * 100 });
+  }
+  const sampleDays = samples.length;
+  const sorted = samples.map(s => s.pct).sort((a,b) => a - b);
+  const mid = Math.floor(sampleDays / 2);
+  const ready = sampleDays >= minBars && sampleDays > 0;
+  return { basisVersion: 1, asOfTradeDate: rawBars.at(-1)?.date ?? null, sampleDays,
+    windowDates: samples.map(s => s.date).reverse(), suspendedCount, missingVolumeCount,
+    avgAmpPct: ready ? sorted.reduce((sum,x) => sum + x, 0) / sampleDays : null,
+    medianAmpPct: ready ? (sorted[mid] + sorted[Math.floor((sampleDays - 1) / 2)]) / 2 : null,
+    prevAmpPct: samples[0]?.pct ?? null };
+}
+
+/** 体检、扫描和回放共享原价分段，截止日不包含当前信号日。 */
+export function amplitudeWindow(history, kind, holidays, beforeDate, replay) {
+  const raw = history.raw;
+  const end = beforeDate ? raw.findLastIndex(b => b.date < beforeDate) : raw.length - 1;
+  if (end < 0) return computeRollingAmplitude([]);
+  const basis = replay ?? prepareDailyReplay({ rawBars: raw, adjustedBars: history.adjusted, kind, holidays,
+    allowCorporateActions: kind === 'stock', unverifiedBoundaryDates: history.unverifiedBoundaryDates });
+  const start = basis.days.get(raw[end].date).start;
+  return computeRollingAmplitude(raw.slice(start, end + 1), { corporateActions: basis.corporateActions });
+}
+
+/** 仅用于均价回归的历史振幅初筛。 */
+export function enoughRollingAmplitude(avg, kind, cost) {
+  return Number.isFinite(avg) && avg + EPS >= (kind === 'etf' ? Math.max(1.1, cost * 4) : Math.max(2, cost * 5));
+}
+
+/** 报价均价只作诊断。精确额矛盾时不得拿舍入金额替代。 */
+export function computeVerifiedQuoteVwap(quote, symbol) {
+  if (symbol.kind === 'index') return { vwap: null, precision: null, reason: 'index_excluded' };
+  if (quote.amountConflict) return { vwap: null, precision: 'conflict', reason: 'amount_conflict' };
+  const tencent = ['gateway-tencent','tencent-sandbox'].includes(quote.source);
+  const exact = positive(quote.exactAmount);
+  const amount = exact ? quote.exactAmount : quote.amount;
+  const precision = exact ? 'exact' : (quote.amountPrecision ?? (tencent ? 'wan' : 'exact'));
+  const reject = reason => ({ vwap: null, precision, reason });
+  if (![amount, quote.volume, quote.low, quote.high].every(positive) || quote.high < quote.low) return reject('missing_fields');
+  if (precision === 'wan' && amount < 5e6) return reject('wan_precision_insufficient');
+  let unit = quote.volumeUnit;
+  if (!unit && tencent) unit = symbol.kind === 'stock' && symbol.code.startsWith('688') ? 'share' : 'lot';
+  if (!unit && ['sina-sandbox','eastmoney-sandbox','gateway-eastmoney','hithink'].includes(quote.source)) unit = 'lot';
+  if (unit !== 'lot' && unit !== 'share') return reject('unknown_volume_unit');
+  const price = amount / (quote.volume * (unit === 'lot' ? 100 : 1));
+  const tol = priceTick(symbol.kind) / 2 + 1e-8;
+  return price >= quote.low - tol && price <= quote.high + tol
+    ? { vwap: +price.toFixed(4), precision, reason: null } : reject('out_of_range');
+}
+
 /** 保存本轮短线实际使用的前柱和盘口，不把可变偏好写进波段决策。 */
-export function intradayEvidence(item, { dailyKline = [], quote }, signal) {
+export function intradayEvidence(item, { dailyKline = [], quote, rawAmplitude }, signal) {
   const prev = barsBeforeQuoteDate(dailyKline, quote.quoteDate).at(-1);
   const { open, high, low, prevClose } = quote;
   const limits = getExchangeLimitPrices(prevClose, item.code, item.kind, quote.quoteDate);
+  const { vwap, precision, reason } = computeVerifiedQuoteVwap(quote, item);
   return {
     version: 1,
     prevBar: prev ? { date: prev.date, high: prev.high, low: prev.low, close: prev.close } : null,
-    quote: { open, high, low, prevClose,
+    avgAmp10dPct: rawAmplitude?.avgAmpPct ?? null, avgAmpAsOfDate: rawAmplitude?.asOfTradeDate ?? null,
+    quote: { open, high, low, prevClose, vwap, vwapPrecision: precision, vwapReason: reason,
       limitDown: quote.limitDown > 0 ? quote.limitDown : limits.limitDown,
       limitUp: quote.limitUp > 0 ? quote.limitUp : limits.limitUp },
     targetHmmState: signal.shortTerm?.regime?.state ?? null,

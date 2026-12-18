@@ -1,5 +1,6 @@
 import { AppError, busyError, hasValidOhlc, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeSymbol, requireListedSymbolName } from './input.js';
 import { matchesFinalQuote, priceTick } from './priceBasis.js';
+import { amplitudeWindow } from './intradayT0.js';
 import { expectedTradingDates, getShanghaiTime, latestCompletedTradingDate, isMarketQuoteCurrent, quoteTradePendingReason, parseHolidays, tradingDateEvidence } from './tradingClock.js';
 import { CHANDELIER_ATR_LOOKBACK, chandelierHistoryStart, hasChandelierCheckpoint, holdingValuationStatus, positionBasisTimestamp, toShanghaiDateStr } from './positionRisk.js';
 import { MarketHistory, extractSegmentedHistory, isPositionHistoryUsable, marketBasisBreaks, marketHistoryVersion } from './market/history.js';
@@ -393,6 +394,8 @@ export class SandboxMarketCollector {
         capturedAt: new Date(observedAt).toISOString(), source: quote.source, watchItem, quote, hithinkEpoch,
         quoteUnverified, verificationRequired, quoteDependencies,
         dailyKline: continuous.bars, dailyKlineAligned: daily.aligned === true, dailyKlineError,
+        rawAmplitude: watchItem.positionStatus === 'holding' && daily.aligned && !quoteUnverified
+          ? amplitudeWindow(snapshot, kind, holidays, quote.quoteDate) : null,
         dailyHistoryGap: continuous.break ?? (snapshot.historicalExcludedThrough &&
           { date: snapshot.historicalExcludedThrough, type: 'unverified_ex_right' }),
         marketHistoryInvalidated: snapshot.invalidated,
@@ -1060,13 +1063,25 @@ function checkedAnnouncements(items, dateField) {
   });
 }
 
-/** 实时分钟窗口至少应覆盖该行情日已结束的最近一柱。 */
+/** 腾讯明细额独立核量与比对，不改变资金净占比等既有消费者的万元口径。 */
+function tencentAmountEvidence(fields, amount) {
+  const parts = (fields[35] ?? '').split('/');
+  if (parts.length < 3) return { exactAmount: null, amountPrecision: 'wan', amountConflict: false };
+  const volume = toNum(parts[1]), exact = toNum(parts[2]);
+  const diff = Math.abs(exact - amount);
+  const valid = volume > 0 && volume === toNum(fields[6]) && exact > 0 &&
+    (amount > 10000 ? diff <= 10000 && diff <= amount * 0.05 : exact <= 15000);
+  return { exactAmount: valid ? exact : null, amountPrecision: valid ? 'exact' : 'conflict', amountConflict: !valid };
+}
+
+/** 解析腾讯盘口并保留独立均价诊断证据。 */
 export function parseTencentQuotePayload(rawStr, fallbackName = '', expectedCode = '', kind) {
   const p = String(rawStr || '').split('~');
   const code = String(p[2] || '').trim();
   const price = toNum(p[3]);
   const prevClose = toNum(p[4]);
   const quoteDate = parseTencentQuoteDate(p[30]);
+  const amount = (toNum(p[37]) || 0) * 10_000;
   // 严格校验：必须包含正数当前价 price、合法交易日期 quoteDate，且代码与请求代码一致（防止空壳或错位报价阻断东财回退）
   if (!code || price == null || price <= 0 || !quoteDate) return null;
   if (expectedCode && code !== expectedCode) return null;
@@ -1086,7 +1101,8 @@ export function parseTencentQuotePayload(rawStr, fallbackName = '', expectedCode
     limitUp: kind === 'index' && toNum(p[47]) === -1 ? null : toNum(p[47]),
     limitDown: kind === 'index' && toNum(p[48]) === -1 ? null : toNum(p[48]),
     volume: toNum(p[6]),
-    amount: (toNum(p[37]) || 0) * 10_000,
+    amount, ...tencentAmountEvidence(p, amount),
+    volumeUnit: kind === 'stock' && code.startsWith('688') ? 'share' : 'lot',
     volumeRatio: toNum(p[49]),
     change: toNum(p[31]),
     pctChange: toNum(p[32]),

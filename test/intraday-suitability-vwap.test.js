@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startApp } from '../src/main.js';
+import { normalizeSymbol } from '../src/input.js';
+import { FinancialStore } from '../src/store.js';
+import { parseTencentQuotePayload, SandboxMarketCollector } from '../src/marketData.js';
+import { analyzeTarget } from '../src/analyzer.js';
+import { latestCompletedTradingDate, parseHolidays } from '../src/tradingClock.js';
+import { amplitudeWindow, computeRollingAmplitude, computeVerifiedQuoteVwap, intradayEvidence } from '../src/intradayT0.js';
+import { computeT0HistoricalStats, evaluateT0Suitability, T0SuitabilityHistoryCache } from '../src/intradaySuitability.js';
+import { finalizedTestHistory } from './fixtures/published-daily.mjs';
+
+const date = '2026-12-18';
+const at = time => Date.parse(date + 'T' + time + ':00+08:00');
+const now = at('10:30');
+const stock = normalizeSymbol('sh600789');
+const item = { ...stock, id: 'a', name: '样本', enabled: true, decisionRevision: 3, positionStatus: 'holding', holdingShares: 1000 };
+const history = [];
+let cursor = date;
+for (let i = 0; i < 32; i++) {
+  cursor = latestCompletedTradingDate(Date.parse(cursor + 'T09:00:00+08:00'));
+  history.unshift({ date: cursor, open: 10, high: 10.2, low: 9.8, close: 10, volume: 240000 });
+}
+const snapshot = (raw = history, adjusted = raw) => finalizedTestHistory({ raw, adjusted, kind: 'stock', valid: true,
+  sources: ['sina','sina'], priceRevision: 1, revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] });
+const stats = computeT0HistoricalStats({ symbol: stock, history: snapshot(), holidays: [] });
+const grade = (extra = {}) => evaluateT0Suitability({ symbol: stock, watchItem: item, historicalStats: stats, now, holidays: [], ...extra });
+const near = (a,b) => assert.ok(Math.abs(a-b) < 1e-8, a + ' != ' + b);
+
+function tencent(symbol, detail, lots = 5000) {
+  const fields = [];
+  Object.assign(fields, { 1:'测试股份',2:symbol.code,3:10,4:10,5:10,6:lots,30:'20261218103000',33:10.2,34:9.8,35:detail,37:500 });
+  return parseTencentQuotePayload(fields.join('~'), '', symbol.code, symbol.kind);
+}
+
+test('T1.1 独立腾讯金额与股/手单位，资金流临界评分不变', async t => {
+  for (const code of ['sh688981','sh601319','sz300627','sh512880','bj920001']) {
+    const sym = normalizeSymbol(code);
+    const volume = code === 'sh688981' ? 500000 : 5000;
+    const quote = tencent(sym, '10/' + volume + '/5004800', volume);
+    assert.equal(quote.amount, 5000000);
+    const sina = { source:'sina-sandbox', volume:5000, amount:5004800, low:9.8, high:10.2 };
+    assert.deepEqual(computeVerifiedQuoteVwap(quote,sym),computeVerifiedQuoteVwap(sina,sym));
+    assert.equal(computeVerifiedQuoteVwap(quote,sym).vwap,10.0096);
+  }
+  for (const invalid of ['10/4999/5004800','10/5000/6000000','10/5000/NaN'])
+    assert.equal(computeVerifiedQuoteVwap(tencent(stock,invalid),stock).reason,'amount_conflict');
+  const gateway = { source:'gateway-tencent', amount:4990000, volume:5000, low:9.8, high:10.2 };
+  assert.equal(computeVerifiedQuoteVwap(gateway,stock).reason,'wan_precision_insufficient');
+  assert.equal(computeVerifiedQuoteVwap(gateway,{kind:'index'}).reason,'index_excluded');
+  assert.equal(computeVerifiedQuoteVwap({...gateway,source:'unknown'},stock).reason,'unknown_volume_unit');
+  const store = new FinancialStore(':memory:');
+  t.after(() => store.close());
+  const collector = new SandboxMarketCollector(null, store, { marketMode:'direct', now:()=>now });
+  collector.fetchMainFlow = async () => ({ mainNetInflow:399800, quoteDate:date, quoteObservedAt:now });
+  collector.fetchAnnouncementsCached = async () => [];
+  collector.history.read = async (_ctx,_sym,_limit,opts) => opts.useSnapshot ? opts.useSnapshot(snapshot()) : snapshot();
+  async function run(detail) {
+    collector.fetchQuoteWithFallback = async () => tencent(stock,detail);
+    const bundle = await collector.collectTargetBundle({...stock, name:item.name,positionStatus:'flat'});
+    assert.equal(bundle.quote.mainNetRatio,8);
+    return analyzeTarget(bundle,null,store.settings());
+  }
+  const old = await run(''), precise = await run('10/5000/5004800');
+  for (const k of ['score','action','dimensions','shortTerm','reasons','risks']) assert.deepEqual(precise[k],old[k]);
+});
+
+test('T1.2 先配前收，原价派现、零量和未知量分开，盘中证据截至 T-1', () => {
+  const raw = history.slice(-11);
+  const final = {date,open:9,low:8.82,high:9.18,close:9,referencePrevClose:9,volume:100};
+  const adjusted = raw.map(b => ({...b, open:9,high:9.2,low:8.8,close:9}));
+  const h = snapshot([...raw,final],[...adjusted,{...final,exRightPreviousDate:raw.at(-1).date,exRightDistribution:'10派10元'}]);
+  const amp = amplitudeWindow(h,'stock',[],date);
+  near(amp.avgAmpPct,4);
+  near(amplitudeWindow(h,'stock',[]).prevAmpPct,4);
+  const ev = intradayEvidence(item,{ rawAmplitude:amp,quote:tencent(stock,'10/5000/5004800'),dailyKline:adjusted },{});
+  assert.equal(ev.avgAmpAsOfDate,raw.at(-1).date);
+  assert.equal(ev.avgAmp10dPct,stats.amp.avgAmpPct);
+  assert.equal(ev.quote.vwap,10.0096);
+  const short = computeRollingAmplitude([...raw.slice(0,4),{...raw[4],volume:0},{...raw[5],volume:null}]);
+  assert.deepEqual([short.sampleDays,short.suspendedCount,short.missingVolumeCount,short.avgAmpPct],[4,1,1,null]);
+});
+
+test('T1.3 交易费、零费用 ETF、锁仓和固定窗口流动性', () => {
+  const cheap = grade({ watchItem:{...item,holdingShares:100}, historicalStats:{...stats,lastRawClose:1} });
+  near(cheap.effectiveRoundTripCostPct,10.24995);
+  assert.equal(cheap.grade,'unsuitable');
+  assert.ok(cheap.minCommissionImpact);
+  const etf = normalizeSymbol('sh512880');
+  const free = grade({symbol:etf,watchItem:{...item,...etf},settings:{tradingCosts:{commissionRate:0,minCommission:0,slippageRate:0}}});
+  assert.deepEqual([free.zeroCost,free.ampToCostRatio,free.factors.cost,free.grade,free.missingFactors],[true,null,100,'suitable',[]]);
+  const star = normalizeSymbol('sh688981');
+  assert.equal(grade({symbol:star,watchItem:{...item,...star,holdingShares:300}}).sampleShares,300);
+  assert.equal(grade({watchItem:{...item,sellableShares:0}}).sampleShares,500);
+  const h = snapshot(history.map((b,i)=>({...b,volume:i>=26 ? null : 24000000})));
+  const limited = computeT0HistoricalStats({symbol:star,history:{...h,sources:['tencent']},holidays:[]});
+  assert.equal(limited.liquidityValidDays,4);
+  assert.equal(limited.avgAmount10dYuan,null);
+  assert.equal(grade({historicalStats:limited}).grade,'cautious');
+  const prior = history.slice(-10).map(b=>({...b,volume:24000000}));
+  const post = {date,open:5,high:5.1,low:4.9,close:5,referencePrevClose:5,volume:48000000};
+  const adjusted = prior.map(b=>({...b,open:5,high:5.1,low:4.9,close:5}));
+  const split = snapshot([...prior,post],[...adjusted,{...post,exRightPreviousDate:prior.at(-1).date,exRightDistribution:'10送10股'}]);
+  split.sources=['tencent'];
+  const starStats=computeT0HistoricalStats({symbol:star,history:split,holidays:[]});
+  near(starStats.avgAmount10dYuan,240000000);
+  near(starStats.amp.avgAmpPct,4);
+});
+
+test('T1.4 仅有效实时报价参与换手率和费用，过期及暂停回退定稿', () => {
+  const signal = { quoteCurrent:true, price:11,levels:{watchId:item.id,decisionRevision:3,quoteObservedAt:now,
+    quoteDate:date,reviewEvidence:{turnoverRate:1.5}} };
+  assert.equal(grade({signal}).turnoverRatePct,6);
+  assert.equal(grade({signal:{...signal,levels:{...signal.levels,quoteObservedAt:at('09:35')}},now:at('09:35')}).turnoverRatePct,null);
+  for (const change of [{now:at('10:36')},{now:at('15:05')},{marketPaused:true},{targetPaused:true},
+    {signal:{...signal,quoteCurrent:false,referenceQuoteCurrent:true}},{signal:{...signal,levels:{...signal.levels,decisionRevision:4}}}]) {
+    const s = grade({signal,...change});
+    assert.deepEqual([s.refPrice,s.priceBasis,s.turnoverRatePct],[10,'historical_close',null]);
+  }
+});
+
+test('T1.5 分段及不可评估门禁', () => {
+  for (const patch of [{enabled:false},{name:'*ST测试'},{valuationBasisPending:true},{pendingValuationRebaseDate:date}])
+    assert.equal(grade({watchItem:{...item,...patch}}).grade,'unavailable');
+  assert.equal(grade({historicalStats:null}).score,null);
+  for (const [avg,points] of [[4.5,100],[6,100],[7,90],[8,80]]) {
+    assert.equal(grade({historicalStats:{...stats,amp:{...stats.amp,avgAmpPct:avg}}}).factors.amp,points);
+  }
+  const etf = normalizeSymbol('sh512880');
+  for (const [avg,points] of [[3,100],[4,100],[4.5,90],[5,80]]) {
+    assert.equal(grade({symbol:etf,watchItem:{...item,...etf},historicalStats:{...stats,amp:{...stats.amp,avgAmpPct:avg}}}).factors.amp,points);
+  }
+  for (const [turnoverRate,points] of [[5,65],[5.625,50],[6.25,35]]) {
+    const signal={price:10,quoteCurrent:true,levels:{watchId:item.id,decisionRevision:3,quoteObservedAt:now,quoteDate:date,reviewEvidence:{turnoverRate}}};
+    assert.equal(grade({signal}).factors.tr,points);
+  }
+});
+
+test('T1.6 原价起点前移即重算，暖态零额外读库，失去证明停止显示', t => {
+  const store = new FinancialStore(':memory:');
+  t.after(()=>store.close());
+  store.syncMarketMode('sandbox');
+  const cache = new T0SuitabilityHistoryCache();
+  const run = () => cache.get(store,stock,now,[]);
+  const reads = t.mock.method(store,'readMarketHistory');
+  for (const n of [5,6,11]) {
+    store.publishMarketHistory(stock,snapshot(history.slice(-n)));
+    reads.mock.resetCalls();
+    assert.equal(run().ready,n>=6);
+    if (n>=6) assert.equal(run().amp.sampleDays,n-1);
+    run();
+    assert.equal(reads.mock.callCount(),1);
+  }
+  assert.equal(cache.get(store,stock,at('15:05'),[]),null);
+  store.publishMarketHistory(stock,{...snapshot(),finalizedVendors:['sina']});
+  assert.equal(run(),null);
+});
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(),'finsoft-suit-'));
+  const app = await startApp({ root, port:0,autoSchedule:false,autoDailyReview:false,collectorFactory:()=>({now:()=>now}) });
+  t.after(async()=>{await app.close(); await rm(root,{recursive:true,force:true});});
+  const headers = {Origin:app.origin,'Content-Type':'application/json'};
+  const session = await fetch(app.origin+'/api/session',{method:'POST',headers,body:JSON.stringify({token:new URL(app.launchUrl).hash.split('=')[1]})});
+  assert.equal(session.status,200);
+  headers.Authorization = 'Bearer '+(await session.json()).session;
+  const get = async path => {
+    const res = await fetch(app.origin+path,{headers});
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  const add = sym => {
+    const row = app.store.saveWatchItem({...sym,name:'体检样本'});
+    app.store.publishMarketHistory(sym,finalizedTestHistory(snapshot(),parseHolidays(app.store.settings().holidays)));
+    return row;
+  };
+  return {...app,get,add};
+}
+
+test('T1.6 20/100/300 只的状态接口冷暖读库与全量/健康态一致', async t => {
+  for (const n of [20,100,300]) {
+    const {store,get,add} = await fixture(t);
+    const rows=[];
+    const reads=t.mock.method(store,'readMarketHistory');
+    while(rows.length<n) rows.push(add(normalizeSymbol('sh'+(601000+rows.length))));
+    const measure = async path => {
+      reads.mock.resetCalls();
+      const begin=performance.now();
+      const state=await get(path);
+      const ms=Math.round(performance.now()-begin);
+      const count=reads.mock.callCount();
+      const extra=reads.mock.calls.filter(call=>call.stack.stack.includes('T0SuitabilityHistoryCache.get')).length;
+      return {state,count,extra,ms};
+    };
+    const cold=await measure('/api/state');
+    const warm=await measure('/api/state');
+    const health=await measure('/api/state?health=1');
+    t.diagnostic(JSON.stringify({n,cold:cold.ms,warm:warm.ms,health:health.ms,reads:[cold.count,warm.count,health.count],
+      suitabilityReads:[cold.extra,warm.extra,health.extra]}));
+    assert.equal(cold.extra,n);
+    assert.equal(warm.extra,0);
+    assert.equal(health.extra,0);
+    assert.ok(health.state.capabilities.intradayT0Suitability);
+    const ratings = data => data.watchlist.map(w=>w.t0Suitability);
+    assert.deepEqual(ratings(warm.state),ratings(health.state));
+    assert.equal(ratings(health.state).filter(r=>r.grade==='suitable').length,n);
+  }
+});
+
+test('T1.7 自选与抽屉只读体检，旧能力位隐藏', {skip:process.env.FINSOFT_BROWSER_TESTS!=='1'},async t=>{
+  const {sandbox,issueLaunchUrl,add}=await fixture(t);
+  const row=add(stock);
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({executablePath:sandbox.findChrome(),headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  page.setDefaultTimeout(7000);
+  let compatible=true;
+  await page.route('**/api/state*',async route=>{
+    const response=await route.fetch();
+    const json=await response.json();
+    if(!compatible) delete json.capabilities.intradayT0Suitability;
+    await route.fulfill({response,json});
+  });
+  for(const enabled of [true,false]){
+    compatible=enabled;
+    await page.goto('about:blank');
+    await page.goto(issueLaunchUrl());
+    await page.locator('nav [data-view=watchlist]').click();
+    const name=page.locator('button.stock-name[data-detail-watch="'+row.id+'"]');
+    await name.waitFor();
+    assert.equal(await page.locator('.t0-suit').count(),Number(enabled));
+    await name.click();
+    await page.locator('[data-live] .drawer-hero').waitFor();
+    assert.equal(await page.locator('.t0-check').count(),Number(enabled));
+    assert.equal(await page.locator('.t0-check [style]').count(),0);
+  }
+  await page.unrouteAll({behavior:'wait'});
+  await page.close();
+});

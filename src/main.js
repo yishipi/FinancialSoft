@@ -6,6 +6,7 @@ import { AiInsights } from './aiInsights.js';
 import { IntradayArchive } from './intradayArchive.js';
 import { intradayChart } from './intradayChart.js';
 import { intradayReplayQuery } from './intradayReplayService.js';
+import { evaluateT0Suitability, T0SuitabilityHistoryCache } from './intradaySuitability.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createPipeServer } from 'node:net';
@@ -335,6 +336,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   } catch (error) {
     console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
   }
+  const suitability = runtime.suitability = new T0SuitabilityHistoryCache();
   const studies = runtime.studies = new AutoBacktest(store, {
     now: () => collector.now?.() ?? Date.now(),
     busy: () => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || runtime.modeChange || collector.history?.pending?.size
@@ -511,6 +513,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           intradayRetention: runtime.intraday?.retentionStatus(settings) ?? null,
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
+            intradayT0Suitability: true,
             marketIntel:true, marketNewsRefresh:true,
             aiMarketBrief:true, aiNoticeAudit:true, aiScreenerComment:true, reviewResearchSummary:true,
             intradayRetentionDays: Boolean(runtime.intraday),
@@ -531,6 +534,9 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           const signal = displaySignals[item.secid];
           const targetPause = status.targetDataErrors?.[item.secid];
           const marketPause = status.marketDataError || status.marketDecisionError;
+          item.t0Suitability = evaluateT0Suitability({ symbol: item, watchItem: item, settings, now, holidays, signal,
+            marketPaused: marketPause, targetPaused: targetPause,
+            historicalStats: item.enabled ? suitability.get(store, item, now, holidays) : null });
           const context = { watchItem: item, signal, settings, now, holidays, marketPause, targetPause, marketSignal: currentMarketSignal };
           const observation = evaluateIntradayT0Status(context);
           if (item.positionStatus === 'holding') item.intradayT0 = observation;

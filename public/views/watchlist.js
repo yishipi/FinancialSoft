@@ -5,6 +5,16 @@ import {
   summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
 
+/** 体检仅用于选票参考，不复用波段的买卖动作色。 */
+export function suitabilityBadge(s) {
+  if (!s || s.grade === 'unavailable') return '';
+  const label = { suitable: '高适配', cautious: '谨慎观察', unsuitable: '不建议做 T' }[s.grade];
+  const cost = s.zeroCost ? '零成本' : s.ampToCostRatio.toFixed(1) + ' 倍成本';
+  const amount = s.avgAmount10dYuan == null ? '成交额不足样本' : '日均约 ' + (s.avgAmount10dYuan / 1e8).toFixed(2) + ' 亿';
+  const title = '做 T 适配度 · 近 ' + s.sampleDays + ' 日均振幅 ' + s.avgAmp10dPct.toFixed(2) + '% · ' + amount + ' · ' + cost;
+  return `<span class="badge t0-suit ${s.grade === 'suitable' ? 'ok' : s.grade === 'cautious' ? 'warn' : ''}" title="${esc(title)}">T · ${esc(label)} ${s.score}</span>`;
+}
+
 /** 渲染自选列表、账户持仓汇总及持仓操作。 */
 export function renderWatchlist(context) { renderLedger(context, false); }
 export function renderPositions(context) { renderLedger(context, true); }
@@ -100,6 +110,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                     <div class="ledger-title-line">
                       <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
                       ${!positions ? renderPositionBadge(item) : ''}
+                      ${!state.offline && state.data.capabilities?.intradayT0Suitability ? suitabilityBadge(item.t0Suitability) : ''}
                       ${state.data.capabilities?.coreIntradayT0 && item.intradayT0?.effectivePolicy === 'core_t0' ? '<span class="badge core-t0-badge">底仓T</span>' : ''}
                     </div>
                     ${state.data.capabilities?.coreIntradayT0 && !state.offline && !paused && item.intradayT0Leg?.inTargetZone === true
