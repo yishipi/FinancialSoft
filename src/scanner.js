@@ -732,6 +732,7 @@ export class MarketScanner {
     this.#setScanPause('MARKET', marketPause, scanStartedAt);
     if (this.marketDataError) results.errors.push({ target: '大盘', error: this.marketDataError });
     results.market = marketSignal;
+    if (accepted && !marketPause && !this.marketDataError) this.marketIntel?.observe(overview, marketSignal);
     if (accepted && await this.maybeAlert(marketSignal, marketSignal, { suppressPerSignalAlert })) results.alertsSent++;
   }
 

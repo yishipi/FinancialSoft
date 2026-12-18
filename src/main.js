@@ -1,6 +1,7 @@
 import { weightedTradeCost } from '../public/format.js';
 import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
+import { MarketIntelService, intelWindow, intelUnavailable } from './marketIntelService.js';
 import { IntradayArchive } from './intradayArchive.js';
 import { intradayChart } from './intradayChart.js';
 import { intradayReplayQuery } from './intradayReplayService.js';
@@ -343,6 +344,16 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     hithinkClient: collector.hithinkClient, fetchImpl: screenerFetch
   });
 
+  try {
+    runtime.intel = new MarketIntelService(join(directory,'finsoft-intel.sqlite'), {
+      client:collector.hithinkClient, now:() => collector.now?.() ?? Date.now(),
+      settings:() => store.settings({ strict:true }), domain:() => store.activeSourceDomain ?? collector.sourceDomain,
+      holidays:now => scanner.effectiveHolidays(store.settings(),now), fetchImpl:screenerFetch,
+      busy:() => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || !!runtime.modeChange || !!runtime.closing
+    });
+    scanner.marketIntel = runtime.intel;
+  } catch { console.warn('市场研判库不可用，主扫描继续运行'); }
+
   const api = createApiRoutes({
     intraday: runtime.intraday,
     store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
@@ -382,6 +393,21 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      if ((request.method === 'GET' && urlPath === '/api/market/intel') ||
+          (request.method === 'POST' && urlPath === '/api/market/news/refresh')) {
+        if (request.method === 'POST') requireConsoleOrigin(request,origin);
+        if (!runtime.intel) throw intelUnavailable();
+        const windows = new URL(request.url,origin).searchParams.getAll('window');
+        if (windows.length > 1 || windows.length && !/^[135]$/.test(windows[0])) throw new AppError('研判窗口无效');
+        try {
+          const result = request.method === 'GET' ? runtime.intel.read(intelWindow(Number(windows[0] ?? 5)))
+            : await runtime.intel.refresh(await readJsonObject(request));
+          return sendJson(response,200,result);
+        } catch (error) {
+          if (error instanceof AppError) throw error;
+          throw intelUnavailable();
+        }
+      }
       if (request.method === 'GET' && urlPath === '/api/intraday/retention-preview') {
         const params = new URL(request.url, origin).searchParams;
         const days = params.getAll('days');
@@ -457,9 +483,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const engine = dataEngineStatus(settings.dataEngine);
         const params = new URL(request.url, origin).searchParams;
         const features = {
+          marketIntel:runtime.intel?.status() ?? { ready:false,hithinkConfigured:false,capturing:false,lastError:'intel_unavailable' },
           intradayRetention: runtime.intraday?.retentionStatus(settings) ?? null,
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
+            marketIntel:true, marketNewsRefresh:true,
             intradayRetentionDays: Boolean(runtime.intraday),
             screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
             positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
@@ -552,12 +580,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   });
   origin = `http://127.0.0.1:${server.address().port}`;
   if (autoSchedule) setScheduling(true);
+  if (autoSchedule || autoDailyReview) runtime.intel?.start();
   if (autoDailyReview) dailyReview.start();
 
   return {
     origin,
     store,
     intraday: runtime.intraday,
+    intel:runtime.intel,
     scanner,
     sandbox,
     dailyReview,
@@ -603,7 +633,7 @@ async function closeLocalRuntime(runtime) {
     const stopped = await Promise.allSettled([
       serverClosed, scanner?.stop(), runtime.dailyReview?.stop(), runtime.cancelGatewayStart?.(), runtime.modeChange?.catch(() => {}), ...requests
     ]);
-    const released = await Promise.allSettled([runtime.intraday?.close(), runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
+    const released = await Promise.allSettled([runtime.intel?.close(),runtime.intraday?.close(), runtime.gatewayManager?.stop(), sandbox?.closeAll()]);
     const failure = [...stopped, ...released].find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
   } finally {
