@@ -1,8 +1,9 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isTradableSymbol } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate } from './tradingClock.js';
 import { IntradaySources } from './market/intradaySources.js';
-import { inspectMinuteDay, IntradayStore, minuteContext, minuteCoverage } from './intradayStore.js';
+import { inspectMinuteDay, IntradayStore, minuteContext, minuteCoverage, retentionCutoff } from './intradayStore.js';
 
 const proofWindow = (ctx, dates) => JSON.stringify(dates.map(date => ctx.forDate(date).fingerprint));
 
@@ -42,6 +43,74 @@ export class IntradayArchive {
       if (this.#closed) return;
       try { this.reverify(sym); } catch (error) { this.lastError = error.message; }
     });
+  }
+
+  #maintenanceTimer;
+  #maintenance;
+  #retentionKey = '';
+  #completed = '';
+  #retentionError = '';
+  #previewKey = randomBytes(32);
+
+  /** 独立于行情调度。停扫、周末和交易窗口不变时也会检查，失败留到下次重试。 */
+  startMaintenance() {
+    if (this.#closed || this.#maintenanceTimer) return;
+    this.#maintenanceTimer = setInterval(() => this.maintainRetention(), 60_000);
+    this.#maintenanceTimer.unref();
+    void this.maintainRetention();
+  }
+
+  maintainRetention() {
+    if (this.#closed) return;
+    try {
+      const settings = this.store.settings();
+      if (!settings.intradayRetentionConfirmed) return;
+      const days = settings.intradayMinuteRetentionDays;
+      const today = getShanghaiTime(this.now()).dateStr;
+      const key = today + '/' + days;
+      if (key !== this.#retentionKey) {
+        this.#retentionKey = key;
+        this.#completed = '';
+        this.minutes.cutoff = retentionCutoff(days, today);
+      }
+      if (this.#maintenance || this.#completed === key) return this.#maintenance;
+      const current = () => !this.#closed && this.#retentionKey === key;
+      this.#maintenance = this.minutes.pruneExpired(days, today, current).then(done => {
+        if (done && current()) {
+          this.#completed = key;
+          this.#retentionError = '';
+        }
+      }).catch(() => {
+        this.#retentionError = '分钟清理未完成，将自动重试';
+      }).finally(() => {
+        this.#maintenance = null;
+        if (!current() && !this.#closed) void this.maintainRetention();
+      });
+      return this.#maintenance;
+    } catch {
+      this.#retentionError = '分钟清理配置不可用，将自动重试';
+    }
+  }
+
+  /** 预览凭证绑定当前设置、上海日期与实际影响，配置保存前重新核对。 */
+  async previewRetention(days) {
+    const settings = this.store.settings();
+    const today = getShanghaiTime(this.now()).dateStr;
+    const holdings = new Set(this.store.listWatchlist().filter(item => item.positionStatus === 'holding').map(item => item.tencentCode));
+    const impact = await this.minutes.previewPruneImpact(days, today, holdings);
+    const currentDays = settings.intradayMinuteRetentionDays;
+    const enabled = settings.intradayRetentionConfirmed;
+    const previewToken = createHmac('sha256', this.#previewKey)
+      .update(JSON.stringify([impact, currentDays, enabled])).digest('base64url');
+    return { ...impact, currentDays, enabled, confirmationRequired: !enabled || days < currentDays, previewToken };
+  }
+
+  retentionStatus(settings) {
+    try {
+      return { days: settings.intradayMinuteRetentionDays, enabled: settings.intradayRetentionConfirmed,
+        cutoff: this.minutes.cutoff || null, running: !!this.#maintenance, error: this.#retentionError,
+        ...this.minutes.coverage() };
+    } catch { return null; }
   }
 
   context(sym) {
@@ -155,7 +224,6 @@ export class IntradayArchive {
     if (key !== this.#window) {
       this.#window = key;
       this.#attempts.clear();
-      this.minutes.pruneUnwatched(new Set(watchlist.map(item => item.tencentCode)), 60, clock.dateStr);
     }
     const due = watchlist.filter(item => tracked(item) && (this.#attempts.get(item.tencentCode)?.next ?? 0) <= now);
     if (!due.length) return;
@@ -214,9 +282,10 @@ export class IntradayArchive {
 
   async close() {
     this.#closed = true;
+    clearInterval(this.#maintenanceTimer);
     this.store.onHistoryPublished = null;
     this.pause();
-    try { await Promise.allSettled([this.#run, this.sources.close()]); }
+    try { await Promise.allSettled([this.#run, this.#maintenance, this.sources.close()]); }
     finally { this.minutes.close(); }
   }
 }

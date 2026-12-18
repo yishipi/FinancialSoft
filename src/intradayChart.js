@@ -41,6 +41,7 @@ export async function intradayChart(archive, params, signal) {
   };
   const key = sym.tencentCode;
   const summary = (ctx, data) => ({
+    archiveCoverage: minutes.coverage(key),
     symbol: key, code: sym.code, secid: sym.secid, kind: sym.kind, name: store.findWatchBySecid(sym.secid)?.name || key,
     date: through, timeframe, archivedMinuteDates: minutes.dates(key), capturedAt: ctx.now,
     historicalUpstreamOnly: false, exRightTruncatedAt: null, finalized: false, sampledOhlc: false, hasAmount: false,
@@ -64,6 +65,11 @@ export async function intradayChart(archive, params, signal) {
       basis: sym.kind === 'index' ? 'raw' : 'qfq' });
   }
 
+  if (through < minutes.cutoff) {
+    const observed = minutes.events(key, through).length > 0;
+    throw new AppError(observed ? '该日分钟线已超期清理，仅保留观察记录' : '该日已超出分钟归档保留期',
+      { code: 'intraday_expired', status: 410 });
+  }
   const longer = ['15m','30m','60m'].includes(timeframe);
   if (longer && !date && minutes.dates(key).length < 30) {
     const result = await getWindow();

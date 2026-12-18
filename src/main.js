@@ -327,6 +327,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
     });
     scanner.intradayStore = runtime.intraday.minutes;
+    runtime.intraday.startMaintenance();
   } catch (error) {
     console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
   }
@@ -343,6 +344,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   });
 
   const api = createApiRoutes({
+    intraday: runtime.intraday,
     store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
     gatewayStatus, setMarketMode, withMarketOp,
@@ -380,6 +382,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      if (request.method === 'GET' && urlPath === '/api/intraday/retention-preview') {
+        const params = new URL(request.url, origin).searchParams;
+        const days = params.getAll('days');
+        if (days.length !== 1 || !/^\d+$/.test(days[0])) throw new AppError('请指定分钟保留天数');
+        return sendJson(response, 200, await retentionPreview(runtime.intraday, readInteger(days[0], '分钟保留天数', 30, 1095)));
+      }
       if (request.method === 'GET' && ['/api/intraday/replay', '/api/intraday/stats'].includes(urlPath)) {
         if (!runtime.intraday) throw new AppError('分钟归档不可用', { status: 503 });
         assertMarketAvailable();
@@ -449,8 +457,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const engine = dataEngineStatus(settings.dataEngine);
         const params = new URL(request.url, origin).searchParams;
         const features = {
+          intradayRetention: runtime.intraday?.retentionStatus(settings) ?? null,
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
+            intradayRetentionDays: Boolean(runtime.intraday),
             screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
             positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
@@ -612,7 +622,16 @@ function readInteger(value, name, min, max) {
   return integer(typeof value === 'string' && value.trim() ? Number(value) : value, name, min, max);
 }
 
-function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
+/** 清理预览失败只影响该次配置变更。 */
+async function retentionPreview(intraday, days) {
+  if (intraday) {
+    try { return await intraday.previewRetention(days); }
+    catch { /* 不暴露数据库路径和供应商信息。 */ }
+  }
+  throw new AppError('分钟归档预览不可用，请稍后重试', { status: 503, code: 'retention_unavailable' });
+}
+
+function createApiRoutes({ store, intraday, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy, identity) => createHmac('sha256', backtestBindingKey)
@@ -1062,8 +1081,23 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       };
     })],
     ['/api/settings/save', async input => {
-      const current = store.settings({ strict: true });
       const patch = {};
+      if (Object.hasOwn(input, 'intradayMinuteRetentionDays')) {
+        const days = integer(input.intradayMinuteRetentionDays, '分钟保留天数', 30, 1095);
+        const previous = store.settings();
+        if (!previous.intradayRetentionConfirmed || days < previous.intradayMinuteRetentionDays) {
+          if (!input.intradayRetentionPreviewToken) throw busyError('请先预览并确认，调大天数无法找回已删归档', 'retention_confirmation_required');
+          const preview = await retentionPreview(intraday, days);
+          const latest = store.settings();
+          if (preview.previewToken !== input.intradayRetentionPreviewToken ||
+              preview.today !== getShanghaiTime(intraday.now()).dateStr ||
+              preview.currentDays !== latest.intradayMinuteRetentionDays || preview.enabled !== latest.intradayRetentionConfirmed)
+            throw busyError('清理范围已变化，请重新预览确认', 'retention_preview_changed');
+        }
+        patch.intradayMinuteRetentionDays = days;
+        patch.intradayRetentionConfirmed = true;
+      }
+      const current = store.settings({ strict: true });
       if (Object.hasOwn(input, 'dataEngine')) patch.dataEngine = readDataEngine(input.dataEngine);
       if (input.strategyMode != null) {
         const mode = text(input.strategyMode, '策略模式');
@@ -1209,6 +1243,7 @@ function createApiRoutes({ store, sandbox, collector, mail, notifier, scanner, d
       }
 
       store.saveSettings(patch);
+      if (patch.intradayRetentionConfirmed) void intraday?.maintainRetention();
       if (patch.alertOnIntradayT0 === false && current.alertOnIntradayT0 ||
           patch.alertOnWatchlistSignal === false && current.alertOnWatchlistSignal ||
           patch.intradayT0DefaultPolicy !== undefined && patch.intradayT0DefaultPolicy !== current.intradayT0DefaultPolicy)

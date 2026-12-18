@@ -117,13 +117,33 @@
 
 ---
 
+### v2 Step 2–3 前端对接契约（Node，2026-12-18）
+
+沿用现有会话和 POST 同源校验。`GET /api/state` 和 `GET /api/state?health=1` 在 `capabilities` 下分别提供 `screenerTencentMembers`、`screenerChannelStats`、`intradayRetentionDays` 三个布尔值。对应能力缺失时隐藏新增入口，不向旧后端提交新键。分钟库不可用时最后一项为 false。
+
+**选股中心**
+
+- `GET /api/screener/sectors?type=industry&source=auto&sort=strength` 支持 `industry|concept`、`auto|hithink|eastmoney|tencent`、`strength|pctChange|mainNetInflow|upRatio`。仅自动模式按同花顺、东财、腾讯依次尝试。`source` 与 `actualSource` 表示实际渠道，`missingChannels: string[]` 含自动跳过的前序渠道（含未启用）。同花顺返回 `rankingMode="pct_only"`、`effectiveSort="pctChange"`、`items[].strengthScore=null`，其余为 `weighted` 并沿用 `requestedSort`。按 `items[].drilldownSupported` 展示下钻。
+- `GET /api/screener/sector-stocks?source=tencent&code=PT01801210&limit=30` 只接受 PT 加 6–10 位数字，大小写均可。limit 为 5–60，默认 30。两条 GET 均支持 `force=1`。腾讯只返回涨幅榜前 60 名样本中通过验价的股票，展示 `sampleLabel`，`degraded=true`，`upRatio` 和 `estimatedUpRatio` 均为 null。个股 `mainNetInflow=null`，`ret60d` 可为空。
+- `POST /api/screener/uptrend` 沿用现有请求体。顶层 `verifiedCount`、`referenceOnlyCount` 对应 `verifiedItems`、`referenceItems` 的长度，冲突计入 `conflictCount` 且两区均排除。仅参考区不得标注双源或布林共振，`onlyBollV2=true` 不返回参考票。两区的 `candidateSources: string[]` 是入池通道，`hotIndustryCodes: string[]` 是本批前八行业的精确成员命中，`factorBreakdown.sector` 为 100 或 null，多重命中只计一次。
+- `actualSource` 按参与的候选通道以 + 拼接，例如 `hithink+tencent_rank`。使用 `candidateScope` 区分 `eastmoney_dual_rank`、`eastmoney_partial`、`hithink_eastmoney_union`、`hithink_hot_sectors_tencent`、`tencent_rank_fallback`、`sina_amount_top100_degraded`、`hithink_hot_sectors`。新浪样本可能同时有同花顺贡献。`channelStats` 的 `hithink|eastmoney|tencent_rank|sina|union` 各含整数 `received, unique, selected, truncated`（输入、去重、选入、截断），均属候选阶段。`missingChannels` 还可含 `tencent_quotes`，`missingIndustryLists` 为缺失的行业代码数组。`candidateBudgetExceeded` 对应候选 6.5 秒，`partialBudgetExceeded` 对应整轮 15 秒。
+- `quoteDiagnostics` 是腾讯逐股验价统计。`requested, attempted, valid, skipped, invalid` 按只统计，`batches, verification, timeout, network` 按批统计。东财自带的合格报价不计入腾讯请求。报价不可用时处理 HTTP 502 的 `{code:"data_unavailable", error, quoteDiagnostics?}`。同花顺成分目录可单独返回，遇到 `coverage.validQuoteCount=0` 时仍可展示目录和诊断，不能宣称市场无机会。
+
+**分钟归档**
+
+- 完整状态 `settings.intradayMinuteRetentionDays` 默认 365，`settings.intradayRetentionConfirmed` 默认 false。两种状态均提供顶层 `intradayRetention`，不可用时为 null，否则含 `days:number, enabled:boolean, cutoff:string|null, running:boolean, error:string, earliestDate:string|null, latestDate:string|null, archivedDays:number`。空库两日期为 null，天数为 0。全库按日期去重，`GET /api/intraday/chart` 的 `archiveCoverage` 用相同后三字段按单个标的统计。归档天数不代表可回放天数，`/api/intraday/stats` 默认 60、最多 120 个交易日。
+- `GET /api/intraday/retention-preview?days=365` 返回 `days, today, cutoff, earliestDate, symbolCount, tradingDays, estimatedRows, holdingSymbolCount, currentDays, enabled, confirmationRequired, previewToken`。日期为上海 YYYY-MM-DD。预览的 earliestDate 是将被清理的最早日期，空时为 null。四项计数分别是受影响标的、去重交易日、五表合计行数和持仓标的数。只清理早于 cutoff 的日期。
+- `confirmationRequired=true`（首次开启或缩短）时展示影响并提示“调大天数无法找回已删归档”。确认后将 `{"intradayMinuteRetentionDays":365,"intradayRetentionPreviewToken":"<previewToken>"}` 并入 `POST /api/settings/save`。已启用且保持或延长仅传整数天数，其他设置单独保存时可省略这两个字段。确认标志由服务器管理，保存成功直接返回公开设置对象。非法天数（非整数或超出 30–1095）返回 400。409 `retention_confirmation_required` 或 `retention_preview_changed` 需重新预览确认，503 `retention_unavailable` 稍后重试。
+- 过期分钟图返回 410 `intraday_expired`。可继续查询 `GET /api/intraday/replay?code=600789&date=YYYY-MM-DD`，读取 `skippedReason` 和独立保留的 `intraday_t0_events`。历史日 K 不受影响。
+
 ## 六、改动追溯台账（Node → Rust 待同步清单）
 
 > **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-18 | `feat(screener): prioritize Hithink sectors and verify merged ranking candidates`（本次提交） | **v2 Step 2 纯后端**。自动同花顺优先，腾讯 PT 下钻仅标涨幅样本。前八行业按证券身份轮询取 180 只，与东财有效报价或腾讯两榜合并，新浪名单末级兜底。共同 6.5 秒预算，逐股补价保留验证、超时和缺价诊断。已核验与参考仍以独立原价票判定。 | `src/main.js`、`src/screener.js`、`src/screenerFactors.js`、`src/market/screener{Boards,Sources}.js`、`test/screener.test.js` | 新增能力 `screenerTencentMembers`、`screenerChannelStats`，板块来源、PT 参数、候选通道、核验计数与报价诊断字段。SQLite、配置和黄金夹具不变。 | ⏳ 待迁至 Rust |
+| 2026-12-18 | `feat(intraday): preview and enforce rolling minute archive retention`（本次提交） | **v2 Step 3 纯后端**。分钟归档全标的按上海自然日保留，含今天。首次开启及缩短期限需确认影响范围。启动、跨日、改期限独立分批清理五表，含持仓及跨域孤立证据，锁冲突快退重试。独立观察事件不删。采集与回放统计窗口不变。 | `src/{store,main,intradayArchive,intradayStore,intradayChart,intradayReplayService}.js`、`test/intraday-{minute,replay,retention}.test.js` | 配置增加 `intradayMinuteRetentionDays`（30..1095，默认 365）和 `intradayRetentionConfirmed`（默认 false），不参与决策版本。新增预览接口、预览凭证、覆盖范围及 `capabilities.intradayRetentionDays`。旧端省略新键，SQLite 表结构、主库与黄金夹具不变。 | ⏳ 待迁至 Rust |
+| 2026-12-18 | `f537494` | **v2 Step 2 纯后端**。自动同花顺优先，腾讯 PT 下钻仅标涨幅样本。前八行业按证券身份轮询取 180 只，与东财有效报价或腾讯两榜合并，新浪名单末级兜底。共同 6.5 秒预算，逐股补价保留验证、超时和缺价诊断。已核验与参考仍以独立原价票判定。 | `src/main.js`、`src/screener.js`、`src/screenerFactors.js`、`src/market/screener{Boards,Sources}.js`、`test/screener.test.js` | 新增能力 `screenerTencentMembers`、`screenerChannelStats`，板块来源、PT 参数、候选通道、核验计数与报价诊断字段。SQLite、配置和黄金夹具不变。 | ⏳ 待迁至 Rust |
 | 2026-12-18 | *(本次提交)* | **v2 Step 1（纯前端交互减负与信息架构收拢）**：① 「自选股」全池视图展示 `holding`/`sold_watch`/`flat`（平铺展示待接回、新增 `仅观察`/`持仓中`/`待接回` 胶囊与状态徽标），新建重复添加按完整证券身份自动定位高亮（覆盖同窗及跨窗并发 `409 watch_already_exists`，不影响编辑与记一笔）；② 「策略回测」收口为单层扁平 4 标签（`单标回测`/`批量矩阵`/`ETF 轮动回测`/`信号与胜率`），移除嵌套子 Tab、移除重复 `#btn-st-scan` 扫盘按钮、Node 模式轮动页改提供直达选股中心雷达入口（保留原生模式雷达降级）、将「校验并重建本地日 K」收起至排障折叠区（存在日线争议/待核验时自动展开）；③ 将短线 8 项数学因子迁入统一右侧详情抽屉折叠面板（轮询保态，离线/暂停/停用/无信号/换标立即清空并说明原因）；④ 侧栏连接状态升级四态灯（正常/部分异常/尚未扫描/离线，非健康态不亮绿灯）。补充单测与三视口浅深主题浏览器 E2E（`test/step1-ux-refactor.test.js`）。 | `public/{index.html,styles.css,app.js,dialogs.js}`、`public/views/{shared,watchlist,backtest,dashboard}.js`、`test/{step1-ux-refactor,review-regressions,ui-matrix}.test.js`、`docs/project-memory.md` | 纯前端 `public/` 既有文件更新，零新增静态路径（已校验对齐 `apps/server/src/assets.rs`），零内联 `style=`；新建自选仅在非原生端补传既有 `createOnly: true`；SQLite、config、后端 API、黄金夹具无变更 | ✅ 已对齐（共享 `public/`，零新增静态路径） |
 | 2026-12-18 | `74f1faa` | v2 Step 0.2。同花顺只读探针仅用会话 `HITHINK_FINANCE_API_KEY`，运行 `node scripts/probe-hithink-research.mjs`。抽查 `.TI` 单标与 3/10/11 只批次的身份、交易日覆盖、缺行和限流。快讯与公告按原始游标最多各 8 页，记录覆盖与更正样本。区分财务指标权限、方案估值路径与官方估值快照路径，未实测的能力不作可用承诺。 | `scripts/probe-hithink-research.mjs`、`test/probe-hithink-research.test.js` | 只输出脱敏摘要，不读取生产目录，不写库。SQLite、config、应用 API 和黄金夹具不变。退出码 0 表示探测项已确认（可含未授权），1 表示覆盖不足或异常，2 表示缺有效 Key。 | ⏳ 待迁至 Rust（独立探针，运行时无改动） |
 | 2026-12-18 | `02ea16c` | 分钟 OCR 第二轮 R1–R5。名称证据随整日写入在同一事务合并，复用分钟时重算前收和限价，旧证明复验冲突单独记录。最新长周期缺首柱时退避刷新，最新图遇 `chart_changed` 自动重选一次。 | `src/intradayStore.js`、`src/intradayArchive.js`、`public/dialogs.js`、`test/intraday-{minute,replay,chart-ui}.test.js` | 分钟派生库复用名称表，`evidence` 增加可选 `sourcePrevClose`，旧档不把已合并前收当成源证据。主库、配置、API 结构与黄金夹具不变。 | ⏳ 待迁至 Rust |

@@ -116,9 +116,12 @@ export function intradayReplayQuery(archive, params, stats = false) {
     const { date } = params;
     if (!isBarDate(date) || date > getShanghaiTime(ctx.now).dateStr || tradingDateState(date, tradingDateEvidence([], holidays)) === 'closed')
       throw new AppError('请选择有效的上海交易日');
-    const result = run(date);
+    const events = minutes.events(sym.tencentCode, date);
+    const result = date < minutes.cutoff
+      ? { skippedReason: events.length ? '该日分钟线已超期清理，仅保留观察记录' : '该日已超出分钟归档保留期' }
+      : run(date);
     return { ...common, tradeDate: date, pairs: [], markers: [], rBreaker: null, ...result,
-      summary: summarizeReplay(result.pairs ?? []), intraday_t0_events: minutes.events(sym.tencentCode, date) };
+      summary: summarizeReplay(result.pairs ?? []), intraday_t0_events: events };
   }
   const days = integer(Number(params.days ?? 60), '回放天数', 1, 120);
   const trades = [], skipReasons = {};

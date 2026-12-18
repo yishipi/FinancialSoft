@@ -280,6 +280,23 @@ test('旧证明重验冲突只更新诊断，保留分钟并清掉旧票及缓�
   assert.deepEqual(read().meta.vendors,['sina','tencent']);
 });
 
+test('跨域孤立历史清理后保留日的真实成交回放、分钟指纹和缓存键均不变', async t => {
+  const a = memory(t);
+  seed(a);
+  const before = intradayReplayQuery(a, query);
+  assert.equal(before.pairs.length, 1);
+  const version = () => a.minutes.readDay(stock, date, a.context(stock)).meta.minuteVersion;
+  const cache = () => a.minutes.db.prepare('SELECT * FROM intraday_replay_cache').all();
+  const [original, key] = [version(), cache()];
+  assert.equal(key.length, 1);
+  a.minutes.db.prepare("INSERT INTO intraday_observed_names VALUES (?, '2022-01-06', 'old', '旧名称')").run(stock.tencentCode);
+  await a.minutes.pruneExpired(365, date);
+  assert.equal(a.minutes.observedName(stock.tencentCode, '2022-01-06', 'old'), undefined);
+  assert.equal(version(), original);
+  assert.deepEqual(intradayReplayQuery(a, query), before);
+  assert.deepEqual(cache(), key);
+});
+
 test('回放缓存 · 参数、主库指纹、分钟修订、行情域变化均不能复用旧交易', t => {
   const a = memory(t);
   seed(a);

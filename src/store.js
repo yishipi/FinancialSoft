@@ -251,6 +251,8 @@ const schema = `
 export const DATA_ENGINES = Object.freeze(['legacy', 'simple']);
 
 export const DEFAULT_SETTINGS = {
+  intradayMinuteRetentionDays: 365,
+  intradayRetentionConfirmed: false,
   ...intradaySettings({}),
   dataEngine: 'legacy',
   marketMode: 'sandbox', // 'sandbox' | 'hybrid' | 'gateway'
@@ -2020,6 +2022,8 @@ function positionShareLock(previous, { holding, samePosition, holdingShares, pos
 
 function mergeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const validRetention = Number.isInteger(src.intradayMinuteRetentionDays) &&
+    src.intradayMinuteRetentionDays >= 30 && src.intradayMinuteRetentionDays <= 1095;
   const srcPush = src.push && typeof src.push === 'object' ? src.push : {};
   const marketMode = ['direct', 'sandbox', 'hybrid', 'gateway'].includes(src.marketMode)
     ? src.marketMode
@@ -2033,6 +2037,8 @@ function mergeSettings(raw) {
     ...DEFAULT_SETTINGS,
     ...src,
     ...intradaySettings(src),
+    intradayMinuteRetentionDays: validRetention ? src.intradayMinuteRetentionDays : DEFAULT_SETTINGS.intradayMinuteRetentionDays,
+    intradayRetentionConfirmed: validRetention && src.intradayRetentionConfirmed === true,
     marketMode,
     dataEngine: DATA_ENGINES.includes(src.dataEngine) ? src.dataEngine : DEFAULT_SETTINGS.dataEngine,
     tradingCosts: {

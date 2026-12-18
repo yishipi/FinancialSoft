@@ -286,7 +286,7 @@ test('日 K 延迟定稿只重验本地数据，切域即失效，单源不能�
   assert.equal(read().meta.finalized, false);
 });
 
-test('整日事务失败回滚，较早响应不覆盖，过期只清临时数据', t => {
+test('整日事务失败回滚，较早响应不覆盖，过期预览只读且清理包含自选', async t => {
   const { archive, read } = setup(t);
   const { minutes } = archive;
   const ctx = archive.context(stock);
@@ -298,9 +298,9 @@ test('整日事务失败回滚，较早响应不覆盖，过期只清临时数�
   assert.equal(minutes.observedName(stock.tencentCode,today,ctx.domain),'当日简称');
   assert.equal(read().meta.capturedAt,now);
   assert.equal(read().bars.length,240);
-  minutes.pruneUnwatched(new Set([stock.tencentCode]),60,'2027-03-01');
+  assert.equal((await minutes.previewPruneImpact(60,'2027-03-01')).estimatedRows, 242);
   assert.equal(read().bars.length,240);
-  minutes.pruneUnwatched(new Set(),60,'2027-03-01');
+  await minutes.pruneExpired(60,'2027-03-01');
   assert.equal(read(),null);
   assert.equal(minutes.observedName(stock.tencentCode,today,ctx.domain),undefined);
 });

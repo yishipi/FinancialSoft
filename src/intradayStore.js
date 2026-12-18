@@ -1,3 +1,4 @@
+import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { hasValidOhlc, isBarDate, isTradableSymbol } from './input.js';
@@ -8,6 +9,14 @@ import { hasFinalizedProof, historyCalendarKey } from './market/history.js';
 import { detectVerifiedExRightEvent } from './market/exRight.js';
 import { rawDailyLots } from './market/intradaySources.js';
 import { getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
+
+const retentionTables = ['minute_bars', 'minute_day_meta', 'intraday_replay_cache', 'intraday_observed_names', 'intraday_open_reference'];
+
+/** 上海自然日含今天。无效期限不得退化为删除全部。 */
+export function retentionCutoff(days, today) {
+  if (!isBarDate(today) || !Number.isInteger(days) || days < 30 || days > 1095) throw new Error('无效的分钟保留范围');
+  return new Date(Date.parse(today) - (days - 1) * 86400000).toISOString().slice(0, 10);
+}
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -114,10 +123,12 @@ export function inspectMinuteDay(sym, date, day, context, proof = []) {
 
 /** 派生库独占分钟数据和回放缓存，所有写操作都在自己的 SQLite 事务内完成。 */
 export class IntradayStore {
+  cutoff = '';
+
   constructor(path = ':memory:') {
     this.db = new DatabaseSync(path);
     try {
-      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0;
         CREATE TABLE IF NOT EXISTS minute_bars (
           symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, minute INTEGER NOT NULL,
           open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
@@ -170,6 +181,7 @@ export class IntradayStore {
   }
 
   #rememberName(sym, domain, date, observedAt, value) {
+    if (date < this.cutoff) return;
     const name = minuteStockName(value);
     if (sym.kind !== 'stock' || !domain || !name || !Number.isFinite(observedAt) ||
         date !== getShanghaiTime(observedAt).dateStr) return;
@@ -186,6 +198,7 @@ export class IntradayStore {
 
   /** 仅记录首根分钟收柱前亲历的参考价。历史补档不能倒推当时已知的除权依据。 */
   observeOpen(symbol, domain, quote, now) {
+    if (quote?.quoteDate < this.cutoff) return;
     const time = getShanghaiTime(now);
     if (time.minutesOfDay < 555 || time.minutesOfDay > 570 || time.dateStr !== quote?.quoteDate ||
         !isMarketQuoteCurrent(quote, now) || !(quote.prevClose > 0) || quote.quoteObservedAt > now) return;
@@ -244,6 +257,7 @@ export class IntradayStore {
 
   /** 仅存储已核验日的派生结果，每日保留最近使用的参数组合。 */
   cachedReplay(symbol, date, key, compute) {
+    if (date < this.cutoff) return { skippedReason: '分钟归档已超过保留期限' };
     const hit = this.db.prepare('SELECT resultJson FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey=?')
       .get(symbol,date,key);
     if (hit) return JSON.parse(hit.resultJson);
@@ -258,8 +272,8 @@ export class IntradayStore {
 
   /** 日线钻取只返回真实归档日期，不从交易日历推测。 */
   dates(symbol) {
-    return this.db.prepare('SELECT tradeDate FROM minute_day_meta WHERE symbol=? ORDER BY tradeDate')
-      .all(symbol).map(row => row.tradeDate);
+    return this.db.prepare('SELECT tradeDate FROM minute_day_meta WHERE symbol=? AND tradeDate>=? ORDER BY tradeDate')
+      .all(symbol, this.cutoff).map(row => row.tradeDate);
   }
 
   #write(fn) {
@@ -275,6 +289,7 @@ export class IntradayStore {
 
   /** 不信任历史 finalized 位。主库变更后旧记录只能作为待核验数据。 */
   readDay(sym, date, context) {
+    if (date < this.cutoff) return null;
     const key = sym.tencentCode;
     const row = this.db.prepare('SELECT * FROM minute_day_meta WHERE symbol=? AND tradeDate=?').get(key, date);
     if (!row) return null;
@@ -303,6 +318,7 @@ export class IntradayStore {
   }
 
   saveDayBars(sym, date, day, context, proof = []) {
+    if (date < this.cutoff) return false;
     const { bars, source, capturedAt } = day;
     if (!isBarDate(date) || !bars.length || !Number.isFinite(capturedAt) ||
         bars.some((b, i) => b.tradeDate !== date || b.source !== source || !SLOTS.includes(b.minute) ||
@@ -353,18 +369,71 @@ export class IntradayStore {
     return true;
   }
 
-  /** 历史观察事件独立留存，仅清理不在自选或持仓中的临时图表和回放。 */
-  pruneUnwatched(watched, retentionDays = 60, today) {
-    const cutoff = new Date(Date.parse(today) - retentionDays * 86400000).toISOString().slice(0, 10);
-    const expired = this.db.prepare(`SELECT symbol,tradeDate FROM minute_day_meta WHERE tradeDate<?
-      UNION SELECT symbol,tradeDate FROM intraday_observed_names WHERE tradeDate<?`).all(cutoff, cutoff)
-      .filter(row => !watched.has(row.symbol));
-    if (!expired.length) return;
-    this.#write(() => {
-      for (const table of ['minute_bars', 'minute_day_meta', 'intraday_replay_cache', 'intraday_observed_names']) {
-        const drop = this.db.prepare(`DELETE FROM ${table} WHERE symbol=? AND tradeDate=?`);
-        for (const row of expired) drop.run(row.symbol, row.tradeDate);
-      }
+  /** 在五张表的复合主键上逐标的前进，分别寻找孤立记录。每次最多读取一个交易日的数据量。 */
+  async *#expired(cutoff, current) {
+    const symbols = retentionTables.map(table => this.db.prepare(
+      `SELECT symbol FROM ${table} WHERE symbol>? ORDER BY symbol LIMIT 1`));
+    const counts = retentionTables.map(table => this.db.prepare(
+      `SELECT tradeDate,COUNT(*) AS n FROM ${table} WHERE symbol=? AND tradeDate>? AND tradeDate<? GROUP BY tradeDate ORDER BY tradeDate LIMIT 1`));
+    let symbol = '', steps = 0;
+    while (current()) {
+      symbol = symbols.map(q => q.get(symbol)?.symbol).filter(Boolean).sort()[0];
+      if (!symbol) return;
+      let date = '';
+      do {
+        const rows = counts.map(q => q.get(symbol, date, cutoff)).filter(Boolean);
+        date = rows.map(r => r.tradeDate).sort()[0];
+        if (date) yield { symbol, date, rows: rows.reduce((n, r) => n + (r.tradeDate === date ? r.n : 0), 0) };
+        if (++steps % 16 === 0) await yieldLoop();
+      } while (date && current());
+    }
+  }
+
+  /** 预览只读，按全库不同标的、不同日期与实际行数分别汇总（包含持仓、快查和多行情域）。 */
+  async previewPruneImpact(days, today, holdings = new Set()) {
+    const cutoff = retentionCutoff(days, today);
+    const symbols = new Set(), dates = new Set();
+    let estimatedRows = 0, earliestDate = null;
+    for await (const row of this.#expired(cutoff, () => true)) {
+      symbols.add(row.symbol);
+      dates.add(row.date);
+      estimatedRows += row.rows;
+      if (!earliestDate || row.date < earliestDate) earliestDate = row.date;
+    }
+    return { days, today, cutoff, earliestDate, symbolCount: symbols.size, tradingDays: dates.size, estimatedRows,
+      holdingSymbolCount: [...symbols].filter(symbol => holdings.has(symbol)).length };
+  }
+
+  /** 收紧写入边界后再分批删除。每个标的日的证据和缓存原子删除，不处理独立的观察事件。 */
+  async pruneExpired(days, today, current = () => true) {
+    const cutoff = retentionCutoff(days, today);
+    if (!current()) return false;
+    this.cutoff = cutoff;
+    const drops = retentionTables.map(table => this.db.prepare(`DELETE FROM ${table} WHERE symbol=? AND tradeDate=?`));
+    let batch = [], size = 0;
+    const flush = () => this.#write(() => {
+      for (const { symbol, date } of batch) for (const stmt of drops) stmt.run(symbol, date);
     });
+    for await (const row of this.#expired(cutoff, current)) {
+      if (!current()) return false;
+      batch.push(row);
+      size += row.rows;
+      if (size >= 960 || batch.length >= 100) {
+        flush();
+        batch = [];
+        size = 0;
+        await yieldLoop();
+      }
+    }
+    if (!current()) return false;
+    if (batch.length) flush();
+    return true;
+  }
+
+  /** 已归档天数按真实存在的分钟日去重，不等同于可回放日。 */
+  coverage(symbol) {
+    const where = symbol ? 'WHERE symbol=? AND tradeDate>=?' : 'WHERE tradeDate>=?';
+    return { ...this.db.prepare(`SELECT MIN(tradeDate) AS earliestDate, MAX(tradeDate) AS latestDate,
+      COUNT(DISTINCT tradeDate) AS archivedDays FROM minute_day_meta ${where}`).get(...(symbol ? [symbol] : []), this.cutoff) };
   }
 }
