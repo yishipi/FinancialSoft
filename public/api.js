@@ -45,6 +45,14 @@ const commands = {
   runAiScreenerComment: '/api/ai/screener-comment'
 };
 
+/** 保留旧服务请求的缺省字段，只有显式开关才编码为 1/0。 */
+function replayQuery(params) {
+  const query = new URLSearchParams(params);
+  if (typeof params.vwapReversion === 'boolean') query.set('vwapReversion', params.vwapReversion ? '1' : '0');
+  if (params.vwapReversion === undefined) query.delete('vwapReversion');
+  return query;
+}
+
 function queryPath(path, query) {
   return query.size ? path + '?' + query : path;
 }
@@ -190,10 +198,10 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
   }
   return {
     getIntradayReplay(params, { signal } = {}) {
-      return request('GET', queryPath('/api/intraday/replay', new URLSearchParams(params)), undefined, signal);
+      return request('GET', queryPath('/api/intraday/replay', replayQuery(params)), undefined, signal);
     },
     getIntradayStats(params, { signal } = {}) {
-      return request('GET', queryPath('/api/intraday/stats', new URLSearchParams(params)), undefined, signal);
+      return request('GET', queryPath('/api/intraday/stats', replayQuery(params)), undefined, signal);
     },
     getIntradayChart(params, { signal } = {}) {
       return request('GET', queryPath('/api/intraday/chart', new URLSearchParams(params)), undefined, signal);

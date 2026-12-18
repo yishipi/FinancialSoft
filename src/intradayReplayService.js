@@ -10,6 +10,7 @@ import { rawDailyLots } from './market/intradaySources.js';
 import { SLOTS } from './intradayResample.js';
 import { inspectMinuteDay, minuteStockName } from './intradayStore.js';
 import { replayMinutes, summarizeReplay } from './intradayReplay.js';
+import { amplitudeWindow } from './intradayT0.js';
 import { matchesFinalClose } from './priceBasis.js';
 
 const previousDay = (date, holidays) => latestCompletedTradingDate(Date.parse(date + 'T09:00:00+08:00'), holidays);
@@ -38,7 +39,7 @@ function parameters(params, symbol, item, settings) {
 }
 
 /** 只读取一次日线快照。T 日只提供已核验的除权映射，所有模型窗口止于 T-1。 */
-function dailyWindows(store, sym, ctx, holidays) {
+function dailyWindows(store, sym, ctx, holidays, vwapReversion = false) {
   const target = store.readMarketHistory(sym.tencentCode);
   const market = store.currentHistoryProof('sh000001', ctx.now, holidays) && store.readMarketHistory('sh000001');
   const marketBars = market?.raw ?? [];
@@ -55,12 +56,13 @@ function dailyWindows(store, sym, ctx, holidays) {
     if (day.unexplained) return { skippedReason: '当日除权或价格断点未核验' };
     const history = targetReplay.windowAt(i, 121).slice(0, -1);
     const benchmark = index.windowAt(marketBars.findIndex(b => b.date === prev));
-    return { history, benchmark, corporateAction: day.corporateAction };
+    const amp = vwapReversion ? amplitudeWindow(target, sym.kind, holidays, date, targetReplay) : null;
+    return { history, benchmark, corporateAction: day.corporateAction, amp };
   };
 }
 
 /** 即使命中缓存，也先检查独立日线证明、分钟指纹、价格口径及当时能取得的除权参考。 */
-function replayDay({ minutes, sym, ctx, options, windows, readOnly = false }, date) {
+function replayDay({ minutes, sym, ctx, options, defaultOptions, windows, readOnly = false }, date) {
   const key = sym.tencentCode;
   const day = minutes.readDay(sym, date, ctx);
   if (!day) return { skippedReason: '无分钟归档' };
@@ -91,13 +93,21 @@ function replayDay({ minutes, sym, ctx, options, windows, readOnly = false }, da
     return { skippedReason: '前收或限价与当日价格口径不一致' };
   const config = options(ref);
   if (!config) return { skippedReason: '底仓不足最小交易数量' };
-  const inputs = { ...config, tradeDate: date, history, benchmark, referencePrice: ref,
-    limits: { limitUp: verified.limitUp, limitDown: verified.limitDown } };
-  const cacheKey = createHash('sha256').update(JSON.stringify([1, inputs, meta.minuteVersion, meta.fingerprint, verified.vendors])).digest('hex');
+  // 默认键严格沿用 v1 属性和顺序。即使未勾选 VWAP，请求股数、底仓或净差也可能是自定义值。
+  const buildInputs = params => ({ ...params, tradeDate: date, history, benchmark, referencePrice: ref,
+    limits: { limitUp: verified.limitUp, limitDown: verified.limitDown } });
+  const fingerprint = (version, data) => createHash('sha256')
+    .update(JSON.stringify([version, data, meta.minuteVersion, meta.fingerprint, verified.vendors])).digest('hex');
+  const inputs = buildInputs(config);
+  if (window.amp) Object.assign(inputs, { vwapReversion: true, avgAmp10dPct: window.amp.avgAmpPct,
+    ampBasisVersion: window.amp.basisVersion });
+  const cacheKey = fingerprint(window.amp ? 2 : 1, inputs);
+  const canonical = defaultOptions?.(ref);
+  const protectedKey = canonical ? fingerprint(1, buildInputs(canonical)) : null;
   return minutes.cachedReplay(key, date, cacheKey, () => ({
     ...replayMinutes(inputs, bars), shares: config.shares, baseShares: config.baseShares,
     minuteVersion: meta.minuteVersion, skippedReason: '', lowBuySampleMissing: history.length < 25 || benchmark.length < 25
-  }), { readOnly });
+  }), { readOnly, protectedKey });
 }
 
 /** 只检查已有缓存对应的证券日。沿用逐日全部核验与参数指纹，缺失时绝不执行模拟。 */
@@ -148,13 +158,17 @@ export function intradayReplayQuery(archive, params, stats = false) {
   const { store, minutes } = archive;
   const item = store.findWatchBySecid(sym.secid);
   if (item) requireTradableSymbol(item);
-  const options = parameters(params, sym, item, store.settings({ strict: true }));
+  if (![undefined,'0','1',false,true].includes(params.vwapReversion)) throw new AppError('VWAP 回归参数无效');
+  const vwapReversion = params.vwapReversion === true || params.vwapReversion === '1';
+  const settings = store.settings({ strict: true });
+  const options = parameters(params, sym, item, settings);
+  const defaultOptions = parameters({}, sym, item, settings);
   const ctx = archive.context(sym);
   const holidays = archive.holidays(ctx.now);
   const dates = new Set(minutes.dates(sym.tencentCode));
   let windows;
-  const run = date => dates.has(date) ? replayDay({ minutes, sym, ctx, options,
-    windows: windows ??= dailyWindows(store, sym, ctx, holidays) }, date) : { skippedReason: '无分钟归档' };
+  const run = date => dates.has(date) ? replayDay({ minutes, sym, ctx, options, defaultOptions,
+    windows: windows ??= dailyWindows(store, sym, ctx, holidays, vwapReversion) }, date) : { skippedReason: '无分钟归档' };
   const common = { symbol: sym.tencentCode, policy: params.policy ?? 'core_t0', policyDisclosure: disclosure };
   if (!stats) {
     const { date } = params;
@@ -169,6 +183,8 @@ export function intradayReplayQuery(archive, params, stats = false) {
   }
   const days = integer(Number(params.days ?? 60), '回放天数', 1, 120);
   const trades = [], skipReasons = {};
+  const diagnostics = { vwapValidDays: 0, vwapInvalidDays: 0, vwapInvalidReasons: {}, vwapValidMinutes: 0,
+    vwapSignals: 0, vwapTargetPass: 0, skippedVwapTargetUnreachable: 0 };
   let archivedDays = 0, replayedDays = 0, lowBuySampleMissingDays = 0, skippedUnreachableCost = 0;
   let date = ctx.last;
   for (let i = 0; i < days; i++, date = previousDay(date, holidays)) {
@@ -179,10 +195,19 @@ export function intradayReplayQuery(archive, params, stats = false) {
       continue;
     }
     replayedDays++;
+    if (vwapReversion) {
+      if (result.vwapInvalid) {
+        diagnostics.vwapInvalidDays++;
+        const reasons = diagnostics.vwapInvalidReasons;
+        reasons[result.vwapInvalidReason] = (reasons[result.vwapInvalidReason] ?? 0) + 1;
+      } else if (result.vwapValidMinutes > 0) diagnostics.vwapValidDays++;
+      for (const key of ['vwapValidMinutes','vwapSignals','vwapTargetPass','skippedVwapTargetUnreachable'])
+        diagnostics[key] += result[key];
+    }
     if (result.lowBuySampleMissing) lowBuySampleMissingDays++;
     skippedUnreachableCost += result.skippedUnreachableCost;
     trades.push(...result.pairs);
   }
   return { ...common, days, through: ctx.last, archivedDays, replayedDays, skippedDays: days - replayedDays, skipReasons,
-    lowBuySampleMissingDays, skippedUnreachableCost, trades, ...summarizeReplay(trades) };
+    lowBuySampleMissingDays, skippedUnreachableCost, trades, ...(vwapReversion ? diagnostics : {}), ...summarizeReplay(trades) };
 }

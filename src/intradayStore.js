@@ -262,8 +262,8 @@ export class IntradayStore {
     return this.db.prepare('SELECT * FROM intraday_t0_events WHERE symbol=? AND tradeDate=? ORDER BY minute, rowid').all(symbol,date);
   }
 
-  /** 仅存储已核验日的派生结果，每日保留最近使用的参数组合。 */
-  cachedReplay(symbol, date, key, compute, { readOnly = false } = {}) {
+  /** 保留复盘默认指纹和最多三个试算变体，证据失效仍由原有归档事务整日清除。 */
+  cachedReplay(symbol, date, key, compute, { readOnly = false, protectedKey = null, maxVariants = 3 } = {}) {
     if (date < this.cutoff) return { skippedReason: '分钟归档已超过保留期限' };
     const hit = this.db.prepare('SELECT resultJson FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey=?')
       .get(symbol,date,key);
@@ -271,9 +271,13 @@ export class IntradayStore {
     if (readOnly) return { skippedReason:'缓存已失效或模拟参数不同' };
     const result = compute();
     this.#write(() => {
-      this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(symbol,date);
-      this.db.prepare('INSERT INTO intraday_replay_cache VALUES (?,?,?,?,?)')
+      this.db.prepare('INSERT OR REPLACE INTO intraday_replay_cache VALUES (?,?,?,?,?)')
         .run(symbol,date,key,JSON.stringify(result),new Date().toISOString());
+      this.db.prepare(`DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?
+        AND cacheKey IS NOT ? AND cacheKey NOT IN (
+          SELECT cacheKey FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey IS NOT ?
+          ORDER BY createdAt DESC, cacheKey DESC LIMIT ?)`)
+        .run(symbol,date,protectedKey,symbol,date,protectedKey,maxVariants);
     });
     return result;
   }

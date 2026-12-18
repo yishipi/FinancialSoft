@@ -268,7 +268,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       find('next').disabled = idx < 0 || idx >= days.length - 1;
       find('history').hidden = timeframe === '1d' || !days.length;
       layers();
-      replay.update(chart, data, (view.health ?? state.data)?.capabilities?.intradayReplay, Boolean(date));
+      replay.update(chart, data, (view.health ?? state.data)?.capabilities, Boolean(date));
     }
 
     // 11:30 午休收口、15:00 收盘、日线定稿及补档启动各复查一次，休市与盘后不持续轮询。
@@ -415,7 +415,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (phaseChanged) closeRetries = 0;
       lastPhase = phase;
       const nextKey = JSON.stringify([health?.serverDate, health?.dataEngine, health?.marketGateway?.mode,
-        health?.capabilities?.intradayReplay]);
+        health?.capabilities?.intradayReplay, health?.capabilities?.intradayReplayVwap]);
       if (contextKey && nextKey !== contextKey) stop();
       contextKey = nextKey;
       const wantsPhaseRefresh = Boolean(payload && entered && timeframe !== '1d' &&
@@ -1494,6 +1494,7 @@ function chartPanelMarkup(mode) {
         <label>目标净差 %<input type="number" min="0" max="100" step="0.01" value="0.8" data-replay-input="targetSpreadPct"></label>
         <label>每笔股数<input type="number" min="1" placeholder="自动" data-replay-input="shares"></label>
         <label>昨仓股数<input type="number" min="1" placeholder="一份" data-replay-input="baseShares"></label>
+        <label class="chart-layer" hidden><input type="checkbox" data-replay-input="vwapReversion" disabled>含均价线（VWAP）回归</label>
         <button type="button" class="primary small" data-replay-run>运行历史回放</button>
       </div>
       <div data-replay-single role="status"></div>
@@ -1505,12 +1506,29 @@ function chartPanelMarkup(mode) {
 const replayTime = minute => minute == null ? '—' : [Math.floor(minute / 60), minute % 60].map(v => String(v).padStart(2,'0')).join(':');
 const replayPct = value => Number.isFinite(value) ? value.toFixed(2) + '%' : '—';
 const replaySide = row => row.action === 't_buy' ? '低吸' : '高抛';
+const replaySources = { r_breaker:'R-Breaker', overnight:'隔夜反转', vwap_reversion:'均价回归' };
+const vwapErrors = { zero_volume_nonzero_amount:'零成交量但有成交额', invalid_amount:'缺少有效成交额',
+  bar_amount_out_of_range:'分钟均价超出该分钟价格范围' };
+
+/** 分开披露原分支与均价回归，以及无法验证均价的交易日。 */
+function replayBreakdown(summary, result) {
+  const groups = Object.entries(summary.byTriggerSource ?? {}).map(([key,s]) =>
+    `<p>${replaySources[key] ?? '其他'} · 配对 ${s.pairCount} 笔 · 胜率 ${replayPct(s.winRatePct)} · 已结算 ${fmtSignedYuan(s.netYuan)} · 锁板 ${s.limitLockedCount} · 未决 ${s.unresolvedCount}</p>`);
+  if (result.vwapValidMinutes != null) {
+    const issues = result.vwapInvalidReasons ? Object.entries(result.vwapInvalidReasons)
+      .map(([key,n]) => (vwapErrors[key] ?? '均价异常') + ' ' + n + ' 日').join('，') : vwapErrors[result.vwapInvalidReason];
+    const days = result.vwapValidDays == null ? '' : `全日有效 ${result.vwapValidDays} 日 · `;
+    groups.push(`<p class="hint">均价回归 · ${days}有效成交 ${result.vwapValidMinutes} 分钟 · 候选 ${result.vwapSignals} 次 · 回均价净差不足 ${result.skippedVwapTargetUnreachable} 次 · 达标 ${result.vwapTargetPass} 次</p>`);
+    if (issues) groups.push(`<p class="hint">${esc(issues)}，异常出现后当日暂停均价回归新入场。</p>`);
+  }
+  return groups.join('');
+}
 const replayExit = { target:'目标回接', reverse_stop:'反向止损', eod:'尾盘平仓', eod_auction_close:'收盘竞价',
   limit_locked_fail:'锁板未成交', unresolved:'成交未决' };
 
 function replayRows(rows) {
   return rows.map(t => `<button type="button" class="small replay-row" data-replay-day="${esc(t.tradeDate)}">
-    <span>${esc(t.tradeDate)} · ${replaySide(t)} ${t.shares} 股</span>
+    <span>${esc(t.tradeDate)} · ${replaySources[t.triggerSource] ?? '模拟'} · ${replaySide(t)} ${t.shares} 股</span>
     <span>${replayTime(t.entryMinute)} ${fmtPrice(t.entryPrice)} → ${replayTime(t.exitMinute)} ${fmtPrice(t.exitPrice)}</span>
     <span>${replayExit[t.exitType]} · ${replayPct(t.netSpreadPct)} · ${t.netYuan == null ? '未结算' : fmtSignedYuan(t.netYuan)}</span>
   </button>`).join('');
@@ -1524,6 +1542,7 @@ function replayStats(s) {
     ${s.sampleWarning ? '<span class="badge warn">样本偏少，完整配对不足 10 笔</span>' : ''}
     <p>已结算净额 ${fmtSignedYuan(s.netYuan)} · 平均净差 ${replayPct(s.avgNetSpreadPct)} · 盈亏比 ${s.profitLossRatio?.toFixed(2) ?? '—'} · 最大单笔亏损 ${replayPct(s.maxSingleLossPct)}</p>
     <p>尾盘平仓 ${s.eodForcedCount} · 锁板 ${s.limitLockedCount} · 未决 ${s.unresolvedCount} · 费用不可达 ${s.skippedUnreachableCost} · 低吸样本不足 ${s.lowBuySampleMissingDays} 日</p>
+    ${replayBreakdown(s,s)}
     <p class="muted">${esc(s.policyDisclosure)}</p>
     ${s.trades.length ? '<h4>逐笔明细 · 点击查看当日分时</h4><div class="replay-list">' + replayRows(s.trades) + '</div>' : ''}`;
 }
@@ -1532,11 +1551,13 @@ function replayStats(s) {
 function mountReplayPanel(panel, api, select, visible) {
   const find = key => panel.querySelector('[data-replay-' + key + ']');
   const inputs = [...panel.querySelectorAll('[data-replay-input]')];
+  const reversion = inputs.find(i => i.dataset.replayInput === 'vwapReversion');
   const box = find('panel'), toggle = find('markers'), run = find('run');
   const single = find('single'), stats = find('stats');
   let payload, chart, daily, batch, chosen = false;
   function params() {
-    return Object.fromEntries(inputs.filter(i => i.value !== '').map(i => [i.dataset.replayInput, i.value]));
+    return Object.fromEntries(inputs.filter(i => !i.disabled && i.value !== '')
+      .map(i => [i.dataset.replayInput, i.type === 'checkbox' ? i.checked : i.value]));
   }
   function clear() {
     daily?.abort();
@@ -1570,6 +1591,7 @@ function mountReplayPanel(panel, api, select, visible) {
       chart.markers([...d.markers, ...events.map(e => ({ ...e, live:true }))]);
       single.innerHTML = `<p>${esc(d.tradeDate)} · ${esc(d.skippedReason || '模拟配对 ' + d.summary.pairCount + ' 笔')} · 实盘观察 ${events.length} 次</p>
         ${d.lowBuySampleMissing ? '<p>模型样本不足，已暂停低吸模拟</p>' : ''}
+        ${replayBreakdown(d.summary,d)}
         ${replayRows(d.pairs)}
         ${events.map(e => `<p>${replayTime(e.minute)} 实观${replaySide(e)} ${fmtPrice(e.price)} · ${e.pushed ? '独立推送' : e.waveCovered ? '波段已覆盖' : '未推送'} · ${esc(e.reason)}</p>`).join('')}`;
     } catch (error) {
@@ -1577,12 +1599,14 @@ function mountReplayPanel(panel, api, select, visible) {
     }
   }
   toggle.onchange = () => { chosen = true; void day(); };
-  for (const input of inputs) input.oninput = () => {
+  function invalidateResults() {
     cancel(false);
     daily?.abort();
     single.replaceChildren();
     chart?.markers([]);
-  };
+  }
+  for (const input of inputs) input.oninput = invalidateResults;
+  reversion.onchange = () => { invalidateResults(); void day(); };
   run.onclick = async () => {
     if (box.hidden || !visible() || run.disabled || !inputs.every(input => input.reportValidity())) return;
     chosen = toggle.checked = true;
@@ -1606,8 +1630,10 @@ function mountReplayPanel(panel, api, select, visible) {
     select(date);
     panel.scrollIntoView({ block: 'start' });
   };
-  return { clear, cancel, update(instance, data, enabled, historical) {
-    if (!enabled || data.timeframe !== 'timeline' || data.kind === 'index') return clear();
+  return { clear, cancel, update(instance, data, capabilities, historical) {
+    reversion.disabled = reversion.parentElement.hidden = !capabilities?.intradayReplayVwap;
+    if (reversion.disabled) reversion.checked = false;
+    if (!capabilities?.intradayReplay || data.timeframe !== 'timeline' || data.kind === 'index') return clear();
     payload = data;
     chart = instance;
     box.hidden = toggle.parentElement.hidden = false;

@@ -6,6 +6,12 @@ import { join } from 'node:path';
 import { startApp } from '../src/main.js';
 import { normalizeSymbol } from '../src/input.js';
 import { FinancialStore } from '../src/store.js';
+import { createHash } from 'node:crypto';
+import { IntradayArchive } from '../src/intradayArchive.js';
+import { SLOTS } from '../src/intradayResample.js';
+import { replayMinutes, summarizeReplay } from '../src/intradayReplay.js';
+import { frozenReplaySummary, intradayReplayQuery } from '../src/intradayReplayService.js';
+import { detectMarketRegimeHMM } from '../src/shortTermMath.js';
 import { parseTencentQuotePayload, SandboxMarketCollector } from '../src/marketData.js';
 import { analyzeTarget } from '../src/analyzer.js';
 import { latestCompletedTradingDate, parseHolidays } from '../src/tradingClock.js';
@@ -159,9 +165,10 @@ test('T1.6 原价起点前移即重算，暖态零额外读库，失去证明停
   assert.equal(run(),null);
 });
 
-async function fixture(t) {
+async function fixture(t, clock = now) {
   const root = await mkdtemp(join(tmpdir(),'finsoft-suit-'));
-  const app = await startApp({ root, port:0,autoSchedule:false,autoDailyReview:false,collectorFactory:()=>({now:()=>now}) });
+  const app = await startApp({ root, port:0,autoSchedule:false,autoDailyReview:false,collectorFactory:()=>({now:()=>clock}),
+    intradayFetch: async()=>new Response('',{status:502}) });
   t.after(async()=>{await app.close(); await rm(root,{recursive:true,force:true});});
   const headers = {Origin:app.origin,'Content-Type':'application/json'};
   const session = await fetch(app.origin+'/api/session',{method:'POST',headers,body:JSON.stringify({token:new URL(app.launchUrl).hash.split('=')[1]})});
@@ -240,4 +247,257 @@ test('T1.7 自选与抽屉只读体检，旧能力位隐藏', {skip:process.env.
   }
   await page.unrouteAll({behavior:'wait'});
   await page.close();
+});
+
+const narrow = [...history.slice(0,-1),{...history.at(-1), high:10.05,low:9.95}];
+const fees = {commissionRate:0.00025,minCommission:5,slippageRate:0.001,stampDutyRate:0.0005};
+const base = { symbol:stock,policy:'core_t0',shares:1000,baseShares:1000,targetSpreadPct:0.8,feeSnapshot:fees,
+  tradeDate:date,history:narrow,benchmark:history,referencePrice:10,limits:{limitUp:11,limitDown:9} };
+const enabled = {...base,vwapReversion:true,avgAmp10dPct:3.7,ampBasisVersion:1};
+const flat = price => ({open:price,high:price,low:price,close:price,amount:price*100000});
+function minutes(patches = {}) {
+  return SLOTS.map(minute=>({tradeDate:date,minute,source:'eastmoney',volumeLots:1000,...flat(10),...patches[minute]}));
+}
+// 触发前累计均价恰为 10 元，极值在上一槽，委托只能在下一槽开盘成交。
+function turning(m=600, close=10.13) {
+  return close>10 ? {
+    571:{high:10.12,low:9.88},
+    [m-1]:{high:10.18,close:10.16},
+    [m]:{open:10.15,high:10.16,close},
+    [m+1]:flat(close)
+  } : {
+    571:{high:10.12,low:9.88},
+    [m-1]:{low:9.82,close:9.84},
+    [m]:{open:9.85,low:9.84,close},
+    [m+1]:flat(close)
+  };
+}
+
+test('T2.1 240 个物理前缀与未来扰动不改变已提交的委托、撮合与阻断',()=>{
+  const bars=minutes({...turning(),603:{...flat(10),volumeLots:0,amount:0}});
+  const full=replayMinutes(enabled,bars);
+  assert.ok(full.orders.length>=2 && full.markers.length && full.blocked.length);
+  for (const [i,m] of SLOTS.entries()) {
+    const truncated=bars.slice(0,i+1);
+    const changed=truncated.concat(bars.slice(i+1).map(b=>({...b,...flat(11),amount:100,volumeLots:1})));
+    const actual=replayMinutes(enabled,truncated);
+    const altered=replayMinutes(enabled,changed);
+    for(const key of ['orders','markers','blocked']){
+      const prefix = data => data[key].filter(row=>(row.minute ?? row.signalMinute)<=m);
+      assert.deepEqual(actual[key],prefix(full));
+      assert.deepEqual(actual[key],prefix(altered));
+    }
+  }
+});
+
+test('T2.2 0.9% 边界进入现金流判定，双向按股数、最低佣金和目标价决定',()=>{
+  for(const shares of [100,1000]){
+    const input={...enabled,shares};
+    const edge=replayMinutes(input,minutes(turning(600,10.09)),600);
+    assert.equal(edge.skippedVwapTargetUnreachable,1);
+    assert.equal(edge.orders.length,0);
+    const below=replayMinutes(input,minutes(turning(600,10.08)),600);
+    assert.equal(below.vwapSignals,0);
+    for (const close of [10.13,9.87]){
+      const r=replayMinutes(input,minutes(turning(600,close)),600);
+      assert.equal(r.vwapSignals,1);
+      assert.equal(r.skippedVwapTargetUnreachable,Number(shares===100));
+      assert.equal(r.orders.length,Number(shares===1000));
+      if(shares===1000) assert.equal(r.orders[0].action,close>10?'t_sell':'t_buy');
+    }
+  }
+});
+
+test('T2.3 逐柱金额冲突不能被累计均价掩盖，午休不恢复资格，退出始终可用',()=>{
+  for(const [bad,reason] of [
+    [{volumeLots:100,amount:90000},'bar_amount_out_of_range'],
+    [{volumeLots:0,amount:5},'zero_volume_nonzero_amount'],
+    [{amount:null},'invalid_amount'],[{amount:0},'invalid_amount']
+  ]){
+    const r=replayMinutes(enabled,minutes({...turning(786),571:bad,572:{low:9,high:11,amount:100000,volumeLots:100}}));
+    assert.equal(r.vwapInvalidReason,reason);
+    assert.equal(r.vwapValidMinutes,0);
+    assert.equal(r.orders.length,0);
+  }
+  const noTrade={volumeLots:0,amount:0};
+  const zero=replayMinutes(enabled,minutes({898:noTrade,899:noTrade}));
+  assert.equal(zero.vwapInvalid,false);
+  assert.equal(zero.vwapValidMinutes,238);
+  const after=replayMinutes(enabled,minutes({...turning(689),781:{amount:0}}));
+  assert.equal(after.vwapInvalid,true);
+  assert.equal(after.pairs[0].entryMinute,690);
+  assert.equal(after.pairs[0].exitMinute,782);
+});
+
+function seedReplay(a, shares=1000) {
+  const market=normalizeSymbol('sh000001');
+  const row=a.store.saveWatchItem({...stock,name:item.name,positionStatus:'holding',holdingShares:shares,costPrice:10});
+  const bars=minutes(turning());
+  const today={date,open:10,high:10.18,low:9.88,close:10,volume:240000,referencePrevClose:10};
+  for(const sym of [stock,market]){
+    const raw=[...(sym===stock?narrow:history),today];
+    a.store.publishMarketHistory(sym,{...snapshot(raw),kind:sym.kind,proofCalendar:a.context(sym).calendar});
+  }
+  assert.ok(a.minutes.saveDayBars(stock,date,{source:'eastmoney',name:item.name,bars,capturedAt:at('15:15')},a.context(stock)));
+  return row;
+}
+
+function archive(t, shares) {
+  const store=new FinancialStore(':memory:');
+  store.syncMarketMode('sandbox');
+  const a=new IntradayArchive(':memory:',store,{now:()=>at('15:15'),holidays:()=>[],busy:()=>false});
+  t.after(async()=>{await a.close();store.close();});
+  seedReplay(a,shares);
+  return a;
+}
+
+const query={code:stock.tencentCode,date};
+test('T2.4 旧版默认指纹与冻结摘要在 OFF、ON、混合变体淘汰后均保持不变',async t=>{
+  const a=archive(t);
+  const result=intradayReplayQuery(a,query);
+  assert.equal(result.skippedReason,'');
+  const cached=()=>a.minutes.db.prepare('SELECT cacheKey,resultJson FROM intraday_replay_cache').all();
+  const meta=a.minutes.readDay(stock,date,a.context(stock)).meta;
+  const v1=createHash('sha256').update(JSON.stringify([1,base,meta.minuteVersion,meta.fingerprint,meta.vendors])).digest('hex');
+  assert.equal(cached()[0].cacheKey,v1);
+  const original=cached()[0].resultJson;
+  assert.ok(!original.includes('byTriggerSource'));
+  const initial=await frozenReplaySummary(a,date);
+  assert.equal(initial.replayedDays,1);
+  for (const flag of ['0','1','mixed']){
+    for(let i=1;i<=6;i++){
+      a.minutes.db.exec("UPDATE intraday_replay_cache SET createdAt='2026-12-18T07:15:00.000Z'");
+      intradayReplayQuery(a,{...query,shares:String(1000+100*i),targetSpreadPct:i/10,
+        vwapReversion:flag==='mixed'?i%2===0:flag});
+      assert.equal(cached().find(r=>r.cacheKey===v1)?.resultJson,original);
+      assert.ok(cached().length<=4);
+    }
+    assert.deepEqual(await frozenReplaySummary(a,date),initial);
+  }
+  a.store.saveSettings({tradingCosts:{minCommission:10}});
+  assert.equal((await frozenReplaySummary(a,date)).replayedDays,0);
+  const odd=archive(t,50);
+  assert.equal(intradayReplayQuery(odd,{...query,shares:100,vwapReversion:true}).skippedReason,'');
+  assert.equal((await frozenReplaySummary(odd,date)).replayedDays,0);
+});
+
+test('T2.5 默认回放旧字段不变，按读取聚合，开关严格校验',t=>{
+  const oldBars=minutes({571:{open:10,high:10.42,low:10,close:10.15,amount:0}});
+  const off=replayMinutes({...base,history},oldBars);
+  assert.equal(off.orders[0].vwap,0);
+  assert.equal(off.orders[0].vwapEstimated,false);
+  const both=replayMinutes({...enabled,history},oldBars);
+  assert.deepEqual(both.orders,off.orders);
+  assert.equal(both.vwapInvalid,true);
+  const a=archive(t);
+  const orig=intradayReplayQuery(a,query);
+  assert.equal(orig.pairs.length,0);
+  for(const flag of ['0',false]) assert.deepEqual(intradayReplayQuery(a,{...query,vwapReversion:flag}),orig);
+  for(const flag of ['on','true','2',0,1,null]) assert.throws(()=>intradayReplayQuery(a,{...query,vwapReversion:flag}),{status:400});
+  const on=intradayReplayQuery(a,{...query,vwapReversion:'1'});
+  assert.equal(on.pairs.length,1);
+  assert.equal(on.summary.byTriggerSource.vwap_reversion.pairCount,1);
+  assert.deepEqual(intradayReplayQuery(a,{...query,vwapReversion:true}),on);
+  const multi=intradayReplayQuery(a,{...query,vwapReversion:true,days:1},true);
+  assert.equal(multi.vwapValidDays,1);
+  assert.equal(multi.vwapValidMinutes,240);
+  assert.equal(multi.vwapTargetPass,1);
+  assert.deepEqual(multi.byTriggerSource,on.summary.byTriggerSource);
+  const groups=summarizeReplay([...on.pairs,...off.pairs]).byTriggerSource;
+  assert.equal(groups.r_breaker.pairCount,1);
+  assert.equal(groups.vwap_reversion.pairCount,1);
+});
+
+test('T2.6 双触、昨日一字板与原策略优先，均价止损仅使用局部极值',()=>{
+  const onePrice=[...history.slice(0,-1),{...history.at(-1),high:10,low:10}];
+  for (const h of [narrow,onePrice]){
+    const r=replayMinutes({...enabled,history:h},minutes(turning()));
+    assert.equal(r.pairs[0].triggerSource,'vwap_reversion');
+    near(r.pairs[0].stopReversePrice,Math.max(r.pairs[0].entryPrice*1.01,10.18*1.003));
+  }
+  const buy=replayMinutes(enabled,minutes(turning(600,9.87))).pairs[0];
+  near(buy.stopReversePrice,Math.min(buy.entryPrice*.99,9.82*.997));
+  const competing=minutes({...turning(),599:{high:10.42,close:10.25}});
+  assert.equal(replayMinutes({...enabled,history},competing).orders[0].triggerSource,'r_breaker');
+});
+
+test('T2.7 午休不拼窗，反包阳线、单边行情、模型缺失或下跌均守门',()=>{
+  const lunch=minutes({690:{high:10.6,close:10.5},781:{open:10.4,high:10.4,close:10.3},782:{open:10.3,high:10.3,close:10.2}});
+  assert.equal(replayMinutes(enabled,lunch).orders.length,0);
+  assert.equal(replayMinutes(enabled,minutes({610:{high:10.5,close:10.25},611:{open:10.25,low:10.25,high:10.48,close:10.37,amount:1037000}})).orders.length,0);
+  for(const m of [599,784,871]) assert.equal(replayMinutes(enabled,minutes(turning(m))).orders.length,0);
+  for(const sign of [-1,1]){
+    const trend=minutes().map((b,i)=>({...b,...flat(10+sign*i/400)}));
+    assert.equal(replayMinutes(enabled,trend).orders.length,0);
+  }
+  const down=history.map((b,i)=>({...b,close:14-i*.12}));
+  assert.equal(detectMarketRegimeHMM(down).state,'downtrend');
+  for(const bad of [down,history.slice(-24)]){
+    for(const field of ['benchmark','history']){
+      assert.equal(replayMinutes({...enabled,[field]:bad},minutes(turning(600,9.87))).orders.length,0);
+    }
+  }
+});
+
+test('T2.8 延迟按交易槽推进，入场不跨午休、尾盘退出和锁板归宿明确',()=>{
+  const delayed=(m,more={})=>replayMinutes(enabled,minutes({...turning(m),...more}),900,{delaySlots:2});
+  assert.equal(delayed(688).markers[0].minute,690);
+  assert.equal(delayed(689).orders.length,0);
+  assert.equal(delayed(870).markers[0].minute,872);
+  const tail=Object.fromEntries(SLOTS.filter(m=>m>=872).map(m=>[m,flat(10.13)]));
+  const eod=delayed(870,tail);
+  assert.equal(eod.orders.at(-1).signalMinute,895);
+  assert.equal(eod.pairs[0].exitMinute,897);
+  const lock=delayed(870,{...tail,897:flat(11),900:flat(11)});
+  assert.equal(lock.pairs[0].exitType,'limit_locked_fail');
+  const missing=delayed(870,{...tail,897:flat(11),900:{volumeLots:0,amount:0}});
+  assert.equal(missing.pairs[0].exitType,'unresolved');
+});
+
+test('T2.8 Chrome 默认关闭、切换清空统计、单日与多日参数一致、兼容旧能力位', {
+  skip:process.env.FINSOFT_BROWSER_TESTS!=='1'
+},async t=>{
+  const app=await fixture(t,at('15:15'));
+  const row=seedReplay(app.intraday);
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({executablePath:app.sandbox.findChrome(),headless:true});
+  try {
+    for(const modern of [true,false]){
+      const page=await browser.newPage({viewport:modern?{width:1280,height:860}:{width:420,height:810}});
+      page.setDefaultTimeout(9000);
+      if(!modern) await page.route('**/api/state*',async route=>{
+        const response=await route.fetch();
+        const json=await response.json();
+        delete json.capabilities.intradayReplayVwap;
+        await route.fulfill({response,json});
+      });
+      const errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.goto(app.issueLaunchUrl());
+      await page.click('nav [data-view=watchlist]');
+      await page.click('[data-chart-watch="'+row.id+'"]');
+      const run=page.locator('[data-replay-run]');
+      const check=page.locator('[data-replay-input=vwapReversion]');
+      const stats=page.locator('[data-replay-stats]');
+      await run.waitFor();
+      assert.equal(await check.isVisible(),modern);
+      assert.equal(await check.isChecked(),false);
+      for(const flag of modern?['0','1','0']:[null]){
+        if(flag!==null && (flag==='1')!==await check.isChecked()){
+          await check.setChecked(flag==='1');
+          assert.equal(await stats.innerText(),'');
+        }
+        const done=['replay','stats'].map(path=>page.waitForResponse(r=>r.url().includes('/api/intraday/'+path+'?') &&
+          new URL(r.url()).searchParams.get('vwapReversion')===flag));
+        await run.click();
+        for(const response of await Promise.all(done)) assert.equal(response.status(),200);
+        await stats.getByText(/已结算净额/).waitFor();
+        assert.equal((await stats.innerText()).includes('均价回归'),flag==='1');
+        if(flag==='1') assert.match(await stats.locator('[data-replay-day]').innerText(),/均价回归/);
+      }
+      assert.deepEqual(errors,[]);
+      await page.unrouteAll({behavior:'wait'});
+      await page.close();
+    }
+  } finally { await browser.close(); }
 });

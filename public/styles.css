@@ -606,7 +606,8 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 [data-replay-panel] { margin-top:14px; font-size:13px; font-variant-numeric:tabular-nums; }
 .replay-controls { align-items:flex-end; }
 .replay-controls label { display:grid; gap:4px; font-size:12px; }
-.replay-controls input { width:82px; padding:5px 8px; }
+.replay-controls input[type="number"] { width:82px; padding:5px 8px; }
+.replay-controls .chart-layer { display:inline-flex; align-self:center; }
 .replay-list { max-height:260px; overflow:auto; }
 .replay-row { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; width:100%; margin:4px 0; text-align:left; }
 @media (max-width:768px) {

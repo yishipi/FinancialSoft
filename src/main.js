@@ -514,6 +514,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
             intradayT0Suitability: true,
+            intradayReplayVwap: Boolean(runtime.intraday),
             marketIntel:true, marketNewsRefresh:true,
             aiMarketBrief:true, aiNoticeAudit:true, aiScreenerComment:true, reviewResearchSummary:true,
             intradayRetentionDays: Boolean(runtime.intraday),
