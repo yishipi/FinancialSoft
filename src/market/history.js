@@ -43,6 +43,24 @@ export function marketBasisBreaks(raw = [], adjusted = [], kind, { compareAdjust
   return breaks;
 }
 
+/** 统计股票日线窗口中无法凭权益明细还原的价格口径断点数量（同花顺/东财无分红明细时引导补拉腾讯前复权）。 */
+function unexplainedExRightBreakCount(raw, adjusted, kind) {
+  if (kind !== 'stock' || !raw?.length || !adjusted?.length) return 0;
+  const breaks = marketBasisBreaks(raw, adjusted, kind);
+  if (!breaks.size) return 0;
+  const adjByDate = new Map(adjusted.map(bar => [bar.date, bar]));
+  let unexplained = 0;
+  for (let i = 1; i < raw.length; i++) {
+    const cur = raw[i];
+    if (!breaks.has(cur.date)) continue;
+    const prev = raw[i - 1];
+    if (!detectVerifiedExRightEvent(prev, adjByDate.get(prev.date), cur, adjByDate.get(cur.date), kind)) {
+      unexplained++;
+    }
+  }
+  return unexplained;
+}
+
 /** 断点证据只取相关价格柱，成交量变化和无关日期的追加不会改变确认凭证。 */
 function priceBasisBreakEvidence(date, raw, adjusted) {
   const before = raw.findLast(bar => bar.date < date);
@@ -400,8 +418,12 @@ export class MarketHistory {
     const incompleteArchive = previous?.archiveLimited || (retryRecent && previous?.archiveRequestedCount >= requestedCount);
     const reuseRecent = deferArchiveRetry && incompleteArchive && previous.archiveRequestedCount >= requestedCount &&
       previous.raw.length >= fallbackLimit && now < previous.retryCoverageAt;
+    const needsExRightUpgrade = symbol.kind === 'stock' && previous?.valid && previous.sources?.[1] !== 'tencent' &&
+      this.sources.some(source => source.id === 'tencent') &&
+      unexplainedExRightBreakCount(previous.raw, previous.adjusted, symbol.kind) > 0 &&
+      (!previous.exRightCheckedAt || now >= (previous.retryCoverageAt ?? 0));
     let volumeRetry = false;
-    if (!force && !ref?.conflict && !quoteRequiresRefresh && !invalidPrevious && previous?.valid && latest >= requiredThrough &&
+    if (!force && !needsExRightUpgrade && !ref?.conflict && !quoteRequiresRefresh && !invalidPrevious && previous?.valid && latest >= requiredThrough &&
         previous.kind === symbol.kind && previous.checkedDate === day &&
         (previous.raw.length >= limit || reuseRecent ||
           (!incompleteArchive && previous.requestedCount >= limit && now < previous.retryCoverageAt)) &&
@@ -1061,6 +1083,7 @@ export class MarketHistory {
       const coverageRevision = (previous?.coverageRevision ?? 0) + Number(Boolean(previousStart && raw[0].date > previousStart));
       const next = { raw, adjusted, kind: symbol.kind, checkedDate, checkedAfterClose: time.minutesOfDay >= 905,
         requestedCount, sources: [r.id, a.id], valid: true, retryCoverageAt: observedAt + HISTORY_RETRY_MS,
+        ...(symbol.kind === 'stock' && this.sources.some(source => source.id === 'tencent') ? { exRightCheckedAt: observedAt } : {}),
         coverageRevision,
         lastPriceBasisBreak,
         exRightBoundaryProofs: Object.keys(boundaryProofs).length ? boundaryProofs : undefined,
@@ -1103,6 +1126,9 @@ export class MarketHistory {
     };
     let best = null;
     let bestVolumeGaps = Infinity;
+    let bestUnexplainedBreaks = Infinity;
+    let bestComplete = false;
+    let tencentAttempted = false;
     let sawCorrection = false;
     const corrections = new Map();
     const consider = candidate => {
@@ -1197,21 +1223,33 @@ export class MarketHistory {
       const bestLatest = best?.raw.at(-1).date;
       const bestRevised = best?.correctedReferences.length > 0;
       const volumeGaps = missingDailyVolumeCount(candidate.raw, volumeStart);
-      const improvesVolume = volumeGaps < bestVolumeGaps && candidate.raw.length === best?.raw.length &&
-        candidate.raw.every((bar, index) => bar.date === best.raw[index].date && equalPrices(bar, best.raw[index], tick / 2));
+      const unexplainedBreaks = unexplainedExRightBreakCount(candidate.raw, candidate.adjusted, symbol.kind);
+      const samePriceCoverage = Boolean(best && candidate.raw.length === best.raw.length &&
+        candidate.raw.every((bar, index) => bar.date === best.raw[index].date && equalPrices(bar, best.raw[index], tick / 2)));
+      const improvesExRight = Boolean(best) && unexplainedBreaks < bestUnexplainedBreaks &&
+        (samePriceCoverage || (candidate.raw.length >= requestedCount && best.raw.length >= requestedCount));
+      const preservesExRight = !best || unexplainedBreaks <= bestUnexplainedBreaks;
+      const improvesVolume = preservesExRight && volumeGaps < bestVolumeGaps && samePriceCoverage;
+      const longerCoverage = candidate.raw.length > (best?.raw.length ?? 0) &&
+        (preservesExRight || (best?.raw.length ?? 0) < requestedCount);
       if (!best || latest > bestLatest || (latest === bestLatest &&
-          (revised !== bestRevised ? revised : candidate.raw.length > best.raw.length || improvesVolume))) {
+          (revised !== bestRevised ? revised : improvesExRight || longerCoverage || improvesVolume))) {
         best = candidate;
         bestVolumeGaps = volumeGaps;
+        bestUnexplainedBreaks = unexplainedBreaks;
       }
-      return bestVolumeGaps === 0 && (!requireSettledRecentVolume || !snapshotBars(best).some(bar => bar.volumeConflict)) &&
+      bestComplete = bestVolumeGaps === 0 &&
+        (!requireSettledRecentVolume || !snapshotBars(best).some(bar => bar.volumeConflict)) &&
         (!sawCorrection || best.correctedReferences.length) && best.raw.length >= requestedCount &&
         (!expectsClose || best.raw.at(-1).date === checkedDate);
+      return bestComplete && bestUnexplainedBreaks === 0;
     };
     // 新证据可能确认或撤销旧组合的结论，每次按当前观测重新选窗。
     const evaluatePairs = () => {
       best = null;
       bestVolumeGaps = Infinity;
+      bestUnexplainedBreaks = Infinity;
+      bestComplete = false;
       for (const r of rawCandidates) {
         for (const a of adjustedCandidates) {
           if (r.id === a.id && consider(pair(r, a))) return true;
@@ -1247,6 +1285,7 @@ export class MarketHistory {
         : covered.has('qfq') ? Promise.resolve([]) : read(source, 'qfq', received);
       const [raw, adjusted] = await Promise.all([rawRequest, qfqRequest]);
       this.#assertConfigEpoch(configEpoch);
+      if (source.id === 'tencent') tencentAttempted = true;
       const accepted = observeSource(source.id, received);
       if (raw.length >= requestedCount && accepted.raw.length === raw.length && !accepted.rejected.size) {
         covered.add('raw');
@@ -1264,7 +1303,9 @@ export class MarketHistory {
       if (accepted.deferredAdjusted) deferredAdjustedReports.push({ ...accepted.deferredAdjusted, candidate });
       else if (candidate) adjustedCandidates.push(candidate);
       if (!waitForAllSources && deferredAdjustedReports.length) releaseAdjustedReports(finalAdjustedAnchor());
-      if (!waitForAllSources && (raw.length || adjusted.length || byDate.size || pending.size) && evaluatePairs() && !recheckSettledVolume) {
+      const exRightExhausted = tencentAttempted || !this.sources.some(item => item.id === 'tencent');
+      if (!waitForAllSources && (raw.length || adjusted.length || byDate.size || pending.size) &&
+          (evaluatePairs() || (bestComplete && exRightExhausted)) && !recheckSettledVolume) {
         return withRotationBoundaries({ ...best, [HISTORY_CONFIG_EPOCH]: configEpoch });
       }
     }

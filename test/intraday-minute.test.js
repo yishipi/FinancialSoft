@@ -439,3 +439,44 @@ test('临时目录应用关闭回收派生库和 WAL，主库不新增分钟表'
     assert.equal((await readdir(root)).some(file => file.startsWith('finsoft-intraday.sqlite-')),false);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
+
+test('新浪 1m 在 14:57 与 15:00 均返回后自动零量补齐 14:58/14:59 集合竞价空槽，盘中不提前伪造', async t => {
+  const sinaJson = list => 'var _x=(' + JSON.stringify(list.map(m => {
+    const hh = String(Math.floor(m / 60)).padStart(2, '0');
+    const mm = String(m % 60).padStart(2, '0');
+    const c = m === 900 ? 10.05 : 10;
+    return { day: `${today} ${hh}:${mm}:00`, open: 10, high: m === 900 ? 10.05 : 10, low: 10, close: c, volume: 10000, amount: c * 10000 };
+  })) + ');';
+  // 收盘后新浪省略 14:58(898)、14:59(899)，仅给 238 根 -> 自动补满 240 根并可通过日线对账定稿
+  const fullMinus2 = SLOTS.filter(m => m !== 898 && m !== 899);
+  const parsed = parseMinuteDays('sina', stock, sinaJson(fullMinus2), Date.parse(today + 'T15:10:00+08:00')).get(today);
+  assert.equal(parsed.bars.length, 240);
+  const b898 = parsed.bars.find(b => b.minute === 898);
+  const b899 = parsed.bars.find(b => b.minute === 899);
+  assert.equal(b898.close, 10);
+  assert.equal(b898.volumeLots, 0);
+  assert.equal(b898.amount, 0);
+  assert.equal(b899.close, 10);
+  assert.equal(b899.volumeLots, 0);
+  assert.equal(b899.amount, 0);
+
+  // 可与主库双源日线完整对账定稿（总成交量 238 * 100 = 23800 手，open=10, high=10.05, low=10, close=10.05）
+  const { store, archive } = setup(t);
+  const raw = [{ date: today, open: 10, high: 10.05, low: 10, close: 10.05, volume: 23800 }];
+  store.publishMarketHistory(stock, { kind: 'stock', raw, adjusted: raw, sources: ['sina', 'sina'],
+    priceRevision: 1, proofCalendar: '[]', finalizedVendors: ['tencent', 'sina'], finalizedDate: today, revisionDates: [] });
+  const ctx = archive.context(stock);
+  assert.equal(archive.minutes.saveDayBars(stock, today, parsed, ctx), true);
+  assert.equal(archive.minutes.readDay(stock, today, ctx).meta.finalized, true);
+
+  // 14:58 尚未到 15:00 时，严禁提前补出 14:58/14:59
+  const intraday = SLOTS.filter(m => m <= 897);
+  const live = parseMinuteDays('sina', stock, sinaJson(intraday), Date.parse(today + 'T14:58:00+08:00')).get(today);
+  assert.equal(live.bars.length, 237);
+  assert.equal(live.bars.some(b => b.minute === 898 || b.minute === 899), false);
+
+  // 缺少 14:57 也不得凭空补槽
+  const missing897 = SLOTS.filter(m => m !== 897 && m !== 898 && m !== 899);
+  const partial = parseMinuteDays('sina', stock, sinaJson(missing897), Date.parse(today + 'T15:10:00+08:00')).get(today);
+  assert.equal(partial.bars.length, 237);
+});

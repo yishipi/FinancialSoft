@@ -709,3 +709,68 @@ test('P0/P1/P2：指数成交量 /100、historical-batch 预取命中缓存、di
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('股票含除权跳变时同花顺缺权益明细会继续选用腾讯前复权，且旧库无明细快照可自动自愈', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'finsoft-ht-exright-'));
+  let store;
+  try {
+    store = new FinancialStore(join(dir, 'finsoft.sqlite'));
+    const sym = { code: '601319', market: 'SH', secid: '1.601319', tencentCode: 'sh601319', kind: 'stock' };
+    const nowTs = Date.parse('2026-11-09T15:10:00+08:00');
+    const now = () => nowTs;
+    const rawBars = [
+      { date: '2026-11-04', open: 7.35, high: 7.42, low: 7.32, close: 7.38, volume: 500000 },
+      { date: '2026-11-05', open: 7.37, high: 7.43, low: 7.33, close: 7.41, volume: 533031 },
+      { date: '2026-11-06', open: 7.25, high: 7.28, low: 7.18, close: 7.26, volume: 549234 },
+      { date: '2026-11-09', open: 7.26, high: 7.35, low: 7.24, close: 7.31, volume: 510000 }
+    ];
+    const htQfq = [
+      { date: '2026-11-04', open: 7.24, high: 7.31, low: 7.21, close: 7.27, volume: 500000 },
+      { date: '2026-11-05', open: 7.26, high: 7.32, low: 7.22, close: 7.30, volume: 533031 },
+      { date: '2026-11-06', open: 7.25, high: 7.28, low: 7.18, close: 7.26, volume: 549234 },
+      { date: '2026-11-09', open: 7.26, high: 7.35, low: 7.24, close: 7.31, volume: 510000 }
+    ];
+    const qqQfq = htQfq.map(b => b.date === '2026-11-06'
+      ? { ...b, exRightPreviousDate: '2026-11-05', exRightDistribution: '10派1.1元' }
+      : { ...b });
+    let qqCalls = 0;
+    const htSource = {
+      id: 'hithink', supportsHistoricalThrough: true,
+      async bars(_ctx, _sym, { mode }) { return mode === 'qfq' ? htQfq.map(b => ({ ...b })) : rawBars.map(b => ({ ...b })); }
+    };
+    const qqSource = {
+      id: 'tencent', supportsHistoricalThrough: true,
+      async bars(_ctx, _sym, { mode }) { qqCalls++; return mode === 'qfq' ? qqQfq.map(b => ({ ...b })) : rawBars.map(b => ({ ...b })); }
+    };
+    const quote = {
+      code: '601319', name: '中国人保', source: 'tencent-sandbox', quoteDate: '2026-11-09',
+      quoteObservedAt: Date.parse('2026-11-09T15:00:00+08:00'),
+      price: 7.31, prevClose: 7.26, open: 7.26, high: 7.35, low: 7.24, volume: 510000
+    };
+    // 1. 即使同花顺 + 收盘盘口已凑齐双源定稿，存在未解释除权跳变时仍须继续取腾讯权益明细
+    const mh = new MarketHistory(store, now, [htSource, qqSource], { sourceDomain: 'sandbox' });
+    const snap = await mh.read(null, sym, 4, { quote });
+    assert.ok(qqCalls > 0, '含未解释除权跳变时不应在同花顺早停');
+    assert.equal(snap.sources[1], 'tencent');
+    assert.equal(snap.adjusted.find(b => b.date === '2026-11-06')?.exRightDistribution, '10派1.1元');
+
+    // 2. 模拟旧版已落库的同花顺快照（无 exRightDistribution、无 exRightCheckedAt），下一次常规 read 自动升级并递增版本
+    store.publishMarketHistory(sym, {
+      raw: rawBars, adjusted: htQfq, kind: 'stock', checkedDate: '2026-11-09', checkedAfterClose: true,
+      requestedCount: 4, sources: ['hithink', 'hithink'], valid: true, priceRevision: 1,
+      retryCoverageAt: nowTs + 300_000, finalizedDate: '2026-11-09', finalizedVendors: ['hithink', 'tencent'],
+      proofCalendar: '[]', revisionDates: []
+    }, { sourceDomain: 'sandbox' });
+    const beforeRev = store.readMarketHistory(sym.tencentCode).priceRevision;
+    assert.equal(beforeRev, 1);
+    qqCalls = 0;
+    const healed = await mh.read(null, sym, 4, { quote });
+    assert.ok(qqCalls > 0, '旧库无权益明细快照应在常规读取时触发自愈');
+    assert.equal(healed.sources[1], 'tencent');
+    assert.equal(healed.adjusted.find(b => b.date === '2026-11-06')?.exRightDistribution, '10派1.1元');
+    assert.ok(healed.priceRevision > beforeRev, '补齐权益明细后须递增 priceRevision 使旧体检缓存失效');
+  } finally {
+    try { store?.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

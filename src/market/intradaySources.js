@@ -97,6 +97,19 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
     if (date === clock.dateStr && clock.minutesOfDay >= 690 && clock.minutesOfDay < 780) {
       day.delete(780 + width);
     }
+    // A 股 14:57-15:00 为收盘集合竞价无连续撮合，新浪 1m 接口固定省略 14:58/14:59 零成交槽；
+    // 仅在 14:57 与 15:00 收盘柱均真实返回时，以零量平价补齐空槽，使收盘后可与日 K 完整对账定稿。
+    if (id === 'sina' && width === 1 && day.has(897) && day.has(900)) {
+      for (const m of [898, 899]) {
+        if (!day.has(m)) {
+          const prev = day.get(m - 1);
+          day.set(m, {
+            tradeDate: date, minute: m, open: prev.close, high: prev.close, low: prev.close, close: prev.close,
+            volumeLots: 0, amount: 0, source: id
+          });
+        }
+      }
+    }
     const bars = [...day.values()].sort((a, b) => a.minute - b.minute);
     const end = bars.at(-1);
     if (!end) continue;
