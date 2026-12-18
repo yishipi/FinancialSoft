@@ -755,7 +755,7 @@ test('新浪名单仅用时间排除明显滞后，午休与盘前不按自然�
 test('候选超时给备源留下时间，最后一批中断仍可用已取得的报价完成双源日 K 核验', async t => {
   const primary = new AbortController(), candidates = new AbortController();
   const deadline = AbortSignal.timeout.bind(AbortSignal);
-  t.mock.method(AbortSignal, 'timeout', ms => ms === 3500 ? primary.signal : ms === 6000 ? candidates.signal : deadline(ms));
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 3500 ? primary.signal : ms === 6500 ? candidates.signal : deadline(ms));
   let em = 0, chunk = 0, other = 0;
   const fallback = fallbackFetch(90, (keys, opts) => {
     if (++chunk === 3) {
@@ -766,7 +766,7 @@ test('候选超时给备源留下时间，最后一批中断仍可用已取得�
   });
   const engine = service({ fetchImpl: async (url, opts) => {
     if (url.includes('eastmoney')) {
-      if (++em === 5) primary.abort();
+      if (++em === 3) primary.abort();
       return new Promise((_, reject) => {
         opts.signal.throwIfAborted();
         opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
@@ -777,7 +777,8 @@ test('候选超时给备源留下时间，最后一批中断仍可用已取得�
     return fallback(url, opts);
   } });
   const result = await engine.run('uptrend', { limit: 5 });
-  assert.deepEqual([em, chunk, other, result.tencentValidCount], [5, 3, 0, 80]);
+  assert.deepEqual([em, chunk, other, result.tencentValidCount], [3, 3, 0, 80]);
+  assert.equal(result.candidateBudgetExceeded, true);
   assert.equal(result.stats.verified, 5);
   assert.equal(result.partialBudgetExceeded, false);
   await assert.rejects(engine.run('uptrend', { force: true }), { code: 'data_unavailable' });
@@ -934,7 +935,7 @@ test('同花顺逐批核验时间与身份，乱序、漏码、重复、错码�
   assert.deepEqual(batches, [100, 3, 100, 3]);
 });
 
-test('显式来源不暗中切换，自动优先东财、同花顺、腾讯。过期、限流、实盘占用和途中换 Key', async () => {
+test('显式来源不暗中切换，自动优先同花顺、东财、腾讯。过期、限流、实盘占用和途中换 Key', async () => {
   const calls = [];
   const direct = async url => {
     calls.push(new URL(url).hostname);
@@ -970,9 +971,10 @@ test('显式来源不暗中切换，自动优先东财、同花顺、腾讯。�
   assert.equal((await run('auto')).source, 'tencent');
   assert.equal(paths.length, prior);
   const em = boardFixture({ quotes: upstream });
-  const primary = await em.engine.run('sectors', {});
+  assert.equal((await em.engine.run('sectors', {})).actualSource, 'hithink');
+  const primary = await em.engine.run('sectors', { source: 'eastmoney' });
   assert.deepEqual(primary.factorCoverage, { pctChange: 1, upRatio: 1, mainNetInflow: 1, leaderPctChange: 0 });
-  assert.equal(em.paths.length, 0);
+  assert.equal(em.paths.length, 2);
 });
 
 test('成分目录不提供交易名称，腾讯失败仅显示目录，恢复复用目录，平盘不进上涨占比分母', async () => {
@@ -1192,4 +1194,136 @@ test('Chrome 主升浪按需加载，新条件可取消尚未完成的全市场�
   await page.waitForFunction(() => !document.querySelector('#screen-results').innerText.includes('正在采集'));
   assert.match(await page.locator('#screen-results').innerText(), /当前结果所用条件.*5 条/);
   await page.getByText('双源核验 · BUY2').first().waitFor();
+});
+
+// Step 2 的排行榜仅贡献身份和参考涨幅，所有实时字段必须来自验价通道。
+function step2Fetch({ quotes, eastmoney, trace = [], clockChange } = {}) {
+  return async (url, opts) => {
+    const u = new URL(url);
+    trace.push(u);
+    if (u.hostname === 'push2.eastmoney.com') return eastmoney
+      ? Response.json({ data: { diff: eastmoney } }) : failed();
+    if (url.includes('getBoardRankList')) {
+      clockChange?.();
+      return Response.json({ code: 0, data: { rank_list: [
+        { code: 'sh600100', zdf_d60: '12.34', zljlr: '123', name: '伪名称', zxj: '99' },
+        { code: 'sh000001' }, { code: 'bj920000' }, { code: 'sh510300' }, { code: 'sz600100' }
+      ] } });
+    }
+    if (url.includes('pt/getRank')) return Response.json({ data: { rank_list: [
+      { code: 'pt01801210', name: '行业', zdf: 1 }, { code: 'PT123', name: '其他', zdf: 2 }
+    ] } });
+    if (u.hostname === 'qt.gtimg.cn') {
+      const keys = url.split('q=')[1].split(',');
+      return quotes ? quotes(keys) : html(keys.map(key => qqLine(key)).join(''));
+    }
+    if (url.includes('sina')) return failed();
+    return upstream(url, opts);
+  };
+}
+
+test('PT 成分只允许合规代码，Top60 不输出行业广度，验价失败有诊断', async () => {
+  const trace = [];
+  const engine = service({ fetchImpl: step2Fetch({ trace }) });
+  const boards = await engine.run('sectors', {});
+  assert.equal(boards.actualSource, 'tencent');
+  assert.deepEqual(boards.missingChannels, ['hithink','eastmoney']);
+  assert.deepEqual(boards.items.filter(b => b.drilldownSupported).map(b => b.code), ['PT01801210']);
+  for (const code of ['pt123', 'pt12345678901', 'BK1234', 'pt123456&x']) {
+    await assert.rejects(engine.run('sector-stocks', { source: 'tencent', code }), { status: 400 });
+  }
+  const params = { source: 'tencent', code: 'PT01801210' };
+  const data = await engine.run('sector-stocks', params);
+  const query = trace.find(u => u.pathname.endsWith('getBoardRankList')).searchParams;
+  assert.deepEqual([query.get('board_code'),query.get('count'),query.get('sort_type')], ['pt01801210','60','priceRatio']);
+  assert.equal(data.upRatio, null);
+  assert.equal(data.estimatedUpRatio, null);
+  assert.equal(data.items.length, 1);
+  assert.deepEqual([data.items[0].name, data.items[0].price, data.items[0].ret60d, data.items[0].mainNetInflow],
+    ['QuoteCo',last.close,12.34,null]);
+  for (const [reason, quotes] of [
+    ['network', failed], ['verification', () => html('<html>waf.tencent.com</html>')],
+    ['invalid', () => html(qqLine('sh600100', { 30: '20261210150000' }))],
+    ['timeout', () => { throw new DOMException('timeout', 'TimeoutError'); }]
+  ]) {
+    const bad = service({ fetchImpl: step2Fetch({ quotes }) });
+    await assert.rejects(bad.run('uptrend', {}), error => error.status === 502 && error.quoteDiagnostics[reason] === 1);
+  }
+});
+
+test('腾讯两榜同票仅作参考，周末和盘前复用有效收盘，竞价和跨定稿撤销', async () => {
+  const trace = [];
+  let clock = at('2026-12-12','12:00');
+  const engine = service({ fetchImpl: step2Fetch({ trace }), now: () => clock });
+  for (const time of [clock, at('2026-12-14','09:05')]) {
+    clock = time;
+    const result = await engine.run('uptrend', {});
+    assert.equal(result.candidateScope, 'tencent_rank_fallback');
+    assert.deepEqual([result.verifiedCount, result.referenceOnlyCount, result.conflictCount], [0,1,0]);
+    assert.equal(result.referenceItems[0].bollV2Signal, null);
+    assert.equal(result.referenceItems[0].factorBreakdown.sector, null);
+    assert.deepEqual(result.channelStats.tencent_rank, { received: 2, unique: 1, selected: 1, truncated: 0 });
+    assert.equal(await engine.run('uptrend', {}), result);
+  }
+  assert.equal(trace.filter(u => u.hostname === 'qt.gtimg.cn').length, 2);
+  assert.equal((await engine.run('uptrend', { onlyBollV2: true })).referenceOnlyCount, 0);
+  clock = at('2026-12-14','09:18');
+  await assert.rejects(engine.run('uptrend', {}), { status: 502 });
+  clock = at('2026-12-14','15:04');
+  const crossed = service({ now: () => clock, fetchImpl: step2Fetch({
+    quotes: () => html(qqLine('sh600100', { 30: '20261214150000', 4: last.close })),
+    clockChange: () => { clock = at('2026-12-14','15:05'); }
+  }) });
+  await assert.rejects(crossed.run('uptrend', {}), { code: 'screener_changed' });
+});
+
+test('同花顺前八行业轮询限额、部分目录失败、多重归属只加一次，东财有效价不重复查询', async () => {
+  const members = [], requested = [];
+  const industries = Array.from({ length: 9 }, (_, i) => '88110' + i + '.TI');
+  const { engine } = boardFixture({ quotes: step2Fetch({ eastmoney: [row], quotes: keys => {
+    requested.push(...keys);
+    return html(keys.map(key => qqLine(key, { 38: 0 })).join(''));
+  } }), custom: ({ tag, code, codes }) => {
+    if (tag) return htBody(industries.toReversed().map(id => boardRow(id)));
+    if (code) {
+      members.push(code);
+      const i = industries.indexOf(code);
+      if (i === 2) return failed();
+      return htBody([boardRow('600100.SH'),...Array.from({length: 40},(_, j) => boardRow((601000+i*100+j)+'.SH'))]);
+    }
+    return htBody(codes.map(thscode => ({ thscode, price_change_ratio_pct: 4 })));
+  } });
+  const result = await engine.run('uptrend', {});
+  assert.deepEqual(members.sort(), industries.slice(0,8));
+  assert.deepEqual(result.missingIndustryLists, [industries[2]]);
+  assert.deepEqual(result.channelStats.hithink, { received: 287, unique: 281, selected: 180, truncated: 101 });
+  assert.equal(result.candidateScope, 'hithink_eastmoney_union');
+  assert.equal(requested.length, 179);
+  assert.equal(new Set(requested).size, 179);
+  assert.ok(!requested.includes('sh600100'));
+  assert.deepEqual(requested.slice(0,7), ['sh601000','sh601100','sh601300','sh601400','sh601500','sh601600','sh601700']);
+  assert.equal(result.referenceItems[0].hotIndustryCodes.length, 7);
+  assert.equal(result.referenceItems[0].factorBreakdown.sector, 100);
+});
+
+test('同花顺成分与腾讯排行合并只验价一次，双源一致入选，冲突直接剔除', async () => {
+  let conflict = false;
+  const trace = [];
+  const { engine, client } = boardFixture({ quotes: step2Fetch({ trace }), custom: ({ u }) => {
+    if (!u.pathname.endsWith('historical-batch')) return;
+    if (u.searchParams.get('adjust') === 'forward') return failed();
+    return Response.json({ code: 0, data: { interval: '1d', adjust: 'none', item: [{ thscode: '600100.SH',
+      item: [{ date_ms: closeTime, open_price: last.open, high_price: last.high + (conflict ? 0.02 : 0),
+        low_price: last.low, close_price: last.close, volume: 10000 }] }] } });
+  } });
+  const data = await engine.run('uptrend', {});
+  assert.equal(data.candidateScope, 'hithink_hot_sectors_tencent');
+  assert.deepEqual([data.verifiedCount,data.referenceOnlyCount,data.conflictCount], [1,0,0]);
+  assert.equal(data.verifiedItems[0].ret60d, 12.34);
+  assert.equal(data.quoteDiagnostics.requested, 1);
+  conflict = true;
+  client.reset();
+  const next = await engine.run('uptrend', {});
+  assert.deepEqual([next.verifiedCount,next.referenceOnlyCount,next.conflictCount], [0,0,1]);
+  assert.ok(!trace.some(u => u.hostname.includes('sina')));
 });

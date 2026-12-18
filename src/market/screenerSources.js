@@ -7,6 +7,7 @@ import { dailyContinuity } from './replay.js';
 import { quotePricesConsistent } from './quote.js';
 import { dailySources, eastmoneySecurityId, EM_HEADERS, nativeGet, QQ_HEADERS, readApiResponse, SINA_HEADERS, toNum } from './sources.js';
 
+export const tencentBoardCode = /^PT\d{6,10}$/i;
 const STOCK_FIELDS = 'f12,f13,f14,f2,f3,f5,f6,f8,f10,f15,f16,f17,f18,f20,f24,f25,f62,f100,f124';
 const BOARD_FIELDS = 'f12,f14,f3,f62,f104,f105,f128,f136,f140,f141,f124';
 const label = x => typeof x === 'string' && !/^(?:-+|n\/a|null|\d+)$|�/i.test(x.trim()) ? x.trim() : '';
@@ -24,7 +25,7 @@ function board(row, type, qq) {
   const down = qq ? (total != null && up != null ? total - up : null) : toNum(row.f105);
   const flow = toNum(qq ? row.zljlr : row.f62);
   return {
-    type, code, name, source: qq ? 'tencent' : 'eastmoney', drilldownSupported: !qq,
+    type, code, name, source: qq ? 'tencent' : 'eastmoney', drilldownSupported: !qq || tencentBoardCode.test(code),
     quoteObservedAt: qq ? null : timestamp(row.f124),
     pctChange: toNum(qq ? row.zdf : row.f3), mainNetInflow: flow == null ? null : flow * (qq ? 10000 : 1),
     upRatio: up != null && down != null && up >= 0 && down >= 0 && up + down > 0 ? up * 100 / (up + down) : null,
@@ -95,7 +96,7 @@ function mergeQuotes(quotes) {
         ['open', 'high', 'low', 'price', 'prevClose'].some(k => q[k] !== old[k])) conflicts.add(q.secid);
   }
   for (const id of conflicts) latest.delete(id);
-  return { stocks: [...latest.values()], conflictCount: conflicts.size };
+  return { stocks: [...latest.values()], conflictCount: conflicts.size, conflicts };
 }
 
 // 新浪仅给出候选代码及排序，不将其盘中价格或名称带入腾讯快照。
@@ -134,21 +135,43 @@ async function sinaCandidates(context, ctx) {
   return [...symbols.values()];
 }
 
+/** 腾讯排名只提供身份与百分数参考。前 60 名不代表全板块，资金字段单位不明时不采用。 */
+function rankSymbol(row) {
+  const code = String(row?.code ?? '').toLowerCase();
+  if (!/^(sh|sz)\d{6}$/.test(code)) return null;
+  try {
+    const sym = normalizeTradableSymbol(code, 'stock');
+    if (sym.tencentCode !== code) return null;
+    return { ...sym, ret60d: toNum(row.zdf_d60), mainNetInflow: null };
+  } catch { return null; }
+}
+
 /** 每批仅接受本批请求的键。腾讯验证或网络异常只影响本批，绝不修改主行情状态。 */
 async function fetchTencentBatchStocks(context, symbols, ctx, signal, canContinue = () => true) {
   const quotes = [];
+  const failures = { verification: 0, timeout: 0, network: 0, invalid: 0 };
+  let batches = 0, attempted = 0;
   for (let i = 0; i < symbols.length && !signal.aborted; i += 40) {
     if (!canContinue()) break;
     const chunk = new Map(symbols.slice(i, i + 40).map(sym => [sym.tencentCode, sym]));
     const url = 'https://qt.gtimg.cn/q=' + [...chunk.keys()].join(',');
+    batches++;
+    attempted += chunk.size;
     const res = await readApiResponse(context, url, QQ_HEADERS, async response => {
       const text = new TextDecoder('gbk').decode(await response.body());
       if (/^\s*<|waf\.tencent\./i.test(text)) {
         throw new AppError('腾讯行情需要验证', { code: MARKET_VERIFICATION_REQUIRED, status: 502 });
       }
       return text;
-    }).catch(() => null);
-    if (!res?.data) continue;
+    }).catch(error => {
+      if (error.code === MARKET_VERIFICATION_REQUIRED) failures.verification++;
+      else if (signal.aborted || error.name === 'TimeoutError') failures.timeout++;
+      else failures.network++;
+      return null;
+    });
+    if (!res) continue;
+    if (!res.ok) { failures.network++; continue; }
+    const valid = new Set();
     for (const [, key, payload] of res.data.matchAll(/(?:^|[;\s])v_((?:sh|sz)\d{6})="([^"]*)"/g)) {
       const sym = chunk.get(key);
       if (!sym) continue;
@@ -156,13 +179,17 @@ async function fetchTencentBatchStocks(context, symbols, ctx, signal, canContinu
       if (!q || !(q.prevClose > 0)) continue;
       const stock = checkedStock({
         ...sym, ...q, source: 'tencent', name: label(q.name), tradable: true,
-        pctChange: (q.price / q.prevClose - 1) * 100, industry: '', ret60d: null,
+        pctChange: (q.price / q.prevClose - 1) * 100, industry: '', ret60d: sym.ret60d ?? null,
         marketCap: q.totalMarketCap
       }, sym, ctx);
-      if (stock) quotes.push(stock);
+      if (stock) { quotes.push(stock); valid.add(key); }
     }
+    failures.invalid += chunk.size - valid.size;
   }
-  return mergeQuotes(quotes);
+  const result = mergeQuotes(quotes);
+  const quoteDiagnostics = { requested: symbols.length, batches, attempted, valid: result.stocks.length,
+    skipped: symbols.length - attempted, ...failures };
+  return { ...result, quoteDiagnostics };
 }
 
 /** 各页先验时效和身份，再合并，避免 HTTP 成功掩盖整页过期。 */
@@ -189,7 +216,32 @@ export function screenerSources(fetchImpl, signal, ctx) {
     const rows = res.data?.data?.diff;
     return Array.isArray(rows) ? rows : [];
   }
+  async function rank(boardCode, sort, count) {
+    const params = new URLSearchParams({ board_code: boardCode, sort_type: sort, direct: 'down', offset: 0, count });
+    const res = await readApiResponse(context, 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList?' + params, QQ_HEADERS);
+    const rows = res.data?.data?.rank_list;
+    if ((res.data?.code ?? 0) !== 0 || !Array.isArray(rows) || rows.length > count) return [];
+    return rows;
+  }
   return {
+    async tencentBoardMembers(code) {
+      if (!tencentBoardCode.test(code)) throw new AppError('腾讯板块代码无效');
+      const rows = await rank(code.toLowerCase(), 'priceRatio', 60).catch(() => []);
+      const symbols = new Map();
+      for (const row of rows) {
+        const sym = rankSymbol(row);
+        if (sym) symbols.set(sym.secid, sym);
+      }
+      if (!symbols.size) throw new AppError('腾讯板块成分榜暂不可用', { status: 502, code: 'data_unavailable' });
+      return fetchTencentBatchStocks(context, [...symbols.values()], ctx, signal);
+    },
+    async tencentRankCandidates() {
+      const ranks = await union(['turnover','priceRatio'].map(sort => [sort, rank('aStock', sort, 100)]), rankSymbol);
+      return { ...ranks, rows: [...new Map(ranks.rows.map(sym => [sym.secid, sym])).values()] };
+    },
+    sinaCodes() {
+      return sinaCandidates(context, ctx).catch(() => []);
+    },
     async eastmoneyBoards(type) {
       const fs = 'm:90 t:' + (type === 'industry' ? 2 : 3) + ' f:!50';
       const { rows, ...coverage } = await union([

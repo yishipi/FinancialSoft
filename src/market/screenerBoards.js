@@ -61,6 +61,16 @@ function rankedBoards(boards, sort) {
     rankingMode: 'weighted', requestedSort: sort, effectiveSort: sort } };
 }
 
+function memberSymbols(rows) {
+  return rows.flatMap(row => {
+    if (!/\.(SH|SZ)$/.test(row.code)) return [];
+    try {
+      const sym = normalizeTradableSymbol(row.code, 'stock');
+      return isTradableSymbol({ ...sym, name: row.name }) ? [sym] : [];
+    } catch { return []; }
+  });
+}
+
 /** 只缓存当日目录，报价及排名由选股服务按交易时钟独立管理。 */
 export class ScreenerBoards {
   #directories = new Map();
@@ -114,10 +124,7 @@ export class ScreenerBoards {
   /** 只有自动模式可以切换供应商。显式选择失败保留原来源与错误原因。 */
   async sectors(params, sources, ctx, signal) {
     const { type, source, sort } = params;
-    if (source === 'eastmoney' || source === 'auto') {
-      const primary = await sources.eastmoneyBoards(type);
-      if (primary.items.length || source === 'eastmoney') return rankedBoards(primary, sort);
-    }
+    const missingChannels = [];
     if (source === 'hithink' || source === 'auto' && ctx.useHithink) {
       try {
         // 自动模式给腾讯末级回退留出预算，显式选源可以用完整轮次。
@@ -128,22 +135,64 @@ export class ScreenerBoards {
         if (source !== 'auto' || error.code === HITHINK_CONFIG_CHANGED || signal.aborted) throw error;
       }
     }
-    return rankedBoards(await sources.tencentBoards(type), sort);
+    if (source === 'auto') missingChannels.push('hithink');
+    if (source !== 'tencent') {
+      const primary = await sources.eastmoneyBoards(type);
+      if (primary.items.length || source === 'eastmoney') {
+        const ranked = rankedBoards(primary, sort);
+        ranked.result.missingChannels = missingChannels;
+        return ranked;
+      }
+      missingChannels.push('eastmoney');
+    }
+    const ranked = rankedBoards(await sources.tencentBoards(type), sort);
+    ranked.result.missingChannels = missingChannels;
+    return ranked;
+  }
+
+  /** 仅取同一涨幅榜前八行业的成员身份。并发受客户端低优先级队列约束，按榜单顺序轮询采样。 */
+  async hotMembers(ctx, signal) {
+    const { quotes, result } = await this.#hithink({ type: 'industry', sort: 'pctChange' }, ctx, signal);
+    const top = result.items.slice(0, 8);
+    const missing = [];
+    const groups = await Promise.all(top.map(async board => {
+      try {
+        const rows = await this.#directory(ctx, signal, board.code, true);
+        return memberSymbols(rows).sort((a, b) => a.secid.localeCompare(b.secid));
+      } catch (error) {
+        this.client.assertEpoch(ctx.epoch);
+        if (error.code === HITHINK_CONFIG_CHANGED) throw error;
+        missing.push(board.code);
+        return [];
+      }
+    }));
+    const membership = new Map(), samples = new Map();
+    let received = 0;
+    for (let i = 0; i < groups.length; i++) {
+      for (const sym of groups[i]) {
+        received++;
+        if (!membership.has(sym.secid)) membership.set(sym.secid, []);
+        membership.get(sym.secid).push(top[i].code);
+      }
+    }
+    for (let i = 0; samples.size < Math.min(180, membership.size); i++) {
+      for (const group of groups) {
+        const sym = group[i];
+        if (sym) samples.set(sym.secid, sym);
+        if (samples.size === 180) break;
+      }
+    }
+    return { quotes, membership, samples, missing: missing.sort(), degraded: result.degraded || !!missing.length,
+      stats: { received, unique: membership.size, selected: samples.size, truncated: membership.size - samples.size } };
   }
 
   /** 全目录单独保留供查看，代表股和估算广度只使用腾讯实时报价通过核验的沪深股票。 */
   async members({ code, limit }, sources, ctx, signal) {
     const constituents = await this.#directory(ctx, signal, code, true);
     const shsz = constituents.filter(row => /\.(SH|SZ)$/.test(row.code));
-    const symbols = [];
-    for (const member of shsz) {
-      try {
-        const sym = normalizeTradableSymbol(member.code, 'stock');
-        if (isTradableSymbol({ ...sym, name: member.name })) symbols.push(sym);
-      } catch { /* 目录可能包含其他证券品种。 */ }
-    }
+    const symbols = memberSymbols(shsz);
     let pausedForScan = false;
-    const { stocks, conflictCount } = await sources.memberQuotes(symbols, () => {
+    const { stocks, conflictCount, quoteDiagnostics } = await sources.memberQuotes(symbols, () => {
       this.client.assertEpoch(ctx.epoch);
       pausedForScan = this.busy();
       return !pausedForScan;
@@ -151,7 +200,7 @@ export class ScreenerBoards {
     this.client.assertEpoch(ctx.epoch);
     const up = stocks.filter(s => s.pctChange > 0).length;
     const down = stocks.filter(s => s.pctChange < 0).length;
-    return { quotes: stocks, result: { source: 'hithink', constituents, pausedForScan,
+    return { quotes: stocks, result: { source: 'hithink', constituents, pausedForScan, quoteDiagnostics,
       coverage: { constituentTotal: constituents.length, shszCount: shsz.length,
         tradableCount: symbols.length, validQuoteCount: stocks.length },
       estimatedUpRatio: up + down ? 100 * up / (up + down) : null,

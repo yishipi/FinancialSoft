@@ -451,7 +451,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const features = {
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
-            screenerContextVersion: true, positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
+            screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
+            positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -522,6 +523,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       if (response.destroyed) return;
       if (error instanceof AppError) {
         return sendJson(response, error.status, { error: error.message, code: error.code,
+          ...(error.quoteDiagnostics ? { quoteDiagnostics: error.quoteDiagnostics } : {}),
           ...(error.code === 'watch_already_exists' && ALLOWED_POSITIONS.includes(error.existingStatus) ? { existingStatus: error.existingStatus } : {}) });
       }
       console.error(`请求处理失败: ${error?.message || error}`);

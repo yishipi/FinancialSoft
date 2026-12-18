@@ -91,7 +91,7 @@ function relativeStrength(bars, benchmarkBars, requiredDate) {
   return 100 * (stock.at(-1).close / stock[0].close - base.at(-1).close / base[0].close);
 }
 
-export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkBars = [], maxBias20Pct, hotIndustries }) {
+export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkBars = [], maxBias20Pct }) {
   if (bars.length < 65) return null;
   const sub = bars.slice(-120);
   const last = sub.at(-1);
@@ -123,7 +123,7 @@ export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkB
     trend: linear(slope20 * 242 * r2, 0.2, 2.5), relative: linear(rs20Pct, 0, 25),
     bias: Math.max(0, 100 - Math.abs(bias20Pct - 5) / Math.max(5, maxBias20Pct - 5) * 60),
     volumePrice: weighted([1, linear(volRatio20, 0.8, 2.2)], [1, clv == null ? null : clv * 100]),
-    sector: hotIndustries && stock.industry ? Number(hotIndustries.has(stock.industry)) * 100 : null
+    sector: stock.hotIndustryCodes?.length ? 100 : null
   };
   const f = factorBreakdown;
   const uptrendScore = weighted([35, f.trend], [25, f.relative], [20, f.bias], [15, f.volumePrice], [5, f.sector]);

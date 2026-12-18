@@ -4,8 +4,8 @@ import { AppError, busyError, decimal, integer } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
 import { historyCalendarKey, marketHistoryVersion } from './market/history.js';
 import { activeHithinkConfig, prefetchHithinkDailyBatch, toThscode } from './market/hithink.js';
-import { currentBoard, eligibleQuote, inspectFinalizedCandidate, scoringWindow, screenerSources } from './market/screenerSources.js';
-import { evaluateUptrendCandidate, identifySectorLeaders, rankBy, scoreSectors, shortlist } from './screenerFactors.js';
+import { currentBoard, eligibleQuote, inspectFinalizedCandidate, scoringWindow, screenerSources, tencentBoardCode } from './market/screenerSources.js';
+import { evaluateUptrendCandidate, identifySectorLeaders, rankBy, shortlist } from './screenerFactors.js';
 
 function paramsFor(route, input) {
   const { force = route === 'uptrend' ? false : '' } = input;
@@ -28,13 +28,21 @@ function paramsFor(route, input) {
   }
   const { code = '', limit = '30', source = '' } = input;
   const validCode = source === 'hithink' ? /^\d{6}\.TI$/i.test(code)
+    : source === 'tencent' ? tencentBoardCode.test(code)
     : ['', 'eastmoney'].includes(source) && /^BK\d{4,6}$/i.test(code);
-  if (!validCode || !/^\d+$/.test(limit)) throw new AppError('板块来源、代码或条数无效');
+  if (typeof code !== 'string' || !validCode || !/^\d+$/.test(limit)) throw new AppError('板块来源、代码或条数无效');
   return { source: source || 'eastmoney', code: code.toUpperCase(), limit: integer(Number(limit), '条数', 5, 60), force: force === '1' };
 }
 
-function unavailable() {
-  throw new AppError('选股数据暂不可用，请稍后重试', { status: 502, code: 'data_unavailable' });
+function unavailable(quoteDiagnostics) {
+  const reason = !quoteDiagnostics?.requested ? '选股数据暂不可用，请稍后重试'
+    : quoteDiagnostics.verification ? '腾讯行情需要验证，暂无可用实时报价'
+    : quoteDiagnostics.timeout ? '腾讯批量报价超时，请稍后重试'
+    : quoteDiagnostics.network ? '腾讯批量报价请求失败，请稍后重试'
+    : quoteDiagnostics.skipped ? '实盘占用或采集超时，未完成报价核验' : '逐股报价失效或未通过核验';
+  const error = new AppError(reason, { status: 502, code: 'data_unavailable' });
+  if (quoteDiagnostics) error.quoteDiagnostics = quoteDiagnostics;
+  throw error;
 }
 
 const boundaries = [555, 565, 570, 897, 900, 905, 1440];
@@ -116,6 +124,8 @@ export class ScreenerService {
       if (current.stamp !== ctx.stamp || !currentQuotes(quotes, current)) {
         throw busyError('行情时段或基准已变化，请重新筛选', 'screener_changed');
       }
+      result.actualSource ??= result.source;
+      result.missingChannels ??= [];
       result.screenerContextVersion = this.contextVersion(ctx.stamp);
       result.requiredDate = ctx.requiredDate;
       result.capturedAt = new Date(ctx.now).toISOString();
@@ -128,7 +138,7 @@ export class ScreenerService {
       if (nextMinute < until && !currentQuotes(quotes, { ...ctx, now: nextMinute })) until = nextMinute;
       if (until <= current.now) throw busyError('行情已过期，请重新筛选', 'screener_changed');
       result.validUntil = new Date(until).toISOString();
-      if (!signal.aborted && !result.pausedForScan && !(result.constituents && !result.items.length)) {
+      if (!signal.aborted && !result.candidateBudgetExceeded && !result.pausedForScan && !(result.constituents && !result.items.length)) {
         if (this.#cache.size >= 40) this.#cache.delete(this.#cache.keys().next().value);
         this.#cache.set(key, { quotes, result, until });
       }
@@ -147,18 +157,19 @@ export class ScreenerService {
     const sources = screenerSources(this.fetchImpl, signal, ctx);
     if (route === 'sectors') return this.#boards.sectors(params, sources, ctx, signal);
     if (params.source === 'hithink') return this.#boards.members(params, sources, ctx, signal);
+    const tencent = params.source === 'tencent';
     const { lists, industry } = params.code
-      ? { lists: await sources.stocks(params.code) }
+      ? { lists: tencent ? await sources.tencentBoardMembers(params.code) : await sources.stocks(params.code) }
       : await this.#candidates(signal, ctx);
-    const { stocks, conflictCount, received, ...coverage } = lists;
-    if (!stocks.length && !conflictCount) unavailable();
+    const { stocks, conflictCount, received = lists.quoteDiagnostics?.requested, conflicts, ...coverage } = lists;
+    if (!stocks.length && !conflictCount) unavailable(lists.quoteDiagnostics);
     const stats = { received, unique: stocks.length, conflictCount, missingCount: 0, timeoutCount: 0 };
     if (params.code) {
-      return { quotes: stocks, result: { source: 'eastmoney', stats, ...coverage, ...identifySectorLeaders(stocks),
+      return { quotes: stocks, result: { source: params.source, stats, ...coverage, ...identifySectorLeaders(stocks),
+        ...(tencent ? { upRatio: null, estimatedUpRatio: null, sampleLabel: '涨幅榜样本中的代表股',
+          degraded: true, missingChannels: received > stocks.length ? ['tencent_quotes'] : [] } : {}),
         items: stocks.sort(rankBy('pctChange')).slice(0, params.limit) } };
     }
-    const hotIndustries = industry?.items.length
-      ? new Set(scoreSectors(industry.items).slice(0, 10).map(i => i.name)) : null;
     const pool = shortlist(stocks, params, stats);
     stats.shortlisted = pool.length;
     const ranked = [];
@@ -176,7 +187,7 @@ export class ScreenerService {
       if (window.status === 'conflict') stats.conflictCount++;
       else if (!window.bars) stats.missingCount++;
       else {
-        const score = evaluateUptrendCandidate(stock, window.bars, { ...ctx, ...params, hotIndustries });
+        const score = evaluateUptrendCandidate(stock, window.bars, { ...ctx, ...params });
         if (score && (!params.onlyBollV2 || score.rawBollV2)) ranked.push({ ...score, qfqBars });
       }
     });
@@ -217,27 +228,80 @@ export class ScreenerService {
     stats.verified = verifiedItems.length;
     stats.timeoutCount = signal.aborted ? pool.length - completed + ranked.filter(s =>
       !statuses.has(s.secid) || statuses.get(s.secid) === 'budget_skipped').length : 0;
-    return { quotes: stocks.concat(industry?.items ?? []), result: { ...coverage, stats, verifiedItems, referenceItems,
+    return { quotes: stocks.concat(industry?.quotes ?? []), result: { ...coverage, stats, verifiedItems, referenceItems,
+      verifiedCount: verifiedItems.length, referenceOnlyCount: referenceItems.length, conflictCount: stats.conflictCount,
       degraded: lists.degraded || industry?.degraded || stats.missingHardFields > 0,
-      missingIndustryLists: industry?.missingRankLists ?? [],
-      benchmarkDegraded: ctx.benchmarkBars.length < 21 || ranked.some(s => s.rs20Pct == null), hotSectorDegraded: !hotIndustries } };
+      missingIndustryLists: industry?.missing ?? [],
+      benchmarkDegraded: ctx.benchmarkBars.length < 21 || ranked.some(s => s.rs20Pct == null), hotSectorDegraded: !industry?.membership.size || !!industry.degraded } };
   }
 
-  /** 候选池共享六秒，主榜预留两秒半给备选。日 K 不继承候选阶段的取消信号。 */
+  /** 同一 6.5 秒预算内并发组建行业和市场样本，仅为缺少东财有效报价的身份补价。 */
   async #candidates(signal, ctx) {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
-    const primary = new AbortController();
-    const em = screenerSources(this.fetchImpl, AbortSignal.any([deadline, primary.signal, AbortSignal.timeout(3500)]), ctx);
-    const industry = em.eastmoneyBoards('industry').catch(() => ({ items: [], degraded: true }));
-    const lists = await em.stocks();
-    this.hithinkClient?.assertEpoch(ctx.epoch);
-    if (lists.stocks.length || lists.conflictCount) {
-      lists.candidateScope = lists.degraded ? 'eastmoney_partial' : 'eastmoney_dual_rank';
-      return { lists, industry: await industry };
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(6500)]);
+    const within = ms => AbortSignal.any([deadline, AbortSignal.timeout(ms)]);
+    const sources = screenerSources(this.fetchImpl, deadline, ctx);
+    const hot = ctx.useHithink ? this.#boards.hotMembers(ctx, within(4800)).catch(() => null) : null;
+    const em = await screenerSources(this.fetchImpl, within(3500), ctx).stocks();
+    const check = () => {
+      this.hithinkClient?.assertEpoch(ctx.epoch);
+      if (signal.aborted && signal.reason?.name !== 'TimeoutError') signal.throwIfAborted();
+    };
+    check();
+    const missingChannels = [];
+    const hasEm = !!(em.stocks.length || em.conflictCount);
+    let rank, sina = [];
+    if (!hasEm) {
+      missingChannels.push('eastmoney');
+      rank = await screenerSources(this.fetchImpl, within(1500), ctx).tencentRankCandidates();
+      check();
+      if (!rank.rows.length) {
+        missingChannels.push('tencent_rank');
+        sina = await screenerSources(this.fetchImpl, within(750), ctx).sinaCodes();
+        if (!sina.length) missingChannels.push('sina');
+      }
     }
-    primary.abort();
-    const sample = await screenerSources(this.fetchImpl, deadline, ctx).sinaSample();
-    return { lists: { ...sample, rankPages: lists.rankPages } };
+    const industry = await hot;
+    check();
+    const hasHot = !!industry?.samples.size;
+    if (!hasHot) missingChannels.push('hithink');
+    const byId = new Map(em.stocks.map(stock => [stock.secid, stock]));
+    const market = hasEm ? em.stocks : rank.rows.length ? rank.rows : sina;
+    const ids = new Set(market.map(stock => stock.secid));
+    const pending = new Map(industry?.samples);
+    for (const stock of market) pending.set(stock.secid, stock);
+    for (const id of byId.keys()) pending.delete(id);
+    for (const id of em.conflicts) pending.delete(id);
+    const supplementary = await sources.memberQuotes([...pending.values()], () => !this.isLiveScanBusy());
+    check();
+    const { quoteDiagnostics } = supplementary;
+    if (quoteDiagnostics.valid < quoteDiagnostics.requested) missingChannels.push('tencent_quotes');
+    const marketSource = hasEm ? 'eastmoney' : rank.rows.length ? 'tencent_rank' : 'sina';
+    const stocks = em.stocks.concat(supplementary.stocks);
+    for (const stock of stocks) {
+      stock.hotIndustryCodes = industry?.membership.get(stock.secid) ?? [];
+      stock.candidateSources = ids.has(stock.secid) ? [marketSource] : [];
+      if (industry?.samples.has(stock.secid)) stock.candidateSources.push('hithink');
+    }
+    const count = (received, unique) => ({ received, unique, selected: unique, truncated: 0 });
+    const channelStats = {
+      hithink: industry?.stats ?? count(0, 0),
+      eastmoney: count(em.rankPages.reduce((n, p) => n + p.validCount, 0), em.stocks.length),
+      tencent_rank: count(rank?.rankPages.reduce((n, p) => n + p.validCount, 0) ?? 0, rank?.rows.length ?? 0),
+      sina: count(sina.length, sina.length),
+      union: count(market.length + (industry?.samples.size ?? 0), pending.size + byId.size)
+    };
+    const candidateScope = hasEm ? (hasHot ? 'hithink_eastmoney_union' : em.degraded ? 'eastmoney_partial' : 'eastmoney_dual_rank')
+      : rank.rows.length ? (hasHot ? 'hithink_hot_sectors_tencent' : 'tencent_rank_fallback')
+        : sina.length ? 'sina_amount_top100_degraded' : 'hithink_hot_sectors';
+    const actualSource = [hasHot && 'hithink', ids.size && marketSource].filter(Boolean).join('+');
+    return { industry, lists: { stocks, candidateScope, channelStats, actualSource, missingChannels,
+      quoteDiagnostics, candidateBudgetExceeded: deadline.aborted,
+      received: (hasEm ? em.received : channelStats[marketSource].received) + channelStats.hithink.received,
+      conflictCount: em.conflictCount + supplementary.conflictCount, sinaCount: sina.length,
+      tencentValidCount: quoteDiagnostics.valid, rankPages: hasEm || sina.length ? em.rankPages : rank.rankPages,
+      missingRankLists: hasEm ? em.missingRankLists : sina.length ? ['ret60d_top200'] : rank.missingRankLists,
+      degraded: !hasEm || em.degraded || (ctx.useHithink && !hasHot) || quoteDiagnostics.valid < quoteDiagnostics.requested
+    } };
   }
 
   /** 每次最多预取两批，直连补齐并发不超过六。每组重新检查实盘占用及配置版本。 */
