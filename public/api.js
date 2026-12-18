@@ -88,6 +88,7 @@ export function createLocalHttpTransport({ fetchImpl = globalThis.fetch, storage
     }
     const error = new Error(data?.error || (response.ok ? '服务返回无效 JSON' : '请求失败 (' + response.status + ')'));
     error.code = data?.code;
+    if (data?.quoteDiagnostics && typeof data.quoteDiagnostics === 'object') error.quoteDiagnostics = data.quoteDiagnostics;
     if (response.status === 409 && error.code === 'watch_already_exists' &&
         ['holding', 'sold_watch', 'flat'].includes(data.existingStatus)) error.existingStatus = data.existingStatus;
     error.status = response.status;
@@ -137,6 +138,7 @@ export function createRemoteHttpTransport({
     }
     const error = new Error(data?.error || (response.ok ? '远程服务返回无效 JSON' : '远程请求失败 (' + response.status + ')'));
     error.code = data?.code;
+    if (data?.quoteDiagnostics && typeof data.quoteDiagnostics === 'object') error.quoteDiagnostics = data.quoteDiagnostics;
     if (response.status === 409 && error.code === 'watch_already_exists' &&
         ['holding', 'sold_watch', 'flat'].includes(data.existingStatus)) error.existingStatus = data.existingStatus;
     error.status = response.status;
@@ -191,6 +193,9 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     },
     getIntradayChart(params, { signal } = {}) {
       return request('GET', queryPath('/api/intraday/chart', new URLSearchParams(params)), undefined, signal);
+    },
+    getIntradayRetentionPreview(days, { signal } = {}) {
+      return request('GET', queryPath('/api/intraday/retention-preview', new URLSearchParams({ days: String(days) })), undefined, signal);
     },
     getSectors(params, { signal } = {}) {
       return request('GET', queryPath('/api/screener/sectors', new URLSearchParams(params)), undefined, signal);

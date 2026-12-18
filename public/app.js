@@ -26,6 +26,7 @@ const editorFields = document.getElementById('editor-fields');
 const editorError = document.getElementById('editor-error');
 const offlineStatus = document.getElementById('offline-status');
 const scanPulse = document.getElementById('scan-pulse');
+const archivePulse = document.getElementById('archive-pulse');
 
 const THEME_STORAGE_KEY = 'finsoft.theme';
 function initTheme() {
@@ -210,6 +211,17 @@ function updateConnectionText(data) {
     scanPulse.textContent = sc.scanning
       ? '本轮行情采集中…'
       : sc.lastScanAt ? `上次扫盘 ${fmtTime(sc.lastScanAt)}` : '尚未完成首次扫盘';
+  }
+  if (archivePulse) {
+    const ret = data.intradayRetention;
+    if (ret && data.capabilities?.intradayRetentionDays) {
+      archivePulse.hidden = false;
+      const daysPart = ret.archivedDays > 0 ? `已存 ${ret.archivedDays} 日` : '暂无归档';
+      const statusPart = ret.running ? '清理中…' : ret.error ? '清理待重试' : ret.enabled ? `留 ${ret.days} 天` : `留 ${ret.days} 天(待开启)`;
+      archivePulse.textContent = `分钟归档：${daysPart} · ${statusPart}`;
+    } else {
+      archivePulse.hidden = true;
+    }
   }
 }
 
@@ -485,6 +497,7 @@ function noteConnectionFailure(error) {
   connection.classList.add('offline');
   connection.dataset.healthState = 'offline';
   if (scanPulse) scanPulse.hidden = true;
+  if (archivePulse) archivePulse.hidden = true;
   connectionText.textContent = state.sessionExpired ? '控制台授权已失效'
     : error.code === 'invalid_config_file' ? error.message : '未连接本机服务';
   updateNavBadges(null);
@@ -825,13 +838,16 @@ workspace.addEventListener('toggle', event => {
   detailToggleState.set(key, details.open);
 }, true);
 
+let pendingDialogRefreshSettings = null;
 editor.querySelector('.close').onclick = () => editor.close();
 editor.querySelector('.cancel').onclick = () => editor.close();
 editor.addEventListener('close', () => {
   if (editor.open) return;
+  const savedSettings = pendingDialogRefreshSettings;
+  pendingDialogRefreshSettings = null;
   dialogs.closeDetail();
   if (state.offline) render();
-  void refresh(true, state.view === 'screener');
+  void refresh(true, state.view === 'screener', savedSettings);
 });
 editorForm.onsubmit = async event => {
   event.preventDefault();
@@ -846,6 +862,9 @@ editorForm.onsubmit = async event => {
     if (!submitDialog || !stillActive() || !editorForm.reportValidity()) return;
     const nextView = await submitDialog?.();
     if (stillActive()) {
+      if (nextView && typeof nextView === 'object' && nextView.refreshSettings) {
+        pendingDialogRefreshSettings = nextView.refreshSettings;
+      }
       editor.close();
       if (['positions', 'watchlist'].includes(nextView) && nextView !== state.view) {
         state[nextView === 'positions' ? 'positionsFilter' : 'watchFilter'] = 'all';
@@ -932,6 +951,7 @@ function startStatePolling() {
   connection.classList.add('offline');
   connection.dataset.healthState = 'offline';
   if (scanPulse) scanPulse.hidden = true;
+  if (archivePulse) archivePulse.hidden = true;
     connectionText.textContent = '控制台未授权';
     workspace.setAttribute('aria-busy', 'false');
     workspace.innerHTML = `<div class="section"><div class="section-body"><h2>控制台未授权</h2><p class="muted mt-8">${esc(error.message)}</p></div></div>`;

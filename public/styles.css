@@ -761,6 +761,32 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .factor-grid { grid-template-columns: 1fr; }
 }
 
+/* 选股错误诊断、分通道统计表与分钟保留确认弹窗 */
+.screener-error, .expired-box {
+  padding: 12px 14px; border-radius: 9px;
+  background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--ink);
+}
+.mini-stats-table { font-size: 12px; }
+.mini-stats-table th, .mini-stats-table td { padding: 6px 10px; }
+.retention-status { display: flex; flex-direction: column; justify-content: center; }
+.retention-warn {
+  padding: 11px 13px; border-radius: 8px;
+  background: var(--up-bg); border: 1px solid var(--up-border); color: var(--up);
+}
+.retention-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  margin: 8px 0 0;
+}
+.retention-grid > div {
+  padding: 9px 11px; border-radius: 8px;
+  background: var(--surface-alt); border: 1px solid var(--border);
+}
+.retention-grid dt { font-size: 11.5px; color: var(--muted); }
+.retention-grid dd { margin: 4px 0 0; font-size: 14px; font-weight: 650; color: var(--ink); }
+@media (max-width: 600px) {
+  .retention-grid { grid-template-columns: 1fr; }
+}
+
 /* 深色盯盘主题覆盖（保持零内联样式与对比度可读） */
 :root[data-theme="dark"] th,
 :root[data-theme="dark"] .screener th,
@@ -823,6 +849,10 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 :root[data-theme="dark"] #screen-results:not(:empty) { border-top-color: var(--border); }
 :root[data-theme="dark"] .troubleshoot-fold { background: var(--surface-alt); border-color: var(--border); }
 :root[data-theme="dark"] .factor-grid .algo-card header h4 { color: var(--ink); }
+:root[data-theme="dark"] .screener-error,
+:root[data-theme="dark"] .expired-box { background: var(--warn-bg); border-color: var(--warn-border); color: var(--ink); }
+:root[data-theme="dark"] .retention-warn { background: var(--up-bg); border-color: var(--up-border); color: var(--up); }
+:root[data-theme="dark"] .retention-grid > div { background: var(--surface-alt); border-color: var(--border); }
 @media (prefers-reduced-motion: reduce) {
   .ledger-row.row-flash { animation: none; background: var(--accent-soft); }
 }

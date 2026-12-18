@@ -1,13 +1,18 @@
 import { channelLabel, esc } from '../format.js';
 
 /** 渲染系统配置和通知通道。 */
-export function renderSettings({ workspace, state, runAction, strategyLabel }) {
+export function renderSettings({ workspace, state, api, notify, refresh, runAction, strategyLabel, openRetentionConfirmDialog }) {
   const s = state.data.settings;
   const p = s.push || { bark: {}, wxpusher: {}, pushplus: {}, serverchan: {} };
   const dr = s.dailyReview || {};
   const ht = s.hithink || {};
   const { dataEngine, configuredDataEngine, nextDataEngine, dataEngineEnvOverride, marketGateway } = state.data;
   const canSetEngine = Boolean(dataEngine && marketGateway?.mode !== 'native');
+  const canSetRetention = Boolean(state.data.capabilities?.intradayRetentionDays);
+  const retention = state.data.intradayRetention || null;
+  const savedRetentionDays = Number.isInteger(s.intradayMinuteRetentionDays)
+    ? s.intradayMinuteRetentionDays : (retention?.days ?? 365);
+  const retentionConfirmed = Boolean(s.intradayRetentionConfirmed ?? retention?.enabled);
   const engineLabel = value => value === 'simple' ? '极简直连' : '传统多通道';
   state.settingsDirty = false;
   workspace.innerHTML = `
@@ -105,6 +110,34 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
           </label>
         </div>
       </section>
+
+      ${canSetRetention ? `
+      <section class="section col-span-all" id="retention-settings-section">
+        <div class="section-header">
+          <div>
+            <h2>分钟 K 线本地归档保留（滚动按上海自然日）</h2>
+            <p>所有已落库标的（自选/持仓/快查）统一按自然日滚动保留（含今天）；首次建库受免费上游限制尝试回补近 5 个交易日，历史做 T 模拟统计默认覆盖近 60 交易日（上限 120 日）。</p>
+          </div>
+          <div class="actions">
+            <span class="badge ${retention?.error ? 'warn' : retentionConfirmed ? 'ok' : 'warn'}" id="retention-status-badge">${retention?.running ? '后台分批清理中' : retention?.error ? '上次清理待重试' : retentionConfirmed ? '已开启滚动清理' : '待首次确认开启'}</span>
+            <button type="button" class="small" id="btn-preview-retention">${retentionConfirmed ? '预览清理影响' : '预览并开启滚动清理'}</button>
+          </div>
+        </div>
+        <div class="section-body field-grid">
+          <label>分钟归档保留天数（30–1095 天，含今天；默认 365）
+            <input name="intradayMinuteRetentionDays" type="number" required min="30" max="1095" step="1" value="${savedRetentionDays}">
+          </label>
+          <div class="retention-status">
+            <div class="hint">${retention?.archivedDays > 0
+              ? `本地全库已归档 <strong>${retention.archivedDays}</strong> 个交易日（${esc(retention.earliestDate)} ~ ${esc(retention.latestDate)}）`
+              : '本地尚无已落库的分钟归档'}</div>
+            <div class="hint mt-4">${retentionConfirmed
+              ? `当前保留 <strong>${savedRetentionDays}</strong> 天${retention?.cutoff ? `（早于 ${esc(retention.cutoff)} 的 5 张归档表将自动分批清理）` : ''}；缩短期限需确认影响，延长可直接保存。`
+              : '首次升级默认保留 365 天，确认开启前不会自动删除任何历史归档（实盘观察事件独立保留，日 K 不受影响）。'}</div>
+            ${retention?.error ? `<div class="hint up mt-4">上次清理待重试：${esc(retention.error)}</div>` : ''}
+          </div>
+        </div>
+      </section>` : ''}
 
       </div><div data-settings-group="messages" class="settings-grid" hidden>
       <section class="section col-span-all">
@@ -368,7 +401,12 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   });
 
   const dirtyTag = document.getElementById('settings-dirty-tag');
-  const markDirty = () => {
+  let retentionTouched = false;
+  let otherSettingsDirty = false;
+  const retentionInput = form.elements.intradayMinuteRetentionDays || null;
+  const markDirty = event => {
+    if (retentionInput && event?.target === retentionInput) retentionTouched = true;
+    else otherSettingsDirty = true;
     state.settingsEditRevision++;
     state.settingsDirty = true;
     if (dirtyTag) dirtyTag.hidden = false;
@@ -388,13 +426,154 @@ export function renderSettings({ workspace, state, runAction, strategyLabel }) {
   }
   tabs.forEach(tab => { tab.onclick = () => selectGroup(tab.dataset.settingsTab); });
   selectGroup(state.settingsGroup || 'general');
+
+  const readRetentionDays = () => {
+    if (!canSetRetention || !retentionInput) return null;
+    const raw = retentionInput.value.trim();
+    const num = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isInteger(num) || num < 30 || num > 1095) {
+      selectGroup('general');
+      retentionInput.focus();
+      notify('分钟保留天数须为 30–1095 之间的整数', true);
+      return null;
+    }
+    return num;
+  };
+
+  async function saveWithRetentionFlow({ includeAllSettings, days, preview = null, noticeText = '' }) {
+    const submittedRevision = state.settingsEditRevision;
+    const executeSave = async payload => {
+      await api.saveSettings(payload);
+      const canResetForm = includeAllSettings || !otherSettingsDirty;
+      if (form.isConnected && submittedRevision === state.settingsEditRevision && canResetForm) {
+        state.settingsDirty = false;
+        retentionTouched = false;
+        otherSettingsDirty = false;
+        if (dirtyTag) dirtyTag.hidden = true;
+      } else {
+        retentionTouched = false;
+        const badge = document.getElementById('retention-status-badge');
+        if (badge) { badge.className = 'badge ok'; badge.textContent = '已开启滚动清理'; }
+      }
+      notify(includeAllSettings
+        ? '系统设置与分钟归档保留策略已保存'
+        : (retentionConfirmed ? `分钟归档保留天数已更新为 ${days} 天` : `已开启分钟归档滚动清理（保留 ${days} 天）`));
+      return canResetForm ? { refreshSettings: { form, revision: submittedRevision } } : null;
+    };
+
+    const openConfirm = (activePreview, banner = '') => {
+      openRetentionConfirmDialog(activePreview, async confirmed => {
+        const body = includeAllSettings ? collectSettings() : {};
+        body.intradayMinuteRetentionDays = confirmed.days;
+        if (confirmed.confirmationRequired && confirmed.previewToken) {
+          body.intradayRetentionPreviewToken = confirmed.previewToken;
+        }
+        try {
+          return await executeSave(body);
+        } catch (err) {
+          if (err.status === 401) return;
+          if (err.status === 409 && ['retention_confirmation_required', 'retention_preview_changed'].includes(err.code)) {
+            const refreshed = await api.getIntradayRetentionPreview(confirmed.days);
+            openConfirm(refreshed, err.code === 'retention_preview_changed' ? '清理范围已变化，请核对最新影响后重新确认' : '请核对清理影响并确认');
+            return;
+          }
+          if (err.status === 503 && err.code === 'retention_unavailable') {
+            throw new Error('分钟归档暂不可用，请稍后重试');
+          }
+          throw err;
+        }
+      }, { notice: banner });
+    };
+
+    if (preview) {
+      openConfirm(preview, noticeText);
+      return;
+    }
+    const freshPreview = await api.getIntradayRetentionPreview(days);
+    openConfirm(freshPreview, noticeText);
+  }
+
+  const previewRetentionBtn = document.getElementById('btn-preview-retention');
+  if (previewRetentionBtn) {
+    previewRetentionBtn.onclick = async () => {
+      if (previewRetentionBtn.disabled || state.offline) return;
+      const days = readRetentionDays();
+      if (days == null) return;
+      previewRetentionBtn.disabled = true;
+      previewRetentionBtn.setAttribute('aria-busy', 'true');
+      try {
+        await saveWithRetentionFlow({ includeAllSettings: false, days });
+      } catch (err) {
+        if (err.status !== 401) notify(err.message, true);
+      } finally {
+        if (previewRetentionBtn.isConnected) {
+          previewRetentionBtn.disabled = false;
+          previewRetentionBtn.removeAttribute('aria-busy');
+        }
+      }
+    };
+  }
+
   form.onsubmit = async event => {
     event.preventDefault();
     if (saveBtn.disabled) return;
     const invalid = form.querySelector('input:invalid,select:invalid,textarea:invalid');
     if (invalid) selectGroup(invalid.closest('[data-settings-group]').dataset.settingsGroup);
     if (!form.reportValidity()) { invalid?.focus(); return; }
+
     const submittedRevision = state.settingsEditRevision;
+    const currentDays = canSetRetention && retentionInput ? Number(retentionInput.value.trim()) : null;
+    const wantRetention = canSetRetention && retentionInput && (retentionTouched || (retentionConfirmed && currentDays !== savedRetentionDays));
+
+    if (wantRetention) {
+      const days = readRetentionDays();
+      if (days == null) return;
+      if (!retentionConfirmed || days < savedRetentionDays) {
+        saveBtn.disabled = true;
+        saveBtn.setAttribute('aria-busy', 'true');
+        try {
+          await saveWithRetentionFlow({ includeAllSettings: true, days });
+        } catch (err) {
+          if (err.status !== 401) notify(err.message, true);
+        } finally {
+          if (saveBtn.isConnected) {
+            saveBtn.disabled = false;
+            saveBtn.removeAttribute('aria-busy');
+          }
+        }
+        return;
+      }
+      // 已启用且保持或延长：直接提交整数天数；若服务端返回 409（跨窗变更）自动转预览确认。
+      saveBtn.disabled = true;
+      saveBtn.setAttribute('aria-busy', 'true');
+      try {
+        await api.saveSettings({ ...collectSettings(), intradayMinuteRetentionDays: days });
+        if (form.isConnected && submittedRevision === state.settingsEditRevision) {
+          state.settingsDirty = false;
+          retentionTouched = false;
+          if (dirtyTag) dirtyTag.hidden = true;
+        }
+        notify('系统设置已保存');
+        await refresh(true, false, { form, revision: submittedRevision });
+      } catch (err) {
+        if (err.status === 409 && ['retention_confirmation_required', 'retention_preview_changed'].includes(err.code)) {
+          try {
+            await saveWithRetentionFlow({ includeAllSettings: true, days, noticeText: '保留策略状态已变化，请预览确认后保存' });
+          } catch (previewErr) {
+            if (previewErr.status !== 401) notify(previewErr.message, true);
+          }
+        } else if (err.status !== 401) {
+          notify(err.message, true);
+        }
+      } finally {
+        if (saveBtn.isConnected) {
+          saveBtn.disabled = false;
+          saveBtn.removeAttribute('aria-busy');
+        }
+      }
+      return;
+    }
+
     const ok = await runAction('saveSettings', collectSettings(), '系统设置已保存', { button: saveBtn, busyText: '保存中…' });
     if (ok && form.isConnected && submittedRevision === state.settingsEditRevision) {
       state.settingsDirty = false;

@@ -12,14 +12,16 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   const currentStudyId = () => state.data?.capabilities?.autoBacktest && detail?.item.id;
 
   function closeDetail() {
+    save.hidden = false;
+    save.textContent = '保存';
+    save.removeAttribute('aria-busy');
+    if (cancel) cancel.textContent = '取消';
     if (!detail) return;
     detail.market?.destroy();
     detail.chart?.destroy();
     detail.abort?.abort();
     clearTimeout(detail.timer);
     detail = null;
-    save.hidden = false;
-    if (cancel) cancel.textContent = '取消';
     editor.classList.remove('stock-drawer', 'drawer-wide');
   }
 
@@ -102,12 +104,18 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const find = name => panel.querySelector('[data-market-' + name + ']');
     const periods = panel.querySelectorAll('[data-period]');
     const message = find('status'), join = find('join'), dates = find('dates');
-    let selected = initial, timeframe = 'timeline', date = '', timer, controller, chart, payload, mountedKey;
-    let failed = false, laggingWindows = 0;
+    const coverageBox = find('coverage'), expiredBox = find('expired');
+    let selected = initial, timeframe = 'timeline', date = '', timer, controller, expiredController, chart, payload, mountedKey;
+    let failed = false, laggingWindows = 0, lastArchivedDates = [];
     const visible = () => detail === view && selected && editor.open && !document.hidden && !state.offline &&
       !view.blocked && (view.health ?? state.data)?.capabilities?.intradayCharts;
 
     const replay = mountReplayPanel(panel, api, (day) => select('timeline', day), visible);
+    function clearExpired() {
+      expiredController?.abort();
+      expiredController = null;
+      if (expiredBox) { expiredBox.hidden = true; expiredBox.replaceChildren(); }
+    }
     function clearChart() {
       replay.clear();
       chart?.destroy();
@@ -115,6 +123,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       panel.querySelector('.kline-readout').textContent = '';
       panel.querySelector('.kline-canvas').replaceChildren();
       find('summary').textContent = '';
+      if (coverageBox) coverageBox.textContent = '';
       find('layers').hidden = join.hidden = true;
     }
     function stop(keepStats = false) {
@@ -125,6 +134,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       timer = null;
       controller?.abort();
       controller = null;
+      clearExpired();
       clearChart();
     }
     function layers() {
@@ -157,6 +167,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     }
 
     function render(data) {
+      clearExpired();
       const key = [timeframe, data.date, data.prevClose, data.source, data.basis].join('|');
       if (chart && mountedKey === key && timeframe !== '1d') chart.update(data);
       else {
@@ -186,8 +197,26 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (data.exRightTruncatedAt) notes.push('口径断点，已从 ' + data.exRightTruncatedAt + ' 截取');
       if (timeframe === 'timeline' && data.timeline.some(b => b.missing)) notes.push('部分分钟缺失');
       find('summary').textContent = notes.join(' · ');
+      if (coverageBox) {
+        const cov = data.archiveCoverage;
+        const ret = (view.health ?? state.data)?.intradayRetention;
+        const covParts = [];
+        if (cov) {
+          covParts.push(cov.archivedDays > 0
+            ? `本标本地 1m 已归档 ${cov.archivedDays} 日（${cov.earliestDate} ~ ${cov.latestDate}）`
+            : '本标本地尚无 1m 归档');
+        }
+        if (ret) {
+          covParts.push(ret.enabled ? `全局滚动保留 ${ret.days} 天（含今日，截止 ${ret.cutoff}）` : `全局保留 ${ret.days} 天（未确认开启清理）`);
+        }
+        if (data.kind !== 'index' && (view.health ?? state.data)?.capabilities?.intradayReplay) {
+          covParts.push('历史做 T 模拟默认覆盖近 60 交易日（上限 120 日）');
+        }
+        coverageBox.textContent = covParts.join(' · ');
+      }
       message.textContent = '';
       const days = data.archivedMinuteDates;
+      lastArchivedDates = days || [];
       const idx = days.indexOf(data.date);
       dates.replaceChildren(new Option('最新', ''), ...days.slice().reverse().map(d => new Option(d, d)));
       dates.value = date;
@@ -250,6 +279,43 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
           return load(true, false);
         }
         failed = true;
+        if (error.status === 410 && error.code === 'intraday_expired' && expiredBox) {
+          message.textContent = '';
+          if (lastArchivedDates.length && timeframe !== '1d') {
+            dates.replaceChildren(new Option('最新', ''), ...lastArchivedDates.slice().reverse().map(d => new Option(d, d)));
+            dates.value = lastArchivedDates.includes(date) ? date : '';
+            find('history').hidden = false;
+          }
+          expiredBox.hidden = false;
+          expiredBox.innerHTML = `<div class="expired-box">
+            <div class="actions"><span class="badge warn">分钟归档已超期</span><strong>${esc(error.message)}</strong></div>
+            <p class="hint mt-4">历史日 K 与实盘观察事件不受分钟保留期影响，可切回日 K 查看历史走势或返回最新分时。</p>
+            <div class="actions mt-8">
+              <button type="button" class="small" data-expired-daily>查看日 K 走势</button>
+              <button type="button" class="small" data-expired-latest>返回最新分时</button>
+            </div>
+            <div class="mt-8" data-expired-events></div>
+          </div>`;
+          expiredBox.querySelector('[data-expired-daily]').onclick = () => select('1d', '');
+          expiredBox.querySelector('[data-expired-latest]').onclick = () => select('timeline', '');
+          if (date && (view.health ?? state.data)?.capabilities?.intradayReplay) {
+            const evReq = expiredController = new AbortController();
+            const evRoot = expiredBox.querySelector('[data-expired-events]');
+            evRoot.textContent = '正在读取独立保留的当日实盘观察记录…';
+            api.getIntradayReplay({ code: view.code, date }, { signal: evReq.signal }).then(res => {
+              if (expiredController !== evReq || !visible()) return;
+              const events = res.intraday_t0_events || [];
+              evRoot.innerHTML = `<p class="hint">${esc(res.tradeDate || date)} · ${esc(res.skippedReason || '该日分钟线已超期清理')}</p>` +
+                (events.length
+                  ? `<div class="mt-4"><strong>独立保留的实盘做 T 观察记录（${events.length} 条）</strong>` +
+                    events.map(e => `<p class="hint mt-4">${replayTime(e.minute)} ${replaySide(e)} ${fmtPrice(e.price)} · ${e.pushed ? '独立推送' : e.waveCovered ? '波段已覆盖' : '未推送'} · ${esc(e.reason)}</p>`).join('') + '</div>'
+                  : '<p class="hint mt-4">该交易日无留存的实盘做 T 观察记录。</p>');
+            }).catch(err => {
+              if (expiredController === evReq && !evReq.signal.aborted && visible()) evRoot.textContent = err.message;
+            });
+          }
+          return;
+        }
         message.textContent = error.message;
       } finally {
         if (controller === request) {
@@ -650,7 +716,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   }
 
   const showDialog = () => {
-    editorForm.querySelector('[type="submit"]').disabled = false;
+    const submitBtn = editorForm.querySelector('[type="submit"]');
+    submitBtn.disabled = false;
+    submitBtn.removeAttribute('aria-busy');
     if (!editor.open) editor.showModal();
   };
 
@@ -1086,7 +1154,39 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     void updatePreview();
   }
 
-  return { currentStudyId, openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, checkPositionPrefill, hasAutomaticPositionPrice };
+  /** 首次开启或缩短分钟归档保留期前展示影响预览并要求二次确认。 */
+  function openRetentionConfirmDialog(preview, onConfirm, { notice = '' } = {}) {
+    closeDetail();
+    positionPrefill = null;
+    editorTitle.textContent = preview.enabled ? '确认缩短分钟归档保留期' : '确认开启分钟归档滚动清理';
+    editorError.hidden = true;
+    const hasImpact = preview.tradingDays > 0 || preview.estimatedRows > 0;
+    editorFields.innerHTML = `
+      ${notice ? `<p class="badge warn mb-8">${esc(notice)}</p>` : ''}
+      <div class="retention-warn">
+        <strong>注意：清理后无法通过调大天数找回已删除的分钟归档</strong>
+        <p class="hint mt-4">清理涵盖分钟柱、日元数据、回放缓存、历史名称与开盘证据五张表（含当前持仓标的的超期归档）；实盘做 T 观察记录（<code>intraday_t0_events</code>）独立保留，历史日 K 不受影响。</p>
+      </div>
+      <dl class="retention-grid mt-8">
+        <div><dt>拟保留天数（含今天）</dt><dd class="num">${preview.days} 天</dd></div>
+        <div><dt>保留截止日（更早将清理）</dt><dd class="num">${esc(preview.cutoff)}</dd></div>
+        <div><dt>受影响最早日期</dt><dd class="num">${esc(preview.earliestDate || '无超期数据')}</dd></div>
+        <div><dt>受影响标的数（含持仓）</dt><dd class="num">${preview.symbolCount} 只（持仓 ${preview.holdingSymbolCount} 只）</dd></div>
+        <div><dt>受影响交易日数</dt><dd class="num">${preview.tradingDays} 日</dd></div>
+        <div><dt>预计清理记录行数</dt><dd class="num">${Number(preview.estimatedRows || 0).toLocaleString()} 行</dd></div>
+      </dl>
+      <p class="hint mt-8">${hasImpact
+        ? `当前共检测到 ${preview.symbolCount} 只标的的 ${preview.tradingDays} 个超期交易日将被分批清理。确认后将保存设置并在后台低优先级执行。`
+        : `截至 ${esc(preview.today)}，当前本地无早于 ${esc(preview.cutoff)} 的超期数据；确认后将开启每日自动滚动清理。`}</p>
+    `;
+    save.textContent = preview.confirmationRequired
+      ? (preview.enabled ? '确认缩短并保存' : '确认开启滚动清理')
+      : '保存保留天数';
+    state.dialogSubmit = () => onConfirm(preview);
+    showDialog();
+  }
+
+  return { currentStudyId, openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, openRetentionConfirmDialog, checkPositionPrefill, hasAutomaticPositionPrice };
 }
 
 function chartPanelMarkup(mode) {
@@ -1110,7 +1210,9 @@ function chartPanelMarkup(mode) {
       <button type="button" class="small" data-market-next>下一归档日</button>
     </div>
     <div class="market-caption muted" data-market-summary></div>
+    <div class="market-caption muted" data-market-coverage></div>
     <div class="hint" data-market-status role="status"></div>
+    <div data-market-expired hidden></div>
     <div class="kline-readout"></div>
     <div class="kline-canvas"></div>
     <div class="market-tools" data-market-layers hidden>
