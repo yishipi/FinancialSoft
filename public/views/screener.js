@@ -1,5 +1,6 @@
 import { esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
 import { renderRadarTable } from './backtest.js';
+import { formatIntelError, renderAiObservations } from './shared.js';
 
 const tabs = { sectors: '板块与代表股', uptrend: '强势股主升浪', radar: 'ETF 轮动雷达' };
 const stage = { near_ma20: '接近 MA20', recent_high: '近期新高', trend_hold: '多头趋势' };
@@ -50,15 +51,19 @@ function formatChannelStatsRows(channelStats) {
     }).join('')}</tbody></table></div>`;
 }
 
-function stocks(items, trend = false, referenceOnly = false) {
+function stocks(items, trend = false, referenceOnly = false, aiData = null) {
   return `<div class="table-scroll"><table><thead><tr><th>股票 / 行业</th><th>现价</th><th>涨跌幅</th><th>成交额</th>
     ${trend ? '<th>主升浪分 / 阶段</th><th>RS20 / 乖离率</th><th>核验 / 布林 2.0</th>' : '<th>60日涨幅</th><th>主力净流入</th>'}<th>操作</th>
     </tr></thead><tbody>${items.map(s => {
       const hotHit = s.factorBreakdown?.sector === 100 || (Array.isArray(s.hotIndustryCodes) && s.hotIndustryCodes.length > 0);
       const srcLabel = Array.isArray(s.candidateSources) && s.candidateSources.length ? formatChannels(s.candidateSources) : '';
+      const aiNote = trend && !referenceOnly && aiData?.status === 'ok' &&
+        (aiData.observations || []).some(o => o.code === s.code)
+        ? `<div class="ai-comment-note mt-6" data-ai-comment-code="${esc(s.code)}">${renderAiObservations(aiData, { filterCode: s.code, compact: true })}</div>`
+        : '';
       return `<tr>
       <td><strong>${esc(s.name)}</strong>${hotHit ? ' <span class="badge buy">前8强势行业</span>' : ''}
-        <div class="hint">${esc(s.code)} · ${esc(s.industry || '未知')}${srcLabel ? ` · ${esc(srcLabel)}` : ''}</div></td>
+        <div class="hint">${esc(s.code)} · ${esc(s.industry || '未知')}${srcLabel ? ` · ${esc(srcLabel)}` : ''}</div>${aiNote}</td>
       <td class="num">${fmtPrice(s.price)}</td><td class="num ${pctClass(s.pctChange)}">${fmtPct(s.pctChange)}</td><td class="num">${fmtMoney(s.amount)}</td>
       ${trend ? `<td><strong>${score(s.uptrendScore)}</strong> · ${stage[s.stageTag] || '待确认'}
         <progress class="score-progress" value="${Math.max(0, Math.min(100, Math.round(s.uptrendScore || 0)))}" max="100" aria-hidden="true"></progress>
@@ -169,7 +174,39 @@ function trendScopeLabel(data) {
   return scopeMap[data.candidateScope] || ('东财候选榜' + coverage(data));
 }
 
-function trendResult(data, capabilities = {}) {
+function renderScreenerAiBanner(data, capabilities, aiStatus, aiEntry) {
+  if (!capabilities?.aiScreenerComment) return '';
+  if (aiEntry?.loading) {
+    return '<div class="ai-card mt-6" data-screener-ai-status><p class="hint">正在基于服务端核验凭证生成前 10 只已核验标的点评…</p></div>';
+  }
+  if (aiEntry?.error) {
+    return `<div class="screener-error mt-6" data-screener-ai-status><p class="badge warn">AI 点评未完成</p><p class="mt-4">${esc(aiEntry.error)}</p></div>`;
+  }
+  const res = aiEntry?.data;
+  if (res?.status === 'no_material') {
+    return `<div class="ai-card mt-6" data-screener-ai-status>${renderAiObservations(res)}</div>`;
+  }
+  if (res?.status === 'ok') {
+    const matchedCodes = new Set((data.verifiedItems || []).map(item => item.code));
+    const ungrouped = (res.observations || []).filter(o => !o.code || !matchedCodes.has(o.code));
+    return `<div class="ai-card mt-6" data-screener-ai-status>
+      <p class="hint">已基于服务端核验凭证生成点评 · ${res.cached ? '命中缓存' : '本次生成'} · ${fmtTime(res.generatedAt)} · <span class="badge ai">仅供参考，不构成交易指令</span></p>
+      ${ungrouped.length ? renderAiObservations({ ...res, observations: ungrouped }, { compact: true }) : ''}
+    </div>`;
+  }
+  if (!aiStatus?.configured) {
+    return '<p class="hint mt-4" data-screener-ai-status>尚未配置 AI 接口（在「系统设置」配置后可点评已双源核验前 10 标的）。</p>';
+  }
+  if (!aiStatus?.ready) {
+    return `<p class="hint mt-4" data-screener-ai-status>${esc(formatIntelError({ code: aiStatus.reason || 'intel_unavailable' }))}</p>`;
+  }
+  if (!data.resultId && data.verifiedItems?.length) {
+    return '<p class="hint mt-4" data-screener-ai-status>当前结果无有效服务端凭证，请重新筛选后发起点评。</p>';
+  }
+  return '<div data-screener-ai-status></div>';
+}
+
+function trendResult(data, capabilities = {}, aiStatus = null, aiEntry = null) {
   const { stats: s, verifiedItems, referenceItems } = data;
   const verifiedCount = data.verifiedCount ?? verifiedItems.length;
   const referenceOnlyCount = data.referenceOnlyCount ?? referenceItems.length;
@@ -182,6 +219,8 @@ function trendResult(data, capabilities = {}) {
   const empty = s.missingHardFields ? '部分股票缺少市值或换手率，暂无通过核验的股票。'
     : s.missingCount ? '行情证据不足（缺独立原价来源），暂无通过双源核验的股票。'
     : conflictCount ? '已剔除价格冲突行情，暂无通过核验的股票。' : '本轮没有符合条件的股票。';
+  const aiDisabled = Boolean(!data.resultId || !verifiedItems.length || !aiStatus?.configured || !aiStatus?.ready || aiEntry?.loading);
+  const aiData = aiEntry?.data?.status === 'ok' && (!aiEntry.data.resultId || aiEntry.data.resultId === data.resultId) ? aiEntry.data : null;
   return `<p class="hint">${esc(scope)}${esc(actualLabel)}${data.hotSectorDegraded ? ' · 未计入热门行业' : ''}${esc(missingChan)}${esc(missingInd)}</p>
     <div class="hint">双源核验 <strong>${verifiedCount}</strong> · 仅供参考 <strong>${referenceOnlyCount}</strong> · 冲突排除 ${conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</div>
     <details class="mt-4"><summary>采集与核验详情${capabilities?.screenerChannelStats && data.channelStats ? '（含分通道采样与验价诊断）' : ''}</summary>
@@ -194,9 +233,11 @@ function trendResult(data, capabilities = {}) {
     ${[...verifiedItems, ...referenceItems].some(item => item.intraday) ? '<p class="badge warn mt-4">盘中参考 · 基于实时价与累计量，尾盘可能变化</p>' : ''}
     ${data.candidateBudgetExceeded ? '<p class="badge warn mt-4">候选阶段超过 6.5 秒预算，部分通道已截断</p>' : ''}
     ${data.partialBudgetExceeded ? '<p class="badge warn mt-4">整轮超过 15 秒预算，结果可能不全</p>' : ''}
-    ${verifiedItems.length ? '<h2 class="mt-8">已双源核验</h2>' + stocks(verifiedItems, true, false) : data.partialBudgetExceeded ? '' :
+    ${verifiedItems.length ? `<div class="section-header compact-head mt-8"><h2>已双源核验</h2>
+      ${capabilities?.aiScreenerComment ? `<div class="actions"><button type="button" class="small ai" id="btn-ai-screener-comment" ${aiDisabled ? 'disabled' : ''} ${aiEntry?.loading ? 'aria-busy="true"' : ''}>${aiEntry?.loading ? 'AI 点评中…' : aiData ? '刷新 AI 点评' : `AI 点评已核验前 ${Math.min(10, verifiedItems.length)}`}</button></div>` : ''}
+      </div>${renderScreenerAiBanner(data, capabilities, aiStatus, aiEntry)}${stocks(verifiedItems, true, false, aiData)}` : data.partialBudgetExceeded ? '' :
       `<p class="empty">${esc(empty)}</p>`}
-    ${referenceItems.length ? '<h2 class="mt-8">仅供参考 · 未完成双源核验（不计布林共振）</h2>' + stocks(referenceItems, true, true) : ''}`;
+    ${referenceItems.length ? '<h2 class="mt-8">仅供参考 · 未完成双源核验（不计布林共振）</h2>' + stocks(referenceItems, true, true, null) : ''}`;
 }
 
 /** 重置展示资格时同时清理过期、计时和选股上下文，空容器不再参与轮询。 */
@@ -204,6 +245,7 @@ function resetValidity(root) {
   delete root.dataset.screenerExpires;
   delete root.dataset.context;
   delete root.dataset.expired;
+  delete root.dataset.resultId;
 }
 
 function expire(root) {
@@ -224,8 +266,10 @@ globalThis.addEventListener?.('pageshow', checkExpiry);
 globalThis.document?.addEventListener('visibilitychange', checkExpiry);
 
 /** 数据只在本次视图内展示。交互产生的请求按序号交付，切页和断线后丢弃旧响应。 */
-export function renderScreener({ workspace, state, api, runAction, refresh, openBacktest, strategyLabel, render, openDetail }, active) {
+export function renderScreener({ workspace, state, api, runAction, refresh, navigate, openBacktest, strategyLabel, render, openDetail }, active) {
   const cache = state.screenerCache ??= new Map();
+  const aiComments = state.screenerAiComments ??= new Map();
+  let aiCommentAbort = null;
   const tab = state.screenerTab ??= 'sectors';
   const target = state.data.strategies.target;
   let strategy = target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto';
@@ -241,7 +285,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     ${options(Object.fromEntries(target.map(k => [k, strategyLabel(k)])), strategy)}</select></label></div>
     <div class="filter-bar"><div class="seg-group">${Object.entries(tabs).map(([key, text]) =>
       `<button class="seg-btn ${key === tab ? 'active' : ''}" data-screen-tab="${key}">${text}</button>`).join('')}</div></div>
-    ${tab === 'radar' ? renderRadarTable(state.data.radar) : `<section class="section section-body screener">
+    ${tab === 'radar' ? `${renderRadarTable(state.data.radar)}<div class="actions mt-8"><button type="button" class="small" id="btn-radar-go-backtest">去策略回测查看 18 ETF 轮动历史回测 →</button></div>` : `<section class="section section-body screener">
       <form id="screen-form">${tab === 'sectors' ? `<div class="actions">
         <label>来源 <select name="source" class="inline-select">${options({ auto: '自动（优先同花顺）', hithink: '同花顺', eastmoney: '东方财富', tencent: '腾讯分类' }, draft.source)}</select></label>
         <label>板块 <select name="type" class="inline-select">${options({ industry: '行业', concept: '概念' }, draft.type)}</select></label>
@@ -290,6 +334,8 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     bindActions(workspace);
     const button = workspace.querySelector('#btn-scan-radar');
     button.onclick = () => runAction('scanRadar', {}, '轮动雷达已更新', { button });
+    const goBt = workspace.querySelector('#btn-radar-go-backtest');
+    if (goBt) goBt.onclick = () => navigate?.('rotation');
     return;
   }
   const form = workspace.querySelector('#screen-form');
@@ -301,7 +347,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
     if (!active()) return;
     for (const root of [results, detail]) {
       if (root.dataset.context && root.dataset.context !== health?.screenerContextVersion) root.dataset.screenerExpires = '0';
-      expire(root);
+      if (expire(root) && root === results) aiCommentAbort?.abort();
     }
   };
   function updateSort(pctOnly) {
@@ -373,20 +419,30 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       const expires = Date.parse(data.validUntil);
       root.dataset.context = data.screenerContextVersion || '';
       root.dataset.screenerExpires = String(Number.isFinite(expires) ? expires : 0);
+      if (route === 'uptrend') root.dataset.resultId = data.resultId || '';
       if (root === results && tab === 'sectors') updateSort(data.rankingMode === 'pct_only');
       const criteria = route === 'uptrend' ? `市值 ≥ ${params.minMarketCapYi} 亿 · 成交额 ≥ ${params.minAmountYi} 亿 · 乖离 ≤ ${params.maxBias20Pct}% · ${params.limit} 条${params.onlyBollV2 ? ' · 仅共振' : ''}`
         : route === 'sectors' ? [...form.querySelectorAll('select')].map(s => s.selectedOptions[0]?.textContent).join(' · ') : params.code;
-      root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data, { reusable });
-      const table = root.querySelector('.table-scroll');
-      if (table) {
-        table.scrollLeft = entry.left;
-        table.scrollTop = entry.top;
-        table.onscroll = () => { entry.left = table.scrollLeft; entry.top = table.scrollTop; };
-      }
+      const paint = () => {
+        root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data, { reusable });
+        const table = root.querySelector('.table-scroll');
+        if (table) {
+          table.scrollLeft = entry.left;
+          table.scrollTop = entry.top;
+          table.onscroll = () => { entry.left = table.scrollLeft; entry.top = table.scrollTop; };
+        }
+        bindActions(root, data);
+        if (route === 'uptrend') bindUptrendAi(root, data, paint);
+      };
+      paint();
       if (state.data.capabilities?.screenerContextVersion && data.screenerContextVersion !== state.data.screenerContextVersion) root.dataset.screenerExpires = '0';
-      if (expire(root)) return;
-      setTimeout(() => { if (root.isConnected) expire(root); }, Math.max(0, expires - Date.now()));
-      bindActions(root, data);
+      if (expire(root)) {
+        if (root === results) aiCommentAbort?.abort();
+        return;
+      }
+      setTimeout(() => {
+        if (root.isConnected && expire(root) && root === results) aiCommentAbort?.abort();
+      }, Math.max(0, expires - Date.now()));
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
         if (expire(root)) return;
         root.querySelectorAll('tr.row-selected').forEach(tr => tr.classList.remove('row-selected'));
@@ -398,16 +454,74 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
         state.screenBoard = { parent: key, params, label: btn.textContent };
         void load(detail, 'detail', params, data => representatives(data, btn.textContent), true);
       };
-      const board = state.screenBoard;
-      if (route === 'sectors' && reusable && board?.parent === key) {
-        void load(detail, 'detail', board.params, data => representatives(data, board.label));
+      if (route === 'sectors' && state.screenerPendingBoard) {
+        const pending = state.screenerPendingBoard;
+        state.screenerPendingBoard = null;
+        const actual = data.actualSource || data.source;
+        if (actual !== pending.source) {
+          detail.innerHTML = `<div class="screener-error"><p class="badge warn">未跨源替换原行业</p><p class="mt-4">原来源（${esc(channelNames[pending.source] || pending.source)}）的「${esc(pending.name)}（${esc(pending.code)}）」当前暂不可用，已保留原行业未自动替换为其他来源的同名板块。</p></div>`;
+        } else {
+          const matchBtn = [...root.querySelectorAll('[data-board]')].find(b =>
+            b.dataset.board === pending.code && b.dataset.boardSource === pending.source);
+          if (matchBtn) {
+            matchBtn.click();
+          } else {
+            const p = { code: pending.code, source: pending.source };
+            state.screenBoard = { parent: key, params: p, label: pending.name };
+            void load(detail, 'detail', p, d => representatives(d, pending.name), true);
+          }
+        }
+      } else {
+        const board = state.screenBoard;
+        if (route === 'sectors' && reusable && board?.parent === key) {
+          void load(detail, 'detail', board.params, data => representatives(data, board.label));
+        }
       }
     } catch (error) {
       if (current()) {
+        const pending = route === 'sectors' ? state.screenerPendingBoard : null;
+        if (pending) state.screenerPendingBoard = null;
         const diag = formatQuoteDiagnostics(error.quoteDiagnostics);
         root.innerHTML = `<div class="screener-error"><p class="badge warn">行情采集失败</p><p class="mt-4">${esc(error.message)}</p>${diag ? `<p class="hint mt-4">报价诊断：${esc(diag)}</p>` : ''}</div>`;
+        if (pending) {
+          detail.innerHTML = `<div class="screener-error"><p class="badge warn">原来源暂不可用</p><p class="mt-4">已保留目标行业「${esc(pending.name)}（${esc(pending.code)} · ${esc(channelNames[pending.source] || pending.source)}）」，未自动切换其他来源同名行业。</p></div>`;
+        }
       }
     }
+  }
+  function bindUptrendAi(root, data, repaint) {
+    const btn = root.querySelector('#btn-ai-screener-comment');
+    if (!btn || !data.resultId) return;
+    btn.onclick = async () => {
+      if (!active() || expire(root)) return;
+      const resultId = data.resultId;
+      if (root.dataset.resultId !== resultId) return;
+      const codes = (data.verifiedItems || []).slice(0, 10).map(item => item.code).filter(Boolean);
+      if (!codes.length) return;
+      aiCommentAbort?.abort();
+      const controller = aiCommentAbort = new AbortController();
+      aiComments.set(resultId, { loading: true, data: aiComments.get(resultId)?.data || null, error: '' });
+      repaint();
+      try {
+        const res = await api.runAiScreenerComment({ resultId, codes }, { signal: controller.signal });
+        if (!active() || controller.signal.aborted || expire(root) || root.dataset.resultId !== resultId) return;
+        if (res.resultId && res.resultId !== resultId) return;
+        aiComments.set(resultId, { loading: false, data: res, error: '' });
+        if (aiComments.size > 12) aiComments.delete(aiComments.keys().next().value);
+        repaint();
+      } catch (error) {
+        if (!active() || controller.signal.aborted || error.status === 401 || root.dataset.resultId !== resultId) return;
+        aiComments.set(resultId, { loading: false, data: null, error: formatIntelError(error) });
+        repaint();
+        if (error.code === 'screener_result_expired') {
+          delete root.dataset.expired;
+          root.dataset.screenerExpires = '0';
+          expire(root);
+        }
+      } finally {
+        if (aiCommentAbort === controller) aiCommentAbort = null;
+      }
+    };
   }
   form.oninput = () => {
     Object.assign(draft, Object.fromEntries(new FormData(form)));
@@ -436,8 +550,10 @@ export function renderScreener({ workspace, state, api, runAction, refresh, open
       }, force);
     }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
-    return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 }, data => trendResult(data, state.data.capabilities), force);
+    aiCommentAbort?.abort();
+    return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 },
+      data => trendResult(data, state.data.capabilities, state.data.aiInsights, data.resultId ? aiComments.get(data.resultId) : null), force);
   }
   form.onsubmit = event => { event.preventDefault(); void submit(true); };
-  void submit(false);
+  void submit(Boolean(state.screenerPendingBoard));
 }

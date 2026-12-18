@@ -38,7 +38,11 @@ const commands = {
   sendSummary: '/api/mail/summary',
   runDailyReview: '/api/review/daily/run',
   pushDailyReview: '/api/review/daily/push',
-  testReviewAi: '/api/review/daily/test'
+  testReviewAi: '/api/review/daily/test',
+  refreshMarketNews: '/api/market/news/refresh',
+  runAiMarketBrief: '/api/ai/market-brief',
+  runAiNoticeAudit: '/api/ai/notice-audit',
+  runAiScreenerComment: '/api/ai/screener-comment'
 };
 
 function queryPath(path, query) {
@@ -218,6 +222,10 @@ export function createApi(transport, { onError, beforeCommand } = {}) {
     getDailyReview(date, { signal } = {}) {
       const query = new URLSearchParams(date ? { date } : {});
       return request('GET', queryPath('/api/review/daily', query), undefined, signal);
+    },
+    getMarketIntel(windowDays = 5, { signal } = {}) {
+      const query = new URLSearchParams({ window: String(windowDays) });
+      return request('GET', queryPath('/api/market/intel', query), undefined, signal);
     },
     ...Object.fromEntries(Object.entries(commands).map(([name, path]) =>
       [name, (body = {}, { signal } = {}) => request('POST', path, body, signal)]))

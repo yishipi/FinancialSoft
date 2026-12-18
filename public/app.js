@@ -2,7 +2,7 @@ import { createApi, createTransport } from './api.js';
 import { createDialogs } from './dialogs.js';
 import { esc, fmtTime } from './format.js';
 import { renderDashboard } from './views/dashboard.js';
-import { currentWatchSignal, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
+import { currentWatchSignal, formatIntelError, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
 import { renderPositions, renderWatchlist } from './views/watchlist.js';
 import { backtestBusy, invalidateAtrBacktest, readBacktestParams, renderBacktest, renderBacktestMatrix, renderRotationBacktest } from './views/backtest.js';
 import { destroyActiveCharts } from './components/klineChart.js';
@@ -68,6 +68,20 @@ const state = {
   settingsEditRevision: 0,
   dailyReviewDate: '',
   dailyReviewDetail: null,
+  intelWindow: 5,
+  intelData: null,
+  intelLoadedKey: '',
+  intelLoading: false,
+  intelError: '',
+  newsFilterMine: false,
+  newsSearch: '',
+  newsRefreshing: false,
+  newsNotice: '',
+  newsError: '',
+  aiBriefState: null,
+  screenerPendingBoard: null,
+  screenerAiComments: new Map(),
+  patchDashboardIntel: null,
   data: null,
   lastSyncedAt: null,
   offline: false,
@@ -118,6 +132,8 @@ let lastRenderedBacktestHealth = null;
 let activeTipTarget = null;
 let pinnedTip = false;
 let backtestVersionSequence = 0;
+let intelSequence = 0;
+let intelAbort = null;
 const pendingActions = new Map();
 const detailToggleState = new Map();
 let flashTimer;
@@ -214,11 +230,16 @@ function updateConnectionText(data) {
   }
   if (archivePulse) {
     const ret = data.intradayRetention;
+    const intelDays = data.capabilities?.marketIntel && state.intelData?.sectorTrends?.coverageDays > 0
+      ? state.intelData.sectorTrends.coverageDays : 0;
     if (ret && data.capabilities?.intradayRetentionDays) {
       archivePulse.hidden = false;
       const daysPart = ret.archivedDays > 0 ? `已存 ${ret.archivedDays} 日` : '暂无归档';
       const statusPart = ret.running ? '清理中…' : ret.error ? '清理待重试' : ret.enabled ? `留 ${ret.days} 天` : `留 ${ret.days} 天(待开启)`;
-      archivePulse.textContent = `分钟归档：${daysPart} · ${statusPart}`;
+      archivePulse.textContent = `分钟归档：${daysPart} · ${statusPart}${intelDays ? ` · 行业 ${intelDays} 日` : ''}`;
+    } else if (intelDays) {
+      archivePulse.hidden = false;
+      archivePulse.textContent = `行业归档：已存 ${intelDays} 日`;
     } else {
       archivePulse.hidden = true;
     }
@@ -418,7 +439,93 @@ quickChart.onsubmit = event => {
   const item = state.data.watchlist.find(w => w.tencentCode === code || w.code === code);
   dialogs.openDetail(item ?? { code, name: '行情快查' }, null, true);
 };
-const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, openBacktest, promptMarketVerification, saveBacktestDraft, ...dialogs };
+function openSectorInScreener({ source, boardType = 'industry', code, name } = {}) {
+  if (!code || !source || state.data?.marketGateway?.mode === 'native') return;
+  state.screenerTab = 'sectors';
+  state.screenerDraft = {
+    ...(state.screenerDraft || {}),
+    source,
+    type: boardType,
+    sort: source === 'hithink' ? 'pctChange' : (state.screenerDraft?.sort || 'strength')
+  };
+  state.screenerPendingBoard = { source, boardType, code, name: name || code };
+  if (state.view === 'screener') render();
+  else navigate('screener');
+}
+
+function intelSyncKey(data) {
+  if (!data) return '';
+  return JSON.stringify([
+    state.intelWindow,
+    data.dataEngine,
+    data.marketGateway?.mode,
+    data.serverDate,
+    data.scanner?.lastScanAt || '',
+    Boolean(data.marketIntel?.ready),
+    Boolean(data.marketIntel?.capturing),
+    Boolean(data.marketIntel?.hithinkConfigured),
+    Boolean(data.aiInsights?.configured),
+    Boolean(data.aiInsights?.ready)
+  ]);
+}
+
+function abortDashboardIntel() {
+  intelSequence++;
+  intelAbort?.abort();
+  intelAbort = null;
+  state.intelLoading = false;
+}
+
+/** 市场研判本地派生库只读加载：独立于 render()，按上下文键去重，绝不在 8 秒轮询中触发外网或 AI。 */
+async function syncDashboardIntel({ force = false } = {}) {
+  const data = state.data;
+  if (state.view !== 'dashboard' || state.offline || state.sessionExpired || !data?.capabilities?.marketIntel) return;
+  if (!data.marketIntel?.ready) {
+    abortDashboardIntel();
+    state.intelData = null;
+    state.intelLoadedKey = '';
+    state.intelError = data.marketIntel?.lastError ? formatIntelError({ code: data.marketIntel.lastError }) : '本地研判派生库暂不可用';
+    state.patchDashboardIntel?.();
+    return;
+  }
+  const key = intelSyncKey(data);
+  if (!force && state.intelLoadedKey === key && state.intelData?.window === state.intelWindow) return;
+  const targetWindow = state.intelWindow;
+  const seq = ++intelSequence;
+  intelAbort?.abort();
+  const controller = intelAbort = new AbortController();
+  state.intelLoading = true;
+  state.intelError = '';
+  state.patchDashboardIntel?.();
+  try {
+    const res = await api.getMarketIntel(targetWindow, { signal: controller.signal });
+    if (seq !== intelSequence || state.view !== 'dashboard' || state.offline || state.sessionExpired || state.intelWindow !== targetWindow) return;
+    state.intelData = res;
+    state.intelLoadedKey = key;
+    state.intelError = '';
+    state.intelLoading = false;
+    const prevBrief = state.aiBriefState;
+    if (!prevBrief?.loading) {
+      if (res.latestBrief) {
+        state.aiBriefState = { window: res.window, domain: res.domain, data: res.latestBrief, error: '', loading: false };
+      } else if (prevBrief && (prevBrief.window !== res.window || prevBrief.domain !== res.domain || prevBrief.data?.status === 'ok')) {
+        // 资料、窗口或配置改变导致后端 latestBrief 为 null 时，及时撤下不再匹配的旧缓存展示。
+        state.aiBriefState = null;
+      }
+    }
+    updateConnectionText(state.data);
+    state.patchDashboardIntel?.();
+  } catch (error) {
+    if (seq !== intelSequence || controller.signal.aborted || error.status === 401) return;
+    state.intelLoading = false;
+    state.intelError = formatIntelError(error);
+    state.patchDashboardIntel?.();
+  } finally {
+    if (intelAbort === controller) intelAbort = null;
+  }
+}
+
+const viewContext = { workspace, state, api, notify, strategyLabel, runAction, render, refresh, navigate, openBacktest, openSectorInScreener, syncDashboardIntel, promptMarketVerification, saveBacktestDraft, ...dialogs };
 
 function saveBacktestDraft() {
   const form = document.getElementById('bt-form');
@@ -465,6 +572,7 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     }
     saveBacktestDraft();
     render({ refreshSettings: savedSettings?.form?.isConnected === true && savedSettings.revision === state.settingsEditRevision });
+    if (state.view === 'dashboard') void syncDashboardIntel();
   } catch (error) {
     if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     noteConnectionFailure(error);
@@ -491,6 +599,7 @@ function noteConnectionFailure(error) {
   ++refreshSequence;
   ++dialogHealthSequence;
   ++backtestVersionSequence;
+  abortDashboardIntel();
   state.offline = true;
   if (error.status === 401) state.sessionExpired = true;
   connection.classList.remove('online', 'scanning', 'degraded', 'idle');
@@ -625,7 +734,9 @@ function applyDynamicStyles() {
 
 function render({ refreshSettings = false } = {}) {
   if (state.view === 'settings' && renderedView === 'settings' && !refreshSettings && !state.sessionExpired) return;
-  if (state.imeComposing && renderedView === state.view && document.activeElement?.id === 'watch-search-input' &&
+  const protectedInputs = ['watch-search-input', 'intel-news-search'];
+  const activeInputId = document.activeElement?.id;
+  if (state.imeComposing && renderedView === state.view && protectedInputs.includes(activeInputId) &&
       !state.sessionExpired && !state.refreshingView) {
     state.deferredRender = true;
     return;
@@ -633,8 +744,9 @@ function render({ refreshSettings = false } = {}) {
   state.deferredRender = false;
   screenGeneration++;
   state.screenPending?.controller.abort();
-  const activeSearch = renderedView === state.view && document.activeElement?.id === 'watch-search-input'
-    ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
+  state.patchDashboardIntel = null;
+  const activeSearch = renderedView === state.view && protectedInputs.includes(activeInputId)
+    ? { id: activeInputId, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
   const tableOffsets = renderedView === state.view
     ? [...workspace.querySelectorAll('.table-scroll')].map(table => table.scrollLeft) : [];
   const pinnedLabel = pinnedTip && renderedView === state.view ? activeTipTarget?.getAttribute('aria-label') : null;
@@ -680,7 +792,7 @@ function render({ refreshSettings = false } = {}) {
     }
   }
   if (activeSearch) {
-    const searchEl = document.getElementById('watch-search-input');
+    const searchEl = document.getElementById(activeSearch.id);
     if (searchEl) {
       searchEl.focus({ preventScroll: true });
       if (activeSearch.start != null && activeSearch.end != null) {
@@ -817,12 +929,15 @@ function navigate(view) {
     state.backtestVersionsUnavailable = true;
   }
   if (view === 'settings') ++refreshSequence;
+  if (view !== 'dashboard') abortDashboardIntel();
   state.refreshingView = view !== 'settings' && !state.sessionExpired && (fromSettings || alreadyRefreshing);
   render();
   if (state.refreshingView) {
     if (!alreadyRefreshing) void refresh();
   } else if (isBacktestView(view)) {
     void refreshBacktestVersion();
+  } else if (view === 'dashboard') {
+    void syncDashboardIntel();
   }
 }
 

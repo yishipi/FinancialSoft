@@ -1,6 +1,6 @@
 import { mountBacktestKlineChart, mountIntradayTimelineChart } from './components/klineChart.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
-import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, matchExistingWatchItem, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
+import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, formatFinancialStatus, formatIntelError, formatNewsMissingReason, matchExistingWatchItem, renderAiObservations, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
 export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction, locateWatchItem }) {
@@ -20,6 +20,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     detail.market?.destroy();
     detail.chart?.destroy();
     detail.abort?.abort();
+    detail.noticeAbort?.abort();
     clearTimeout(detail.timer);
     detail = null;
     editor.classList.remove('stock-drawer', 'drawer-wide');
@@ -31,6 +32,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     closeDetail();
     const mode = item.id ? 'watch' : source ? 'screener' : 'lookup';
     const charts = state.data.capabilities?.intradayCharts;
+    const isStockItem = item.kind ? item.kind === 'stock'
+      : /^(?:sh60|sh68|sz00|sz30|bj[489]|60|68|00|30)\d{4}$/i.test(String(item.tencentCode || item.code || ''));
+    const showNoticeAudit = Boolean(state.data.capabilities?.aiNoticeAudit && (mode === 'watch' || mode === 'screener') && isStockItem);
     const view = detail = { item, source, mode,
       identity: item.id ? { expectedWatchId: item.id, expectedDecisionRevision: item.decisionRevision } : {},
       code: item.tencentCode || item.code };
@@ -62,6 +66,17 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
             <button type="button" data-t0-save>开始跟踪</button></div>
         </details><p class="hint" data-t0-message role="status"></p>
       </fieldset>` : ''}
+      ${showNoticeAudit ? `<section class="detail-band ai-card" data-notice-panel>
+        <div class="drawer-ai-head">
+          <h3>公告与基本面 AI 排雷 <span class="badge ai">仅供参考</span></h3>
+          <div class="actions">
+            ${state.data.capabilities?.marketNewsRefresh ? '<button type="button" class="small" data-notice-sync>同步近 30 日公告</button>' : ''}
+            <button type="button" class="small ai" data-notice-run>一键 AI 排雷</button>
+          </div>
+        </div>
+        <div class="mt-6" data-notice-status></div>
+        <div class="mt-6" data-notice-result aria-live="polite"></div>
+      </section>` : ''}
       ${mode === 'watch' ? `<details class="detail-band drawer-fold" data-detail-factors>
         <summary><span>短线数学因子拆解（8 项）</span><span class="hint" data-factors-badge></span></summary>
         <div class="drawer-factors-body" data-factors-body></div>
@@ -73,6 +88,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       </section>` : ''}
       <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div></div>`;
     mountIntraday(view);
+    if (showNoticeAudit) mountNoticeAudit(view);
     save.hidden = true;
     if (cancel) cancel.textContent = '关闭';
     editorFields.querySelector('[data-full-backtest]').onclick = () => {
@@ -514,6 +530,187 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     return parts.join(' · ');
   }
 
+  /** 个股详情 5B：先同步近 30 日公告，再按公告材料和授权财务指标按需 AI 排雷（绝不修改量化动作）。 */
+  function mountNoticeAudit(view) {
+    const panel = editorFields.querySelector('[data-notice-panel]');
+    if (!panel) return;
+    const syncBtn = panel.querySelector('[data-notice-sync]');
+    const runBtn = panel.querySelector('[data-notice-run]');
+    const statusBox = panel.querySelector('[data-notice-status]');
+    const resultBox = panel.querySelector('[data-notice-result]');
+    let busy = false;
+
+    const isAlive = () => detail === view && editor.open && !view.blocked;
+
+    function renderStatus(health) {
+      const h = health ?? view.health ?? state.data;
+      const mi = h?.marketIntel;
+      const ai = h?.aiInsights;
+      const sync = view.noticeSync;
+      const emptyConfirmed = Boolean(sync && sync.status === 'ok' && (!sync.items || sync.items.length === 0));
+      if (syncBtn) {
+        syncBtn.disabled = Boolean(busy || view.blocked || state.offline || !mi?.ready || !mi?.hithinkConfigured);
+        if (busy && view.noticePhase === 'sync') syncBtn.setAttribute('aria-busy', 'true');
+        else syncBtn.removeAttribute('aria-busy');
+        syncBtn.textContent = busy && view.noticePhase === 'sync' ? '同步中…' : '同步近 30 日公告';
+      }
+      if (runBtn) {
+        const hasAudit = view.noticeAudit?.status === 'ok';
+        runBtn.disabled = Boolean(busy || view.blocked || state.offline || !ai?.configured || !ai?.ready || emptyConfirmed);
+        if (busy && view.noticePhase === 'audit') runBtn.setAttribute('aria-busy', 'true');
+        else runBtn.removeAttribute('aria-busy');
+        runBtn.textContent = busy && view.noticePhase === 'audit' ? '排雷中…' : hasAudit ? '重新排雷' : '一键 AI 排雷';
+      }
+
+      const parts = [];
+      if (view.blocked) {
+        parts.push('<p class="hint">实时连接或标的上下文已失效，公告排雷已暂停。</p>');
+      } else {
+        if (!ai?.configured) {
+          parts.push('<p class="hint">尚未配置 AI 接口（请在「系统设置」填写地址、模型与 API Key 后启用排雷）。</p>');
+        } else if (!ai?.ready) {
+          parts.push(`<p class="hint">${esc(formatIntelError({ code: ai?.reason || 'intel_unavailable' }))}</p>`);
+        }
+        if (!mi?.hithinkConfigured) {
+          parts.push('<p class="hint">未配置同花顺 API Key，仅可对本地已有公告缓存执行排雷。</p>');
+        }
+        if (sync) {
+          const count = sync.items?.length ?? 0;
+          const reason = sync.missingReason ? ` · ${formatNewsMissingReason(sync.missingReason)}` : '';
+          parts.push(`<p class="hint">近 30 日本地公告 <strong>${count}</strong> 条${sync.lastSuccessAt ? `（同步于 ${fmtTime(sync.lastSuccessAt)}）` : ''}${esc(reason)}</p>`);
+          if (count > 0) {
+            parts.push(`<ul class="notice-mini-list mt-4">${sync.items.slice(0, 5).map(n =>
+              `<li><span class="num muted">${esc(n.effectiveTradeDate || '')}</span> ${esc(n.title)}</li>`).join('')}</ul>`);
+          } else if (sync.status === 'ok') {
+            parts.push('<p class="hint mt-4">近 30 日暂无公告，不调用财务接口或大模型（亦不代表无基本面风险）。</p>');
+          }
+        } else if (ai?.configured && ai?.ready) {
+          parts.push('<p class="hint">点击「同步近 30 日公告」查看原始公告，或直接点击「一键 AI 排雷」按需解读（不修改量化评分与动作）。</p>');
+        }
+        if (view.noticeSyncError) {
+          parts.push(`<p class="badge warn mt-4">${esc(view.noticeSyncError)}</p>`);
+        }
+      }
+      statusBox.innerHTML = parts.join('');
+    }
+
+    function renderResult() {
+      if (busy && view.noticePhase === 'audit') {
+        resultBox.innerHTML = '<div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>';
+        return;
+      }
+      if (view.noticeAuditError) {
+        resultBox.innerHTML = `<div class="screener-error"><p class="badge warn">AI 排雷未完成</p><p class="mt-4">${esc(view.noticeAuditError)}</p></div>`;
+        return;
+      }
+      const res = view.noticeAudit;
+      if (!res) {
+        resultBox.textContent = '';
+        return;
+      }
+      if (res.status === 'no_material') {
+        resultBox.innerHTML = renderAiObservations(res);
+        return;
+      }
+      const finNote = formatFinancialStatus(res.financialStatus);
+      const header = `${res.code || view.code} · 依据 ${res.noticeCount ?? 0} 条公告 · ${finNote} · ${res.cached ? '命中缓存' : '本次生成'} · ${fmtTime(res.generatedAt)}`;
+      resultBox.innerHTML = `<p class="hint">${esc(header)}</p>${renderAiObservations(res)}<p class="hint mt-4">以上为基于公开公告与原始指标的 AI 条件观察，不影响量化策略评分与交易动作。</p>`;
+    }
+
+    async function syncNotices(signal) {
+      view.noticeSyncError = '';
+      const res = await api.refreshMarketNews({ code: view.code }, { signal });
+      if (!isAlive() || signal.aborted) return null;
+      view.noticeSync = res;
+      return res;
+    }
+
+    if (syncBtn) {
+      syncBtn.onclick = async () => {
+        if (busy || !isAlive()) return;
+        view.noticeAbort?.abort();
+        const controller = view.noticeAbort = new AbortController();
+        busy = true;
+        view.noticePhase = 'sync';
+        view.noticeSyncError = '';
+        renderStatus();
+        try {
+          await syncNotices(controller.signal);
+        } catch (error) {
+          if (isAlive() && !controller.signal.aborted && error.status !== 401) {
+            view.noticeSyncError = formatIntelError(error);
+          }
+        } finally {
+          if (detail === view) {
+            busy = false;
+            view.noticePhase = '';
+            renderStatus();
+          }
+        }
+      };
+    }
+
+    if (runBtn) {
+      runBtn.onclick = async () => {
+        if (busy || !isAlive()) return;
+        const h = view.health ?? state.data;
+        const force = view.noticeAudit?.status === 'ok';
+        view.noticeAbort?.abort();
+        const controller = view.noticeAbort = new AbortController();
+        busy = true;
+        view.noticePhase = 'audit';
+        view.noticeAuditError = '';
+        view.noticeSyncError = '';
+        renderStatus();
+        renderResult();
+        try {
+          // 契约顺序：先同步该股近 30 日公告（若尚未同步且同花顺可用），再决定是否调用排雷。
+          if (!view.noticeSync && h?.capabilities?.marketNewsRefresh && h?.marketIntel?.hithinkConfigured && h?.marketIntel?.ready) {
+            view.noticePhase = 'sync';
+            renderStatus();
+            try {
+              const synced = await syncNotices(controller.signal);
+              if (!isAlive() || controller.signal.aborted) return;
+              if (synced?.status === 'ok' && (!synced.items || synced.items.length === 0)) {
+                view.noticeAudit = { status: 'no_material', purpose: 'notice', asOf: h?.serverDate || '', reason: 'no_notices' };
+                return;
+              }
+            } catch (syncErr) {
+              if (!isAlive() || controller.signal.aborted || syncErr.status === 401) return;
+              // 冷却或瞬态失败不阻断对本地已有缓存公告的排雷
+              view.noticeSyncError = formatIntelError(syncErr);
+            }
+          }
+          view.noticePhase = 'audit';
+          renderStatus();
+          const res = await api.runAiNoticeAudit({ code: view.code, force }, { signal: controller.signal });
+          if (!isAlive() || controller.signal.aborted) return;
+          view.noticeAudit = res;
+        } catch (error) {
+          if (isAlive() && !controller.signal.aborted && error.status !== 401) {
+            view.noticeAuditError = formatIntelError(error);
+            if (['ai_context_changed', 'hithink_config_changed'].includes(error.code)) view.noticeAudit = null;
+          }
+        } finally {
+          if (detail === view) {
+            busy = false;
+            view.noticePhase = '';
+            renderStatus();
+            renderResult();
+          }
+        }
+      };
+    }
+
+    view.updateNoticeAudit = health => {
+      renderStatus(health);
+      if (view.blocked) {
+        view.noticeAbort?.abort();
+      }
+    };
+    renderStatus();
+  }
+
   function updateDetail(health) {
     const view = detail;
     if (!view) return;
@@ -531,6 +728,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     if (view.mode === 'lookup') return;
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
     view.updateIntraday?.();
+    view.updateNoticeAudit?.(health);
     updateStudy(view, health);
     const updateFactors = (sigValue, opts = {}) => {
       const body = editorFields.querySelector('[data-factors-body]');

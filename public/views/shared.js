@@ -1,4 +1,4 @@
-import { esc, fmtPct, fmtPrice } from '../format.js';
+import { esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
 
 /** 自选、看板和持仓弹窗只显示服务端已核验的吊灯保护价。 */
 export function renderChandelierRisk(item, signal, { offline = false } = {}) {
@@ -675,4 +675,273 @@ export function renderShortTermFactors(sig, { pauseReason = '', offline = false,
         <div class="algo-desc">拉升 ${((probs.trend_up ?? 0) * 100).toFixed(1)}% · 震荡 ${((probs.range ?? 0) * 100).toFixed(1)}% · 下跌 ${((probs.downtrend ?? 0) * 100).toFixed(1)}%</div>
       </div>
     </div>`;
+}
+
+const INTEL_ERROR_MAP = {
+  invalid_input: '参数格式或范围无效，请检查后重试',
+  ai_not_configured: '尚未配置 AI 接口，请先在「系统设置」填写地址、模型与 API Key',
+  ai_busy: '当前已有其他 AI 研判任务运行中，请稍候重试',
+  ai_context_changed: '市场资料、配置或生成批次已变化，旧结果已作废，请重新生成',
+  hithink_config_changed: '同花顺配置已变更，旧结果已作废，请刷新重试',
+  screener_result_expired: '当前选股结果已过期，请重新筛选后再发起 AI 点评',
+  screener_not_verified: '仅支持对本次已双源核验区标的发起 AI 点评',
+  news_cooldown: '刷新过于频繁，请在 30 秒冷却结束后重试',
+  ai_cooldown: '强制重新生成受 30 秒冷却保护，请稍后再试',
+  ai_invalid_output: '模型输出未通过结构与证据核验（已拦截防幻觉），请稍后重试',
+  ai_unavailable: '模型服务暂不可用，请检查网络或接口配额',
+  intel_unavailable: '本地研判派生库暂不可用（不影响主扫盘与持仓保护）',
+  ai_timeout: '模型响应超时，请稍后重试'
+};
+
+export function formatIntelError(error) {
+  if (!error) return '';
+  if (error.code && INTEL_ERROR_MAP[error.code]) return INTEL_ERROR_MAP[error.code];
+  return error.message || '操作失败，请稍后重试';
+}
+
+export function formatNewsMissingReason(reason) {
+  const map = {
+    not_synced: '尚未同步，点击右上角「刷新」按需获取',
+    not_configured: '尚未配置同花顺 API Key，可在「系统设置」中开启',
+    page_cap: '已达单次分页上限（8 页 160 条），较早快讯可能未完全覆盖',
+    cursor_stalled: '分页游标停止推进，仅保留已获取部分',
+    invalid_rows: '已过滤格式异常记录',
+    timeout: '上游请求超时，已保留本地缓存',
+    rate_limited: '触发接口限频，请稍后再试',
+    sync_failed: '同步失败，已保留最近成功缓存'
+  };
+  return map[reason] || '';
+}
+
+export function formatAiNoMaterialReason(reason) {
+  const map = {
+    no_public_facts: '当前窗口暂无已核验的公开市场事实、行业趋势或快讯材料，暂不生成研判（不代表中性或无风险）。',
+    no_notices: '近 30 日暂无已同步的该股公告，未访问财务接口或大模型（不代表无基本面风险）。',
+    no_verified_stocks: '当前无可点评的已双源核验标的（单源参考票不参与点评）。'
+  };
+  return map[reason] || '当前缺少可核验材料，未调用大模型（不代表无风险）。';
+}
+
+export function formatFinancialStatus(status) {
+  const map = {
+    ok: '已附授权财务指标（原始口径）',
+    unauthorized: '财务接口未授权（仅依据公告，不等于无基本面风险）',
+    unavailable: '财务指标暂不可用（仅依据公告，不等于无基本面风险）',
+    not_configured: '未配置同花顺 Key，未读取财务指标（仅依据公告）'
+  };
+  return map[status] || '未读取财务指标';
+}
+
+/** 纯 SVG 涨跌平三段广度条（零内联样式，严守 CSP）。 */
+export function renderBreadthBarSvg(breadth) {
+  const up = Number(breadth?.upCount);
+  const down = Number(breadth?.downCount);
+  const flat = Math.max(0, Number(breadth?.flatCount) || 0);
+  if (!Number.isFinite(up) || !Number.isFinite(down) || up + down + flat <= 0) return '';
+  const total = up + down + flat;
+  const w = 300;
+  const upW = +((up / total) * w).toFixed(1);
+  const flatW = +((flat / total) * w).toFixed(1);
+  const downW = +(Math.max(0, w - upW - flatW)).toFixed(1);
+  return `<svg class="breadth-svg" viewBox="0 0 ${w} 10" preserveAspectRatio="none" role="img" aria-label="上涨 ${up} 家，平盘 ${flat} 家，下跌 ${down} 家">
+    <rect class="breadth-up" x="0" y="0" width="${upW}" height="10" rx="2"></rect>
+    ${flatW > 0 ? `<rect class="breadth-flat" x="${upW}" y="0" width="${flatW}" height="10"></rect>` : ''}
+    <rect class="breadth-down" x="${+(upW + flatW).toFixed(1)}" y="0" width="${downW}" height="10" rx="2"></rect>
+  </svg>`;
+}
+
+/** 纯 SVG 近 10 日已收盘量能柱 + 大盘情绪分折线图（零内联样式，严守 CSP）。 */
+export function renderPulseTrendSvg(pulseSeries = [], intradayPulse = null) {
+  const series = Array.isArray(pulseSeries) ? pulseSeries.slice(-10) : [];
+  if (!series.length && !intradayPulse) {
+    return '<div class="empty">历史盘后脉搏积累中 · 完成盘后扫盘自动沉淀（最多保留 365 天）</div>';
+  }
+  const items = intradayPulse ? [...series, { ...intradayPulse, _live: true }] : series;
+  const width = 340;
+  const height = 128;
+  const padL = 26;
+  const padR = 10;
+  const padT = 12;
+  const padB = 22;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const amounts = items.map(p => (Number.isFinite(p.totalAmountYi) && p.totalAmountYi > 0 ? p.totalAmountYi : 0));
+  const maxAmt = Math.max(...amounts, 1);
+  const step = plotW / Math.max(items.length, 1);
+  const barW = Math.max(6, Math.min(20, +(step * 0.55).toFixed(1)));
+  const bars = [];
+  const points = [];
+  const dots = [];
+  const labels = [];
+
+  items.forEach((p, idx) => {
+    const cx = +(padL + step * (idx + 0.5)).toFixed(1);
+    const amt = amounts[idx];
+    if (amt > 0) {
+      const bh = Math.max(3, +((amt / maxAmt) * (plotH * 0.72)).toFixed(1));
+      const by = +(padT + plotH - bh).toFixed(1);
+      const bx = +(cx - barW / 2).toFixed(1);
+      bars.push(`<rect class="${p._live ? 'pulse-bar-live' : 'pulse-bar'}" x="${bx}" y="${by}" width="${barW}" height="${bh}" rx="2"><title>${esc(p.tradeDate)}${p._live ? '（盘中）' : ''} 成交额 ${Math.round(amt)} 亿 · 评分 ${p.marketScore ?? '--'}</title></rect>`);
+    }
+    if (Number.isFinite(p.marketScore)) {
+      const score = Math.max(0, Math.min(100, p.marketScore));
+      const sy = +(padT + plotH - (score / 100) * plotH).toFixed(1);
+      points.push(`${cx},${sy}`);
+      dots.push(`<circle class="${p._live ? 'pulse-dot-live' : 'pulse-dot'}" cx="${cx}" cy="${sy}" r="3"><title>${esc(p.tradeDate)}${p._live ? '（盘中）' : ''} 大盘评分 ${score} 分</title></circle>`);
+    }
+    if (idx === 0 || idx === items.length - 1 || (items.length <= 6) || idx === Math.floor(items.length / 2)) {
+      const shortDate = String(p.tradeDate || '').slice(5);
+      labels.push(`<text class="pulse-label" x="${cx}" y="${height - 5}" text-anchor="middle">${esc(p._live ? `${shortDate}*` : shortDate)}</text>`);
+    }
+  });
+
+  const midY = +(padT + plotH / 2).toFixed(1);
+  return `<svg class="pulse-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="近 ${series.length} 日已收盘成交额与大盘情绪评分走势">
+    <line class="pulse-axis" x1="${padL}" y1="${padT}" x2="${width - padR}" y2="${padT}"></line>
+    <line class="pulse-axis" x1="${padL}" y1="${midY}" x2="${width - padR}" y2="${midY}"></line>
+    <line class="pulse-axis" x1="${padL}" y1="${padT + plotH}" x2="${width - padR}" y2="${padT + plotH}"></line>
+    <text class="pulse-label" x="${padL - 4}" y="${padT + 4}" text-anchor="end">100</text>
+    <text class="pulse-label" x="${padL - 4}" y="${midY + 3}" text-anchor="end">50</text>
+    <text class="pulse-label" x="${padL - 4}" y="${padT + plotH}" text-anchor="end">0</text>
+    ${bars.join('')}
+    ${points.length >= 2 ? `<polyline class="pulse-line" fill="none" points="${points.join(' ')}"></polyline>` : ''}
+    ${dots.join('')}
+    ${labels.join('')}
+  </svg>`;
+}
+
+const SECTOR_SRC_LABEL = { hithink: '同花顺行业', eastmoney: '东方财富行业' };
+
+/** 渲染行业板块连续强弱双榜（严格按后端返回正负分组，不凑满 8 个、不填 0）。 */
+export function renderSectorTrendsTable(trends, { clickable = true } = {}) {
+  if (!trends) return '<div class="empty">正在读取本地行业趋势数据…</div>';
+  const sourceLabel = trends.source ? (SECTOR_SRC_LABEL[trends.source] || trends.source) : '暂无有效来源';
+  const hasVendorClose = [...(trends.strong || []), ...(trends.weak || [])].some(s => s.evidenceTier === 'vendor_close');
+  const metaParts = [
+    `截至 ${trends.tradeDate || '--'}`,
+    `${sourceLabel}${hasVendorClose ? '（单源研究收盘，非交易双源定稿）' : ''}`,
+    `连续覆盖 ${trends.coverageDays ?? 0} 日`,
+    `窗口达标 ${trends.comparableCount ?? 0} / 当日有效 ${trends.validCount ?? 0}${trends.expectedCount != null ? ` / 目录 ${trends.expectedCount}` : ''}`
+  ];
+  if (Number.isFinite(trends.benchmarkPct)) {
+    metaParts.push(`同期上证 ${fmtPct(trends.benchmarkPct)}`);
+  }
+  const missingNotice = trends.missingReason === 'insufficient_history'
+    ? `当前仅累计 ${trends.coverageDays ?? 0} 个连续交易日，满 ${trends.window} 日后呈现完整多日趋势（盘后自动采集沉淀）。`
+    : trends.missingReason === 'partial'
+      ? '当日行业收盘快照覆盖不完整，部分行业因缺日未参与排序。'
+      : trends.missingReason === 'rank_sample'
+        ? '当前为东财榜单采样数据，仅覆盖当日榜内行业。'
+        : '';
+
+  const renderColumn = (title, tone, list) => {
+    const isStrong = tone === 'strong';
+    if (!list?.length) {
+      return `<div class="sector-col">
+        <h3 class="sector-col-title ${isStrong ? 'up' : 'down'}">${title}</h3>
+        <div class="empty">${trends.coverageDays < trends.window ? `历史覆盖不足 ${trends.window} 日` : '本窗口暂无符合方向条件的行业'}</div>
+      </div>`;
+    }
+    const showExcess = Number.isFinite(trends.benchmarkPct);
+    const showFlow = trends.window === 5 && list.some(s => s.mainNetInflow5 != null);
+    return `<div class="sector-col">
+      <h3 class="sector-col-title ${isStrong ? 'up' : 'down'}">${title} <span class="muted">(${list.length})</span></h3>
+      <div class="table-scroll">
+        <table class="sector-trend-table">
+          <thead><tr>
+            <th>行业</th>
+            <th>${trends.window === 1 ? '今日' : `${trends.window}日累计`}</th>
+            ${showExcess ? '<th>超额(pp)</th>' : ''}
+            <th>连涨/跌</th>
+            ${showFlow ? '<th>5日净流</th>' : ''}
+          </tr></thead>
+          <tbody>${list.map(s => {
+            const streakText = s.streak > 0 ? `连涨${s.streak}日` : s.streak < 0 ? `连跌${Math.abs(s.streak)}日` : '—';
+            const streakCls = s.streak > 0 ? 'streak-up' : s.streak < 0 ? 'streak-down' : 'muted';
+            const excessText = s.excessPctPoints == null ? '—' : `${s.excessPctPoints >= 0 ? '+' : ''}${s.excessPctPoints.toFixed(1)}`;
+            const nameCell = clickable
+              ? `<button type="button" class="sector-row-btn" data-intel-sector-code="${esc(s.code)}" data-intel-sector-source="${esc(s.source)}" data-intel-sector-type="${esc(s.boardType || 'industry')}" data-intel-sector-name="${esc(s.name)}">${esc(s.name)}</button>`
+              : esc(s.name);
+            return `<tr>
+              <td>${nameCell}<div class="hint">${esc(s.code)}</div></td>
+              <td class="num ${pctClass(s.returnPct)}"><strong>${fmtPct(s.returnPct)}</strong></td>
+              ${showExcess ? `<td class="num ${pctClass(s.excessPctPoints)}">${excessText}</td>` : ''}
+              <td class="num"><span class="${streakCls}">${streakText}</span></td>
+              ${showFlow ? `<td class="num ${pctClass(s.mainNetInflow5)}">${s.mainNetInflow5 == null ? '—' : fmtMoney(s.mainNetInflow5)}</td>` : ''}
+            </tr>`;
+          }).join('')}</tbody>
+        </table>
+      </div>
+    </div>`;
+  };
+
+  return `<p class="hint">${esc(metaParts.join(' · '))}</p>
+    ${missingNotice ? `<p class="badge warn mt-6">${esc(missingNotice)}</p>` : ''}
+    <div class="sector-dual-grid mt-8">
+      ${renderColumn('▲ 连续强势行业（最多 8）', 'strong', trends.strong)}
+      ${renderColumn('▼ 连续走弱行业（最多 8）', 'weak', trends.weak)}
+    </div>`;
+}
+
+/** 格式化服务端按证据编号回填的真实事实文本（绝不猜测未提供单位）。 */
+export function formatEvidenceText(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  const id = String(ev.id || '');
+  const prefix = id[0];
+  if (prefix === 'M') {
+    const parts = [`${id} ${ev.date}${ev.finalized === false ? '(盘中)' : ''}`];
+    if (Number.isFinite(ev.shClose)) parts.push(`上证 ${fmtPrice(ev.shClose)}${ev.shPctChange != null ? ` (${fmtPct(ev.shPctChange)})` : ''}`);
+    if (Number.isFinite(ev.marketScore)) parts.push(`评分 ${ev.marketScore}`);
+    if (Number.isFinite(ev.totalAmountYi)) parts.push(`成交 ${Math.round(ev.totalAmountYi)}亿`);
+    if (ev.upRatio != null) parts.push(`上涨占比 ${ev.upRatio}%`);
+    return parts.join(' · ');
+  }
+  if (prefix === 'S') {
+    const streak = ev.streak > 0 ? `连涨${ev.streak}日` : ev.streak < 0 ? `连跌${Math.abs(ev.streak)}日` : '';
+    const excess = ev.excessPctPoints != null ? `超额 ${ev.excessPctPoints >= 0 ? '+' : ''}${ev.excessPctPoints.toFixed(1)}pp` : '';
+    return [`${id} ${ev.name || ev.code}`, fmtPct(ev.returnPct), excess, streak].filter(Boolean).join(' · ');
+  }
+  if (prefix === 'N') {
+    return `${id} ${ev.date} ${ev.title || ''}`.trim();
+  }
+  if (prefix === 'F') {
+    const vals = Object.entries(ev.values || {}).slice(0, 6).map(([k, v]) => `${k}=${v}`).join('，');
+    return `${id} 报告期 ${ev.report || '--'}${vals ? `（原始值：${vals}）` : ''}`;
+  }
+  if (prefix === 'Q') {
+    return `${id} ${ev.name || ''}(${ev.code || ''}) ${fmtPrice(ev.price)} ${fmtPct(ev.pctChange)} · 评分 ${Number.isFinite(ev.uptrendScore) ? ev.uptrendScore.toFixed(1) : '--'}`;
+  }
+  return `${id} ${ev.date || ''}`.trim();
+}
+
+const OBS_KIND = {
+  risk: { label: '风险提示', cls: 'sell' },
+  opportunity: { label: '条件机会', cls: 'buy' },
+  watch: { label: '条件观察', cls: 'ai' }
+};
+
+/** 渲染服务端核验后的 AI 结构化观察与真实证据引用（纯文本转义，不作为交易动作）。 */
+export function renderAiObservations(insight, { filterCode = null, compact = false } = {}) {
+  if (!insight) return '';
+  if (insight.status === 'no_material') {
+    return `<p class="hint ai-empty-note">${esc(formatAiNoMaterialReason(insight.reason))}</p>`;
+  }
+  const list = (insight.observations || []).filter(o => !filterCode || o.code === filterCode);
+  if (!list.length) {
+    return '<p class="hint">本次未返回通过证据核验的条件观察。</p>';
+  }
+  return `<ul class="ai-obs-list ${compact ? 'compact' : ''}">
+    ${list.map(obs => {
+      const meta = OBS_KIND[obs.kind] || OBS_KIND.watch;
+      const cites = Array.isArray(obs.citations) ? obs.citations : [];
+      return `<li class="ai-obs-item">
+        <div class="ai-obs-head">
+          <span class="badge ${meta.cls}">${meta.label}</span>
+          ${obs.code && !filterCode ? `<span class="badge">${esc(obs.code)}</span>` : ''}
+          <span class="ai-obs-text">${esc(obs.condition)}</span>
+        </div>
+        ${cites.length ? `<div class="ai-citations">${cites.map(ev => `<span class="ai-cite-chip" title="${esc(formatEvidenceText(ev))}">${esc(formatEvidenceText(ev))}</span>`).join('')}</div>` : ''}
+      </li>`;
+    }).join('')}
+  </ul>`;
 }
