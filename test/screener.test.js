@@ -13,6 +13,7 @@ import { currentBoard, inspectFinalizedCandidate, screenerSources, mergeStocks, 
 import { evaluateUptrendCandidate, identifySectorLeaders, pctRank, scoreSectors, shortlist } from '../src/screenerFactors.js';
 import { prepareDailyStrategyFactors } from '../src/strategyFactors.js';
 import { ScreenerService } from '../src/screener.js';
+import { fixture as intelFixture } from './intel-fixture.js';
 
 const date = '2026-12-11';
 const at = (day, hhmm) => Date.parse(day + 'T' + hhmm + ':00+08:00');
@@ -254,6 +255,41 @@ async function connect(app) {
   headers.Authorization = 'Bearer ' + (await session.json()).session;
   return { post, get: path => fetch(app.origin + path, { headers }) };
 }
+
+test('T5.1 选股凭证绑定查询与已验证集合，重查、过期、跨查询、参考票和伪造输出均拒绝',async t => {
+  let calls = 0, spoof = false;
+  const app = await intelFixture(t,{ screenerFetch:upstream, dailyReviewOptions:{aiFetch:async (url,opts) => {
+    calls++;
+    const { evidence } = JSON.parse(JSON.parse(opts.body).messages[1].content);
+    const observations = evidence.map(q => ({ kind:'risk',code:spoof?'600100':q.code,condition:'若缩量则观察',evidenceIds:[q.id] }));
+    return Response.json({choices:[{message:{content:JSON.stringify({observations})}}]});
+  }}});
+  app.setTime(now);
+  app.store.saveSettings({llm:{baseUrl:'https://test.invalid',apiKey:'test-key',model:'test-model'}});
+  const run = input => app.post('/api/screener/uptrend',input).then(r=>r.json());
+  const result = await run({});
+  const {resultId,verifiedItems,referenceItems} = result;
+  assert.ok(resultId && referenceItems.length && verifiedItems.length>10);
+  const comment = input => app.post('/api/ai/screener-comment',{resultId,...input});
+  const code = verifiedItems[0].code;
+  assert.equal((await comment({contextSummary:'注入'})).status,400);
+  assert.equal((await comment({codes:verifiedItems.map(r=>r.code)})).status,400);
+  assert.equal((await comment({codes:[referenceItems[0].code]})).status,409);
+  const few = await run({limit:5});
+  assert.equal((await comment({resultId:few.resultId,codes:[verifiedItems[10].code]})).status,409);
+  assert.equal(calls,0);
+  const good = await (await comment({codes:[code]})).json();
+  assert.equal(good.resultId,resultId);
+  assert.equal(good.observations[0].code,code);
+  spoof = true;
+  assert.equal((await comment({codes:[verifiedItems[1].code]})).status,502);
+  const replacement = await run({force:true});
+  assert.notEqual(replacement.resultId,resultId);
+  assert.equal((await comment({codes:[code]})).status,409);
+  app.setTime(Date.parse(replacement.validUntil));
+  assert.equal((await comment({resultId:replacement.resultId})).status,409);
+  assert.equal(calls,2);
+});
 
 test('API 入参、断连隔离、预算到期与账本零写入', async t => {
   let gate, conflict = false, timeout = false;

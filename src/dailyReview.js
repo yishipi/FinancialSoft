@@ -12,6 +12,7 @@ import { generateDailyReviewWithAI, isDailyReviewAiConfigured, probeDailyReviewA
 import { hasHistoryGap, marketHistoryVersion } from './market/history.js';
 import { activeHithinkConfig, createHithinkNewsProvider } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
+import { frozenReplaySummary } from './intradayReplayService.js';
 import { toShanghaiDateStr } from './positionRisk.js';
 import { matchesFinalClose, matchesFinalQuote, priceTick } from './priceBasis.js';
 import { DISABLED_NEWS_PROVIDER, sanitizeNewsContext } from './reviewPayload.js';
@@ -442,7 +443,9 @@ export class DailyReviewService {
 
   constructor({ store, scanner, collector, notifier, reviewsDir, now = () => Date.now(),
     withMarketOp = fn => fn(), assertMarketAvailable = () => {}, reviewGenerator = generateDailyReviewWithAI,
-    aiFetch, newsFetch, newsProvider }) {
+    aiFetch, newsFetch, newsProvider, getIntel, getArchive }) {
+    this.getIntel = getIntel;
+    this.getArchive = getArchive;
     this.store = store;
     this.scanner = scanner;
     this.collector = collector;
@@ -841,7 +844,8 @@ export class DailyReviewService {
       // 按采集开始时的新闻来源绑定版本，避免中途启用新闻误伤无新闻复盘。
       const newsClient = !historical && this.newsProvider.id === 'hithink' ? this.collector?.hithinkClient : null;
       const newsEpoch = newsClient?.epoch;
-      if (!historical) snapshot = { ...snapshot, newsContext: await this.#collectNewsContext(reviewDate, signal) };
+      if (!historical) snapshot = { ...snapshot, ...await this.#research(reviewDate,signal),
+        newsContext: await this.#collectNewsContext(reviewDate, signal) };
       signal.throwIfAborted();
       if (newsClient) newsClient.assertEpoch(newsEpoch);
       if (!historical) this.#assertCurrentMarketEvidence(snapshot);
@@ -849,7 +853,6 @@ export class DailyReviewService {
       writeJsonAtomic(join(dir, 'snapshot.json'), snapshot);
       const result = await this.reviewGenerator({
         config, snapshot, includeExactAmounts,
-        previousReview: includeExactAmounts ? this.#previousReviewMarkdown(reviewDate, config.apiKey) : '',
         timeoutSeconds, signal, fetchImpl: this.aiFetch
       });
       signal.throwIfAborted();
@@ -907,16 +910,19 @@ export class DailyReviewService {
     }
   }
 
-  /** 上一份正文仅在用户允许精确上下文的请求中读取。 */
-  #previousReviewMarkdown(reviewDate, apiKey) {
+  /** 可选派生库各自降级。历史重建只沿用冻结文件，禁止补取今天的行业或仓位。 */
+  async #research(date,signal) {
+    let sectorTrends = null, intradayT0ReplaySummary = null;
     try {
-      const previous = readReviewCatalog(this.reviewsDir).records.find(record => record.reviewDate < reviewDate && record.meta);
-      if (!previous) return '';
-      const markdown = readReviewBody(previous.reviewPath, true)?.markdown ?? '';
-      return sanitizeErrorMessage(markdown, apiKey).replaceAll(this.reviewsDir, '[本地归档]');
-    } catch {
-      return '';
-    }
+      const trends = this.getIntel?.()?.read(5).sectorTrends;
+      if (trends?.tradeDate === date) sectorTrends = { ...trends,
+        strong:trends.strong.slice(0,5),weak:trends.weak.slice(0,5) };
+    } catch { /* 研判库不可用 */ }
+    try {
+      const archive = this.getArchive?.();
+      if (archive) intradayT0ReplaySummary = await frozenReplaySummary(archive,date,signal);
+    } catch { signal.throwIfAborted(); }
+    return { sectorTrends,intradayT0ReplaySummary };
   }
 
   /** 给可选新闻提供器独立的时间预算。提供器忽略取消时复盘仍可继续。 */

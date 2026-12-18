@@ -256,11 +256,12 @@ export class IntradayStore {
   }
 
   /** 仅存储已核验日的派生结果，每日保留最近使用的参数组合。 */
-  cachedReplay(symbol, date, key, compute) {
+  cachedReplay(symbol, date, key, compute, { readOnly = false } = {}) {
     if (date < this.cutoff) return { skippedReason: '分钟归档已超过保留期限' };
     const hit = this.db.prepare('SELECT resultJson FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey=?')
       .get(symbol,date,key);
     if (hit) return JSON.parse(hit.resultJson);
+    if (readOnly) return { skippedReason:'缓存已失效或模拟参数不同' };
     const result = compute();
     this.#write(() => {
       this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(symbol,date);

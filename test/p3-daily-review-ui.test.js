@@ -152,7 +152,7 @@ test('P3-3: DailyReviewService 完整链路（先全量扫 + 日期落盘 + 昨�
         cliCalls++;
         const snap = buildOutboundReviewPayload(snapshot, { includeExactAmounts });
         const exactAmounts = cliCalls > 1;
-        assert.equal(previousReview.includes('昨日复盘'), exactAmounts);
+        assert.equal(previousReview, undefined);
         assert.equal(snap.portfolio.holdings.length, 1);
         assert.equal(snap.portfolio.holdings[0].weightPct, 100);
         assert.equal(snap.portfolio.holdings[0].close, 10.20);
@@ -487,10 +487,17 @@ test('历史重跑使用不可变的同日报告输入，部分推送失败保�
   let now = at(reviewDate, '15:30');
   let attempts = 0;
   const snapshots = [];
+  let researchReads = 0;
   try {
     publishClose(store, 'sh000001', reviewDate, 3300);
     saveReviewMarket(store, reviewDate);
     const service = new DailyReviewService({ store, reviewsDir: dir, now: () => now,
+      getIntel:() => ({ read:() => {
+        researchReads++;
+        return { sectorTrends:{ tradeDate:reviewDate,window:5,source:'hithink',strong:Array.from({length:8},(_,i) => ({
+          code:'88110'+i+'.TI',name:'行业'+i,returnPct:10-i,private:'PRIVATE_NEVER_SEND'
+        })),weak:[] } };
+      } }),
       notifier: { async sendDailyReview({ deliveredChannels }) {
         assert.deepEqual(deliveredChannels, attempts === 0 ? [] : ['bark']);
         attempts++;
@@ -520,6 +527,9 @@ test('历史重跑使用不可变的同日报告输入，部分推送失败保�
     const rebuilt = await service.runNow({ date: reviewDate, force: true, push: false });
     assert.notEqual(rebuilt.reportVersion, first.reportVersion);
     assert.deepEqual(snapshots[1], snapshots[0]);
+    assert.equal(researchReads,1);
+    assert.equal(snapshots[1].sectorTrends.strong.length,5);
+    assert.doesNotMatch(JSON.stringify(snapshots[1]),/PRIVATE_NEVER_SEND/);
     assert.equal(JSON.parse(readFileSync(join(rebuilt.dir, 'snapshot.json'), 'utf8')).schemaVersion, 5);
     assert.equal(JSON.parse(readFileSync(oldPath, 'utf8')).schemaVersion, 4);
     assert.equal(service.statusSummary(reviewDate).selected.reportVersion, rebuilt.reportVersion);
@@ -885,7 +895,7 @@ test('AI 请求整包白名单、新闻预算、模型 JSON 降级和精确金�
   assert.match(defaults, /不可信/);
   await generateDailyReviewWithAI({ ...options, fetchImpl, snapshot, includeExactAmounts: true, previousReview: prior });
   const opted = JSON.parse(requests.at(-1).messages[1].content);
-  assert.equal(opted.previousReview, prior);
+  assert.equal(opted.previousReview, undefined);
   assert.equal(opted.snapshot.portfolio.totalCost, 789127);
   assert.equal(opted.snapshot.portfolio.holdings[0].shares, 123457);
   assert.doesNotMatch(JSON.stringify(opted), /PRIVATE_/);

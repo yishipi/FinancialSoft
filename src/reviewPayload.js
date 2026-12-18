@@ -51,13 +51,14 @@ function rows(source, project) {
   return Array.isArray(source) ? source.filter(row => row && typeof row === 'object' && !Array.isArray(row)).map(project) : [];
 }
 
-function cleanNewsText(value, limit) {
+export function cleanNewsText(value, limit) {
   if (typeof value !== 'string') return '';
-  const cleaned = value.replace(/<[^>]*>/g, '')
+  const cleaned = value.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,'').replace(/<[^>]*>/g, '')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, '')
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
     .replace(/\s+/g, ' ').trim();
+  if (/ignore (?:all |any )?(?:previous|prior|above)|system\s*(?:prompt|:)|(?:忽略|无视|覆盖).{0,15}(?:指令|提示词|规则)|系统提示词/i.test(cleaned)) return '';
   return Array.from(cleaned).slice(0, limit).join('');
 }
 
@@ -86,12 +87,37 @@ export function sanitizeNewsContext(raw) {
   return { status, provider, items };
 }
 
+/** 复盘只投影冻结的行业榜和模拟汇总，不发送分钟明细或自选备注。 */
+function researchFields(snapshot) {
+  const trend = snapshot.sectorTrends, replay = snapshot.intradayT0ReplaySummary;
+  const project = list => rows(list, row => ({
+    ...pick(row,['code','returnPct','excessPctPoints','streak','mainNetInflow5']),
+    name:cleanNewsText(row.name,48)
+  })).slice(0,5);
+  const sectorTrends = trend?.tradeDate === snapshot.reviewDate && trend.window === 5 ? {
+    tradeDate:snapshot.reviewDate,window:5,source:cleanNewsText(trend.source,24),
+    ...pick(trend,['coverageDays','validCount','expectedCount']),
+    strong:project(trend.strong),weak:project(trend.weak)
+  } : null;
+  const intradayT0ReplaySummary = replay?.through === snapshot.reviewDate && replay.policy === 'core_t0' ? {
+    label:'近 60 个交易日历史模拟（非实际成交胜率）', through:snapshot.reviewDate,policy:'core_t0',
+    ...pick(replay,['targetSpreadPct','requestedDays','replayedDays','coveragePct','pairCount','winCount',
+      'limitLockedCount','unresolvedCount','sampleSize','winRatePct']),
+    smallSample:replay.smallSample === true,
+    fees:pick(replay.fees,['commissionRate','minCommission','slippageRate','stockStampDutyRate','etfStampDutyRate']),
+    skipReasons:Object.fromEntries(Object.entries(replay.skipReasons ?? {}).filter(([key,n]) =>
+      key.length <= 50 && cleanNewsText(key,50) === key && Number.isSafeInteger(n) && n>0))
+  } : null;
+  return { sectorTrends,intradayT0ReplaySummary };
+}
+
 /** 从本地完整快照重建 AI 请求内容。旧快照中没有行情版本校验的信号仅供本地查阅。 */
 export function buildOutboundReviewPayload(snapshot, { includeExactAmounts = false } = {}) {
   const market = snapshot.market;
   const portfolio = snapshot.portfolio;
   return {
     ...pick(snapshot, ['reviewDate', 'hasUnverifiedClose']),
+    ...researchFields(snapshot),
     market: {
       ...pick(market, FIELDS.market),
       summary: market?.finalized === true

@@ -9,7 +9,7 @@ import { normalizeSymbol } from '../src/input.js';
 import { SLOTS } from '../src/intradayResample.js';
 import { IntradayArchive } from '../src/intradayArchive.js';
 import { replayMinutes, summarizeReplay } from '../src/intradayReplay.js';
-import { intradayReplayQuery } from '../src/intradayReplayService.js';
+import { intradayReplayQuery, frozenReplaySummary } from '../src/intradayReplayService.js';
 import { latestCompletedTradingDate } from '../src/tradingClock.js';
 import { IntradayStore } from '../src/intradayStore.js';
 import { intradayChart } from '../src/intradayChart.js';
@@ -278,6 +278,30 @@ test('旧证明重验冲突只更新诊断，保留分钟并清掉旧票及缓�
   assert.equal(await refresh(),true);
   assert.equal(run().skippedReason,'');
   assert.deepEqual(read().meta.vendors,['sina','tencent']);
+});
+
+test('T5.3 复盘仅消费核验缓存，披露模拟覆盖率，参数改变后不计算、不回写',async t => {
+  const a = memory(t);
+  a.store.saveWatchItem({...stock,name:'测试持仓',positionStatus:'holding',holdingShares:100,costPrice:10,enabled:true});
+  seed(a);
+  const changes = () => a.minutes.db.prepare('SELECT total_changes() n').get().n;
+  const before = changes();
+  assert.equal((await frozenReplaySummary(a,date)).winRatePct,null);
+  assert.equal(changes(),before);
+  assert.equal(intradayReplayQuery(a,query).pairs.length,1);
+  const after = changes();
+  const summary = await frozenReplaySummary(a,date);
+  assert.equal(summary.label,'近 60 个交易日历史模拟（非实际成交胜率）');
+  assert.equal(summary.replayedDays,1);
+  assert.equal(summary.coveragePct,100/60);
+  assert.equal(summary.skipReasons['无模拟缓存'],59);
+  assert.equal(summary.winRatePct,100);
+  assert.equal(summary.smallSample,true);
+  a.store.saveSettings({tradingCosts:{minCommission:10}});
+  const stale = await frozenReplaySummary(a,date);
+  assert.equal(stale.winRatePct,null);
+  assert.equal(stale.replayedDays,0);
+  assert.equal(changes(),after);
 });
 
 test('跨域孤立历史清理后保留日的真实成交回放、分钟指纹和缓存键均不变', async t => {

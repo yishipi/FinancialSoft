@@ -97,3 +97,28 @@ export async function researchNews({ client,cfg,epoch,signal,now,holidays }, cat
   }
   return { items, reason:'page_cap' };
 }
+
+/** 探针确认的财务指标白名单。报告号沿用探针的上一年度 -1，原始值不推测单位。 */
+export async function financialEvidence(client, cfg, scope, now, signal) {
+  if (!cfg || !client) return { status:'not_configured' };
+  const epoch = client.bindConfig(cfg);
+  const report = (Number(getShanghaiTime(now).dateStr.slice(0,4))-1)+'-1';
+  try {
+    const data = await client.getData(cfg,'/api/a-share/financials/indicators',{ thscode:scope,report },
+      { epoch,priority:'low',signal:AbortSignal.any([signal,AbortSignal.timeout(5000)]) });
+    if (data.thscode !== scope || data.report !== report) return { status:'unavailable' };
+    const fields = new Set(['calculate_operating_income_yoy_growth_ratio','calculate_parent_holder_net_profit_yoy_growth_ratio',
+      'assets_debt_ratio','current_ratio','index_weighted_avg_roe','net_profit_cash_content']);
+    const values = {};
+    for (const group of data.abilities) for (const row of group.indicators ?? []) {
+      if (!fields.has(row.index_id)) continue;
+      const n = typeof row.value === 'string' && row.value.trim() ? Number(row.value) : row.value;
+      if (Number.isFinite(n)) values[row.index_id] = n;
+    }
+    return Object.keys(values).length ? { status:'ok',report,values } : { status:'unavailable' };
+  } catch (error) {
+    client.assertEpoch(epoch);
+    signal.throwIfAborted();
+    return { status:/HTTP 403|code=2003\b/.test(error.message) ? 'unauthorized' : 'unavailable' };
+  }
+}

@@ -136,13 +136,169 @@
 - `confirmationRequired=true`（首次开启或缩短）时展示影响并提示“调大天数无法找回已删归档”。确认后将 `{"intradayMinuteRetentionDays":365,"intradayRetentionPreviewToken":"<previewToken>"}` 并入 `POST /api/settings/save`。已启用且保持或延长仅传整数天数，其他设置单独保存时可省略这两个字段。确认标志由服务器管理，保存成功直接返回公开设置对象。非法天数（非整数或超出 30–1095）返回 400。409 `retention_confirmation_required` 或 `retention_preview_changed` 需重新预览确认，503 `retention_unavailable` 稍后重试。
 - 过期分钟图返回 410 `intraday_expired`。可继续查询 `GET /api/intraday/replay?code=600789&date=YYYY-MM-DD`，读取 `skippedReason` 和独立保留的 `intraday_t0_events`。历史日 K 不受影响。
 
+### v2 Step 4–5 前端对接契约（Node，2026-12-18）
+
+后端基于 `f682d83`，Step 4 为 `dd66214`，Step 5 见下方台账。市场研究和模型缓存专用 `finsoft-intel.sqlite`。与主账本、分钟库分离，无须修改已有配置。行情域沿用当前运行域。日期均为上海 `YYYY-MM-DD`，下列新增时间戳均为 Unix 毫秒。收益与占比为百分数，超额为百分点，量能比为倍数，成交额为亿元，板块净流入为元。空值表示缺证，禁止转成零。以下用 TypeScript 表示 JSON，`?` 表示可缺省。
+
+#### 调用入口与状态
+
+所有接口沿用 `Authorization: Bearer <session>`。POST 还要求控制台同源 Origin 和 `Content-Type: application/json`，请求体为对象，上限 128 KiB。使用既有请求工具，密钥只在后端读取。旧后端缺能力位时隐藏相应功能。
+
+| HTTP | 参数 | 成功返回 |
+| --- | --- | --- |
+| GET /api/state、GET /api/state?health=1 | 沿用现有参数 | 既有状态加下列 StateExtras，不触发研判采集或模型 |
+| GET /api/market/intel?window=5 | 单个 window，1、3 或 5，默认 5 | Intel，仅本地读取 |
+| POST /api/market/news/refresh | `{}` 刷快讯，`{"code":"600519"}` 同步指定股票近 30 自然日公告 | News（本次类别），不触发 AI |
+| POST /api/ai/market-brief | `{"window":5,"force":false}` 两键均可省略 | Insight 或 NoMaterial |
+| POST /api/ai/notice-audit | `{"code":"600519","force":false}`，force 可省略 | Insight 或 NoMaterial，读取本地公告 |
+| POST /api/screener/uptrend | 沿用 Step 2 参数 | 原结果加可选 `resultId:string`，原 `validUntil` 为 ISO 时间字符串 |
+| POST /api/ai/screener-comment | `{"resultId":"…","codes":["600519"]}`，codes 缺省取已核验前 10，显式传入须 1–10 个不重复的本次已核验股票 | Insight 或 NoMaterial。禁止 force、contextSummary 和其他自填上下文 |
+| GET /api/review/daily?date=YYYY-MM-DD | 既有复盘查询与生成接口不变 | 既有报告结构不变，5D 增强只进入冻结快照及复盘模型输入 |
+
+```ts
+type DateStr = string
+type WindowDays = 1 | 3 | 5
+type StateExtras = {
+  capabilities: {
+    marketIntel: true, marketNewsRefresh: true, aiMarketBrief: true,
+    aiNoticeAudit: true, aiScreenerComment: true, reviewResearchSummary: true
+  } // 合并到已有 capabilities
+  marketIntel: {
+    ready: boolean, hithinkConfigured: boolean, capturing: boolean,
+    lastError: null | 'intel_unavailable' | 'capture_failed' | 'pulse_write_failed'
+  }
+  aiInsights: {
+    configured: boolean, ready: boolean, running: number,
+    reason: null | 'ai_not_configured' | 'intel_unavailable'
+  }
+}
+type Intel = {
+  domain: string, asOf: DateStr, window: WindowDays,
+  intradayPulse: Pulse | null, pulseSeries: Pulse[], volumeRatio5: number | null,
+  sectorTrends: Trends, news: News, latestBrief: Insight | null
+}
+type Pulse = {
+  tradeDate: DateStr, domain: string, totalAmountYi: number | null,
+  upCount: number | null, downCount: number | null, flatCount: number | null,
+  upRatio: number | null, breadthEstimated: boolean, coverageScope: 'sh_sz' | 'sh_only' | 'partial',
+  marketScore: number, scoreConfigVersion: string, hmmState: string | null,
+  shClose: number, shPctChange: number | null, finalized: boolean, sourceVerified: boolean,
+  capturedAt: number, observedAt: number, historyRevision: number
+}
+type Trends = {
+  tradeDate: DateStr, window: WindowDays, source: string | null, boardType: 'industry',
+  coverageDays: number, expectedCount: number | null, validCount: number, comparableCount: number,
+  missingReason: null | 'insufficient_history' | 'partial' | 'rank_sample',
+  benchmarkPct: number | null, strong: Sector[], weak: Sector[]
+}
+type Sector = {
+  source: string, boardType: 'industry', code: string, name: string,
+  evidenceTier: 'vendor_close' | 'dual_verified', upRatio: number | null, returnPct: number,
+  streak: number, coverageDays: number, excessPctPoints: number | null, mainNetInflow5: number | null
+}
+type News = {
+  lastSuccessAt: number | null, status: 'ok' | 'partial' | 'unavailable',
+  missingReason: null | 'not_synced' | 'not_configured' | 'page_cap' | 'cursor_stalled' |
+    'invalid_rows' | 'timeout' | 'rate_limited' | 'sync_failed',
+  items: NewsItem[]
+}
+type NewsItem = {
+  id: string, source: 'hithink', category: 'flash' | 'notice', publishedAt: number,
+  effectiveTradeDate: DateStr, title: string, summary: string, symbols: string[],
+  contentHash: string, fetchedAt: number
+}
+```
+
+- 能力位仅表示有此 API。ready 表示本地服务可用或模型配置齐全，不等于网络正常、今日已扫描或当前有证据。沿用 scanner 的暂停、离线及预警状态。手动研判复用 llm 地址、模型、密钥与超时，不依赖自动信号复核开关。
+- asOf 是应已收盘日期。pulseSeries 按日期升序最多 10 个已接受的收盘记录，intradayPulse 另列当天未收盘观测。查看 observedAt，不把历史记录作实时建议。只有连续 6 个收盘日才计算量能比，盘中观测存在时为 null。估算、单市和缺证广度不能当作两市统计。
+- 行业按单一来源排序。coverageDays 为最长连续有效日涨幅数（最多 5），validCount 为当日有效收盘数，comparableCount 为窗口达标数，expectedCount 未知时为 null。上涨、下跌各最多 8，streak 为带正负号的连续日数。来源为 hithink 或 eastmoney。原样携带 source、boardType、code 下钻到 Step 2 对应来源，不能换源匹配同名行业。vendor_close 是单源研究收盘，不能用作交易定稿。
+- 新闻先读 Intel.news。主动刷新按类别/股票合并、30 秒冷却，整体 15 秒超时。公告排雷应先按 code 同步再调用 audit。公告按完整代码如 600519.SH 关联。无明确关联时 symbols 为空，不从标题猜股票。快讯最多取近 48 小时 8 页，公告最多取近 30 天 8 页，响应最多 160 条。空页可成功，截断看 partial，失败看 unavailable 和 lastSuccessAt 并保留本地缓存。盘后和休市新闻归下一开市日，不回填旧复盘。
+- 本次用户探针确认 320 条行业目录、历史 10 只成功、11 只返回 1003。快讯 8 页 160 条仍未覆盖 48 小时，公告样本 2 页越过 30 天。指标接口有授权，估值普通路径 404，本次不使用估值。探针只代表采样当次。
+
+#### AI 研判返回及证据
+
+```ts
+type Purpose = 'market' | 'notice' | 'screener'
+type NoMaterial = {
+  status: 'no_material', purpose: Purpose, asOf: DateStr,
+  reason: 'no_public_facts' | 'no_notices' | 'no_verified_stocks'
+}
+type Insight = {
+  status: 'ok', purpose: Purpose, domain: string, asOf: DateStr,
+  window: 1 | 3 | 5 | 30, generatedAt: number, cached: boolean,
+  observations: Observation[],
+  code?: string, noticeCount?: number,
+  financialStatus?: 'ok' | 'unauthorized' | 'unavailable' | 'not_configured',
+  resultId?: string
+}
+type Observation = {
+  kind: 'risk' | 'opportunity' | 'watch', condition: string, citations: Evidence[],
+  code?: string
+}
+type Evidence = { id:string, date:DateStr } & (
+  | { category:'flash'|'notice', source:string, title:string, summary:string, publishedAt:number } // N
+  | { source:string, boardType:'industry', code:string, name:string, evidenceTier:string,
+      returnPct:number, excessPctPoints:number|null, streak:number, mainNetInflow5:number|null } // S
+  | { finalized:boolean, shClose:number, shPctChange:number|null, totalAmountYi:number|null,
+      marketScore:number, hmmState:string|null, upCount?:number|null, downCount?:number|null,
+      flatCount?:number|null, upRatio?:number|null } // M
+  | { code:string, report:string, values:Record<string,number> } // F
+  | { secid:string, code:string, name:string, price:number, pctChange:number, stageTag:string,
+      bias20Pct:number, rs20Pct:number|null, volRatio20:number|null, uptrendScore:number } // Q
+)
+```
+
+- 5A 最新摘要与窗口、行情域、数据版本和 AI 配置一一对应。资料不匹配时 latestBrief 为 null。M 为公开大盘观测，未收盘值有 finalized=false。N 为清洗后的快讯或公告（最多 20 条），S 为行业。condition 是模型条件观察，citations 才是服务器按编号回填的事实。按纯文本渲染，禁止作为交易动作。
+- 5B 返回完整 code（如 600519.SH）、noticeCount（本次编号材料数）、financialStatus。F1 为财务指标，date 为研判日期，报告期以 report 为准（探针验证的上一年度 -1），values 只含有限数值的原始指标，不推测单位。未授权或获取失败时仅依据公告，不等于无风险。没有公告时不访问财务接口或模型。
+- 5C 仅对具备服务端缓存的有效结果提供 resultId。无凭证、过期、无已核验成员或发生刷新时禁用点评。响应 resultId 必须仍与当前选股结果一致，观察和 Q 证据均带 6 位 code。禁止提交参考区标的。旧查询与新查询分开，过期在途结果拒绝交付。
+- 同一用途及请求指纹合并。强制生成受槽位 30 秒冷却限制，最多 3 个不同的在途研判任务。缓存绑定资料、版本、模型及端点配置摘要。切域、切 Key、切模型或资料更正后需重新读取。8 秒轮询只查状态，不应触发生成，切窗口/切标的后不要渲染旧响应。无材料按 reason 提示，不能输出中性或无风险。
+
+#### 5D 冻结快照与降级
+
+本地 `snapshot.json` 新增 `sectorTrends: Trends|null`（窗口固定 5，强弱各取前 5）及下列可空字段。历史重建只读同日快照，旧文件缺失字段留空。既有复盘精确金额授权仍限当日快照，不再发送上一份报告全文。
+
+```ts
+type IntradayT0ReplaySummary = {
+  label:'近 60 个交易日历史模拟（非实际成交胜率）', through:DateStr, policy:'core_t0',
+  targetSpreadPct:0.8,
+  fees:{ commissionRate:number, minCommission:number, slippageRate:number,
+         stockStampDutyRate:number, etfStampDutyRate:number },
+  requestedDays:number, replayedDays:number, skipReasons:Record<string,number>,
+  coveragePct:number|null, pairCount:number, winCount:number, limitLockedCount:number,
+  unresolvedCount:number, sampleSize:number, winRatePct:number|null, smallSample:boolean
+}
+```
+
+按持仓标的日计算覆盖率。仅取默认参数且分钟、日线、来源、限价与费用等仍匹配的已有缓存。sampleSize 为闭环数加锁板失败数，主胜率为胜出数除以 sampleSize，未决不计，分母为零时为 null，少于 20 个样本提示小样本。复盘不会回填缓存或启动长区间模拟。
+
+#### 接口错误与前端动作
+
+错误体沿用 `{error:string,code:string}`。下表为新增接口及复用入口的主要可处理错误；HTTP 200 内的无资料、同步失败和财务降级按上述业务字段处理。
+
+| HTTP | code | 处理 |
+|---|---|---|
+| 400 | invalid_input | 检查窗口、证券、重复代码、数量、布尔值与未知参数 |
+| 401 | session_required | 走原有会话过期逻辑 |
+| 403 / 413 | invalid_input | 检查同源、JSON 类型或请求大小 |
+| 409 | ai_not_configured | 配置 AI 地址、模型和密钥 |
+| 409 | ai_busy | 等待其他研判结束 |
+| 409 | ai_context_changed / hithink_config_changed | 资料、配置或生成批次改变，撤销旧结果 |
+| 409 | screener_result_expired / screener_not_verified | 重新筛选或只选已核验区 |
+| 409 | screener_busy / screener_changed | 沿用 Step 2 选股冲突处理 |
+| 429 | news_cooldown / ai_cooldown | 等待冷却，保留当前页面 |
+| 502 | ai_invalid_output / ai_unavailable | 模型结构、证据校验失败或模型服务故障 |
+| 500 | internal | 原服务内部故障，保留页面并提示稍后重试 |
+| 503 | intel_unavailable | 研判库不可用，保留原有看板、持仓和扫描 |
+| 504 | ai_timeout | 模型超时，允许用户稍后重试 |
+
 ## 六、改动追溯台账（Node → Rust 待同步清单）
 
 > **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-18 | `feat(intel): isolate market pulses, sector history and paged research news`（本次提交） | **v2 Step 4 纯后端**。主库接受且未暂停的大盘观测派生、同花顺行业收盘补采（每批 10）与东财带日期样本降级，按交易日连续计算 1/3/5 日榜及六日量能。快讯与公告分页、归属日期、限频和失败留存，读取与采集分离。 | `src/{marketIntelStore,marketIntelService,sectorTrend,market/research,scanner,main}.js`、`test/{intel-fixture,market-intel.test}.js` | 新增独立 `finsoft-intel.sqlite` 五张表，新增 `/api/market/intel`、`/api/market/news/refresh` 及静态能力与运行状态。主库、配置与黄金夹具不变。 | ⏳ 待迁至 Rust |
+| 2026-12-18 | `feat(ai): ground market, notice and screener insights and freeze review summaries`（本次提交） | **v2 Step 5 纯后端**。5A 公开资料摘要、5B 本地公告排雷和已授权指标、5C 限有效已双源核验区点评。引用回填、并发合并、超时取消、凭证与配置重验。5D 冻结行业强弱榜与已核验分钟缓存摘要，停止发送前次报告全文。 | `src/{aiInsights,llm,main,screener,market/research,marketIntelService,marketIntelStore,dailyReview,reviewPayload,intradayReplayService,intradayStore}.js`、`test/{ai-insights,screener,intraday-replay,p3-daily-review-ui}.test.js` | 独立研判库新增 `ai_insights_cache`，新增三条 AI POST、运行态与能力位、`resultId` 和可选复盘字段，详见上方对接契约。主库、配置和黄金夹具不变。 | ⏳ 待迁至 Rust |
+| 2026-12-18 | `dd66214` | **v2 Step 4 纯后端**。主库接受且未暂停的大盘观测派生、同花顺行业收盘补采（每批 10）与东财带日期样本降级，按交易日连续计算 1/3/5 日榜及六日量能。快讯与公告分页、归属日期、限频和失败留存，读取与采集分离。 | `src/{marketIntelStore,marketIntelService,sectorTrend,market/research,scanner,main}.js`、`test/{intel-fixture,market-intel.test}.js` | 新增独立 `finsoft-intel.sqlite` 五张表，新增 `/api/market/intel`、`/api/market/news/refresh` 及静态能力与运行状态。主库、配置与黄金夹具不变。 | ⏳ 待迁至 Rust |
 | 2026-12-18 | *(本次提交)* | **v2 Step 2–3 纯前端对接**：① 选股中心升级同花顺优先自动文案、展示 `actualSource`/`missingChannels` 及 `requestedSort → effectiveSort` 排序回退，同花顺 `pct_only` 严格不展示虚构综合强度列，腾讯 PT 板块按 `drilldownSupported && capabilities.screenerTencentMembers` 开放下钻并展示 `sampleLabel`（严禁展示行业上涨占比）；主升浪严格分区隔离 `verifiedItems` 与 `referenceItems`（参考区禁标双源/布林共振），展示 `conflictCount`、前 8 强势行业徽标、6.5s/15s 预算提示、`channelStats` 分通道统计表与 502 `quoteDiagnostics` 诊断；② 设置页按 `capabilities.intradayRetentionDays` 开放 365 天分钟归档保留期配置与归档状态摘要，未改动保留期保存其他设置时省略新字段避免误触 409，首次开启与缩短天数强制走 `GET /api/intraday/retention-preview` 影响确认弹窗（明示受影响持仓数与不可恢复警示，支持 `409 retention_preview_changed` 自动重拉预览重试及 `503 retention_unavailable` 友好提示），已开启延长天数直存；③ 侧栏底部新增 `#archive-pulse` 归档覆盖提示，个股图表抽屉新增 `[data-market-coverage]` 单标归档覆盖与默认 60/上限 120 交易日统计口径披露，遇 `410 intraday_expired` 保持历史日期选择、提供日 K 切换并自动拉取 `/api/intraday/replay` 展示超期日独立留存的做 T 观察记录。补充单测与 Chrome E2E（`test/step2-3-frontend.test.js`）。 | `public/{api,app,dialogs,index.html,styles.css}`、`public/views/{screener,settings}.js`、`test/step2-3-frontend.test.js`、`docs/project-memory.md` | 纯前端 `public/` 既有文件对接 Step 2–3 后端契约，零新增静态路径（对齐 `apps/server/src/assets.rs`），零内联 `style=`；旧端按 `capabilities` 隐藏新入口且不提交新设置字段；SQLite、config、后端代码与黄金夹具无变更 | ✅ 已对齐（共享 `public/`，按能力位隐藏，零新增静态路径） |
 | 2026-12-18 | `f3f3544` | **v2 Step 3 纯后端**。分钟归档全标的按上海自然日保留，含今天。首次开启及缩短期限需确认影响范围。启动、跨日、改期限独立分批清理五表，含持仓及跨域孤立证据，锁冲突快退重试。独立观察事件不删。采集与回放统计窗口不变。 | `src/{store,main,intradayArchive,intradayStore,intradayChart,intradayReplayService}.js`、`test/intraday-{minute,replay,retention}.test.js` | 配置增加 `intradayMinuteRetentionDays`（30..1095，默认 365）和 `intradayRetentionConfirmed`（默认 false），不参与决策版本。新增预览接口、预览凭证、覆盖范围及 `capabilities.intradayRetentionDays`。旧端省略新键，SQLite 表结构、主库与黄金夹具不变。 | ⏳ 待迁至 Rust |
 | 2026-12-18 | `f537494` | **v2 Step 2 纯后端**。自动同花顺优先，腾讯 PT 下钻仅标涨幅样本。前八行业按证券身份轮询取 180 只，与东财有效报价或腾讯两榜合并，新浪名单末级兜底。共同 6.5 秒预算，逐股补价保留验证、超时和缺价诊断。已核验与参考仍以独立原价票判定。 | `src/main.js`、`src/screener.js`、`src/screenerFactors.js`、`src/market/screener{Boards,Sources}.js`、`test/screener.test.js` | 新增能力 `screenerTencentMembers`、`screenerChannelStats`，板块来源、PT 参数、候选通道、核验计数与报价诊断字段。SQLite、配置和黄金夹具不变。 | ⏳ 待迁至 Rust |

@@ -103,7 +103,8 @@ export class MarketIntelService {
     if (this.#pending.has(key)) return this.#pending.get(key);
     if (this.#pending.size >= 2 || this.now() - this.#last.get(key) < 30000)
       throw new AppError('刷新过于频繁，请稍后再试', { status:429,code:'news_cooldown' });
-    this.#last.set(key,this.now());
+    for (const [k,at] of this.#last) if (ctx.now - at >= 30000) this.#last.delete(k);
+    this.#last.set(key,ctx.now);
     const request = researchNews(ctx,category,scope).then(({items,reason}) => {
       ctx.signal.throwIfAborted();
       ctx.client.assertEpoch(ctx.epoch);
@@ -111,7 +112,7 @@ export class MarketIntelService {
       this.#failures.delete(scope);
     }).catch(error => {
       ctx.client.assertEpoch(ctx.epoch);
-      this.#failures.set(scope,ctx.signal.aborted ? 'timeout' :
+      this.#failures.set(scope,ctx.signal.aborted || error.code === 'hithink_timeout' ? 'timeout' :
         error.code === 'hithink_rate_limited' ? 'rate_limited' : 'sync_failed');
     }).then(() => this.news(category,scope)).finally(() => this.#pending.delete(key));
     this.#pending.set(key,request);

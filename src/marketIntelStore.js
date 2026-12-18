@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS market_news_items (
 CREATE INDEX IF NOT EXISTS market_news_time ON market_news_items(category,publishedAt DESC);
 CREATE TABLE IF NOT EXISTS news_sync_state (
  category TEXT, scope TEXT, lastSuccessAt INTEGER, status TEXT, missingReason TEXT,
- PRIMARY KEY(category,scope));`;
+ PRIMARY KEY(category,scope));
+CREATE TABLE IF NOT EXISTS ai_insights_cache (
+ fingerprint TEXT PRIMARY KEY, generatedAt INTEGER, payload TEXT NOT NULL);`;
 
 /** 研究数据独占文件和连接。任何锁冲突立即交给调用方降级，不等待主库或分钟库。 */
 export class MarketIntelStore {
@@ -50,6 +52,7 @@ export class MarketIntelStore {
       const floor = Date.parse(shiftDay(today,-29) + 'T00:00:00+08:00');
       this.db.prepare('DELETE FROM market_news_items WHERE publishedAt < ?').run(floor);
       this.db.prepare('DELETE FROM news_sync_state WHERE lastSuccessAt < ?').run(floor);
+      this.db.prepare('DELETE FROM ai_insights_cache WHERE generatedAt < ?').run(floor);
     });
   }
 
@@ -71,6 +74,17 @@ export class MarketIntelStore {
     return this.db.prepare('SELECT * FROM market_daily_pulse WHERE domain=? AND tradeDate<=? ORDER BY tradeDate DESC LIMIT 11')
       .all(domain,end).reverse().map(p => ({ ...p, finalized: !!p.finalized, sourceVerified: !!p.sourceVerified,
         breadthEstimated: !!p.breadthEstimated }));
+  }
+
+  /** 只按完整事实指纹读取，不能按时间最近取旧配置的摘要。 */
+  insight(fingerprint) {
+    const hit = this.db.prepare('SELECT payload FROM ai_insights_cache WHERE fingerprint=?').get(fingerprint);
+    return hit ? JSON.parse(hit.payload) : null;
+  }
+
+  saveInsight(fingerprint, result) {
+    this.db.prepare('INSERT OR REPLACE INTO ai_insights_cache VALUES (?,?,?)')
+      .run(fingerprint,result.generatedAt,JSON.stringify(result));
   }
 
   /** 收盘、日内与覆盖计数一起提交。部分回补仅更新实际提供的字段。 */

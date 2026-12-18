@@ -2,6 +2,7 @@ import { weightedTradeCost } from '../public/format.js';
 import { holdingSaleAvailability } from './positionRisk.js';
 import { ScreenerService } from './screener.js';
 import { MarketIntelService, intelWindow, intelUnavailable } from './marketIntelService.js';
+import { AiInsights } from './aiInsights.js';
 import { IntradayArchive } from './intradayArchive.js';
 import { intradayChart } from './intradayChart.js';
 import { intradayReplayQuery } from './intradayReplayService.js';
@@ -234,6 +235,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   };
   const dailyReview = runtime.dailyReview = new DailyReviewService({
+    getIntel:() => runtime.intel, getArchive:() => runtime.intraday,
     store,
     scanner,
     collector,
@@ -282,6 +284,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         });
       }
       store.syncMarketMode(nextMode, { persist: true });
+      runtime.insights?.invalidate();
       runtime.intraday?.invalidate();
       collector.setMarketMode?.({ marketMode: nextMode, gatewayClient: nextManager?.client ?? null, gatewayAvailable });
       if (nextManager) nextManager.mode = nextMode;
@@ -352,9 +355,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       busy:() => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || !!runtime.modeChange || !!runtime.closing
     });
     scanner.marketIntel = runtime.intel;
+    runtime.insights = new AiInsights(runtime.intel,screener,dailyReview.aiFetch);
   } catch { console.warn('市场研判库不可用，主扫描继续运行'); }
 
   const api = createApiRoutes({
+    insights:runtime.insights,
     intraday: runtime.intraday,
     store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
@@ -365,6 +370,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   });
 
+  const insightRoutes = new Map([['/api/ai/market-brief','market'],['/api/ai/notice-audit','notice'],
+    ['/api/ai/screener-comment','screener']]);
   let launchToken = randomBytes(32).toString('base64url');
   const session = randomBytes(32).toString('base64url');
   let origin = '';
@@ -393,6 +400,21 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       }
       if (!matchesToken(request.headers.authorization, `Bearer ${session}`)) throw sessionRequired();
 
+      const aiPurpose = insightRoutes.get(urlPath);
+      if (request.method === 'POST' && aiPurpose) {
+        requireConsoleOrigin(request,origin);
+        if (!runtime.insights) throw intelUnavailable();
+        const cancel = new AbortController();
+        response.once('close',() => cancel.abort());
+        const input = await readJsonObject(request);
+        try {
+          const result = await runtime.insights.run(aiPurpose,input,cancel.signal);
+          return sendJson(response,200,result);
+        } catch (error) {
+          if (error instanceof AppError) throw error;
+          throw intelUnavailable();
+        }
+      }
       if ((request.method === 'GET' && urlPath === '/api/market/intel') ||
           (request.method === 'POST' && urlPath === '/api/market/news/refresh')) {
         if (request.method === 'POST') requireConsoleOrigin(request,origin);
@@ -402,6 +424,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         try {
           const result = request.method === 'GET' ? runtime.intel.read(intelWindow(Number(windows[0] ?? 5)))
             : await runtime.intel.refresh(await readJsonObject(request));
+          if (request.method === 'GET') result.latestBrief = runtime.insights?.latest(result) ?? null;
           return sendJson(response,200,result);
         } catch (error) {
           if (error instanceof AppError) throw error;
@@ -484,10 +507,12 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         const params = new URL(request.url, origin).searchParams;
         const features = {
           marketIntel:runtime.intel?.status() ?? { ready:false,hithinkConfigured:false,capturing:false,lastError:'intel_unavailable' },
+          aiInsights:runtime.insights?.status() ?? { configured:false,ready:false,running:0,reason:'intel_unavailable' },
           intradayRetention: runtime.intraday?.retentionStatus(settings) ?? null,
           ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
           capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
             marketIntel:true, marketNewsRefresh:true,
+            aiMarketBrief:true, aiNoticeAudit:true, aiScreenerComment:true, reviewResearchSummary:true,
             intradayRetentionDays: Boolean(runtime.intraday),
             screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
             positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
@@ -615,6 +640,7 @@ function gatewayStartFailure(reason) {
 
 /** 停止接收请求并取消候选网关，排空任务后回收当前已接管的运行时。 */
 async function closeLocalRuntime(runtime) {
+  runtime.insights?.invalidate();
   runtime.studies?.close();
   const { server, requests, scanner, sandbox, store } = runtime;
   let forceClose;
@@ -661,7 +687,7 @@ async function retentionPreview(intraday, days) {
   throw new AppError('分钟归档预览不可用，请稍后重试', { status: 503, code: 'retention_unavailable' });
 }
 
-function createApiRoutes({ store, intraday, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
+function createApiRoutes({ store, intraday, insights, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy, identity) => createHmac('sha256', backtestBindingKey)
@@ -1273,6 +1299,8 @@ function createApiRoutes({ store, intraday, sandbox, collector, mail, notifier, 
       }
 
       store.saveSettings(patch);
+      if (['llm','hithink'].some(key => patch[key] && Object.entries(patch[key]).some(([k,v]) => current[key]?.[k] !== v)) ||
+          patch.holidays !== undefined && patch.holidays !== current.holidays) insights?.invalidate();
       if (patch.intradayRetentionConfirmed) void intraday?.maintainRetention();
       if (patch.alertOnIntradayT0 === false && current.alertOnIntradayT0 ||
           patch.alertOnWatchlistSignal === false && current.alertOnWatchlistSignal ||

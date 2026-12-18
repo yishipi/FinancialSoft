@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { setImmediate as yieldLoop } from 'node:timers/promises';
+import { recentDates } from './sectorTrend.js';
 import { AppError, decimal, integer, isBarDate, isTradableSymbol, normalizeTradableSymbol, requireTradableSymbol } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 import { resolveTradingCosts, stampDutyRateFor } from './tradingCosts.js';
@@ -58,7 +60,7 @@ function dailyWindows(store, sym, ctx, holidays) {
 }
 
 /** 即使命中缓存，也先检查独立日线证明、分钟指纹、价格口径及当时能取得的除权参考。 */
-function replayDay({ minutes, sym, ctx, options, windows }, date) {
+function replayDay({ minutes, sym, ctx, options, windows, readOnly = false }, date) {
   const key = sym.tencentCode;
   const day = minutes.readDay(sym, date, ctx);
   if (!day) return { skippedReason: '无分钟归档' };
@@ -95,7 +97,49 @@ function replayDay({ minutes, sym, ctx, options, windows }, date) {
   return minutes.cachedReplay(key, date, cacheKey, () => ({
     ...replayMinutes(inputs, bars), shares: config.shares, baseShares: config.baseShares,
     minuteVersion: meta.minuteVersion, skippedReason: '', lowBuySampleMissing: history.length < 25 || benchmark.length < 25
-  }));
+  }), { readOnly });
+}
+
+/** 只检查已有缓存对应的证券日。沿用逐日全部核验与参数指纹，缺失时绝不执行模拟。 */
+export async function frozenReplaySummary(archive, reviewDate, signal) {
+  const { store, minutes } = archive;
+  const settings = store.settings();
+  const holidays = archive.holidays(archive.now());
+  const dates = recentDates(reviewDate,60,holidays);
+  const holdings = store.listWatchlist().filter(item => item.positionStatus === 'holding');
+  const requestedDays = holdings.length * dates.length;
+  const skipReasons = {};
+  const skip = (reason,n = 1) => { if (n) skipReasons[reason] = (skipReasons[reason] ?? 0) + n; };
+  const pairs = [];
+  let replayedDays = 0, checked = 0;
+  for (const item of holdings) {
+    if (!isTradableSymbol(item)) { skip('受限标的',dates.length); continue; }
+    const sym = normalizeTradableSymbol(item.tencentCode);
+    const hits = minutes.db.prepare(`SELECT DISTINCT tradeDate FROM intraday_replay_cache
+      WHERE symbol=? AND tradeDate BETWEEN ? AND ?`).all(sym.tencentCode,dates[0],reviewDate)
+      .filter(row => dates.includes(row.tradeDate));
+    skip('无模拟缓存',dates.length-hits.length);
+    if (!hits.length) continue;
+    const ctx = archive.context(sym);
+    if (ctx.last !== reviewDate) return null;
+    const options = parameters({},sym,item,settings);
+    const windows = dailyWindows(store,sym,ctx,holidays);
+    for (const {tradeDate} of hits) {
+      if (++checked % 4 === 0) await yieldLoop();
+      signal?.throwIfAborted();
+      const replay = replayDay({ minutes,sym,ctx,options,windows,readOnly:true },tradeDate);
+      if (replay.skippedReason) { skip(replay.skippedReason); continue; }
+      replayedDays++;
+      pairs.push(...replay.pairs);
+    }
+  }
+  const { pairCount,winCount,winRatePct,limitLockedCount,unresolvedCount } = summarizeReplay(pairs);
+  const sampleSize = pairCount + limitLockedCount;
+  return { label:'近 60 个交易日历史模拟（非实际成交胜率）', through:reviewDate,policy:'core_t0',
+    targetSpreadPct:0.8,fees:{ ...resolveTradingCosts({},settings),stockStampDutyRate:stampDutyRateFor('stock'),
+      etfStampDutyRate:stampDutyRateFor('etf') },requestedDays,replayedDays,skipReasons,
+    coveragePct:requestedDays ? 100*replayedDays/requestedDays : null,
+    pairCount,winCount,limitLockedCount,unresolvedCount,sampleSize,winRatePct,smallSample:sampleSize<20 };
 }
 
 /** 本地只读回放。统计按交易日历取样，未归档日期也进入跳过原因，实盘事件始终独立读取。 */

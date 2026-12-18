@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ScreenerBoards } from './market/screenerBoards.js';
 import { AppError, busyError, decimal, integer } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
@@ -85,6 +85,17 @@ export class ScreenerService {
     return createHash('sha256').update(stamp).digest('base64url');
   }
 
+  /** 凭证只引用原查询的服务端缓存，强刷、淘汰、换域或报价过期均立即撤销。 */
+  verifiedResult(resultId) {
+    const entry = [...this.#cache.values()].find(row => row.result.resultId === resultId);
+    const ctx = this.#context();
+    if (!resultId || !entry || entry.until <= ctx.now || entry.result.screenerContextVersion !== this.contextVersion(ctx.stamp) ||
+        !entry.quotes.every(q => q.tradable ? eligibleQuote(q,ctx) : currentBoard(q,ctx))) {
+      throw busyError('筛选结果已失效，请重新筛选','screener_result_expired');
+    }
+    return entry.result;
+  }
+
   /** 仅在最后一个订阅者取消时终止上游请求，其他窗口仍可共享相同查询。 */
   async #subscribe(pending, signal) {
     pending.users++;
@@ -139,6 +150,7 @@ export class ScreenerService {
       if (until <= current.now) throw busyError('行情已过期，请重新筛选', 'screener_changed');
       result.validUntil = new Date(until).toISOString();
       if (!signal.aborted && !result.candidateBudgetExceeded && !result.pausedForScan && !(result.constituents && !result.items.length)) {
+        if (route === 'uptrend') result.resultId = randomUUID();
         if (this.#cache.size >= 40) this.#cache.delete(this.#cache.keys().next().value);
         this.#cache.set(key, { quotes, result, until });
       }
