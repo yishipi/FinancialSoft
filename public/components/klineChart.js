@@ -376,8 +376,16 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
         .filter(Number.isFinite).map(v => Math.abs(v - base)));
     }
     if (timeline) {
-      const anchor = chart.addSeries(LineSeries, { ...line, visible: false });
-      anchor.setData(Array.from({ length: 240 }, (_, i) => ({ time: stamp(data.date, i + (i < 120 ? 571 : 661)) })));
+      // 独立隐藏价格轴上的透明首尾锚点锁定全天 240 槽，避免无昨收时上午分时右偏至右半屏。
+      const anchor = chart.addSeries(LineSeries, {
+        priceScaleId: 'timeline-anchor', color: 'transparent',
+        priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+      });
+      anchor.priceScale().applyOptions({ visible: false });
+      anchor.setData(Array.from({ length: 240 }, (_, i) => {
+        const time = stamp(data.date, i + (i < 120 ? 571 : 661));
+        return i === 0 || i === 239 ? { time, value: 0 } : { time };
+      }));
     }
     if (symmetric) {
       const mirror = chart.addSeries(LineSeries, { ...line, priceScaleId: 'left', color: 'transparent',
@@ -395,7 +403,8 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       if (!b) { readout.textContent = '等待首根收柱'; return; }
       const label = daily ? b.time : timeLabel(b.time);
       if (b.missing) { readout.textContent = label + ' · 数据缺失'; return; }
-      const price = timeline ? `价 ${fmt(b.close)}` + (showAverage ? `  均 ${fmt(b.vwap)}` : '') :
+      const pct = symmetric && Number.isFinite(b.close) ? ` (${signed((b.close / base - 1) * 100)})` : '';
+      const price = timeline ? `价 ${fmt(b.close)}${pct}` + (showAverage ? `  均 ${fmt(b.vwap)}` : '') :
         `开 ${fmt(b.open)}  高 ${fmt(b.high)}  低 ${fmt(b.low)}  收 ${fmt(b.close)}`;
       readout.textContent = `${label}  ${price}  量 ${b.volumeLots?.toLocaleString('zh-CN') ?? '—'} 手` +
         (b.forming ? ' · 形成中' : b.missingMinutes ? ' · 缺 ' + b.missingMinutes + ' 分钟' : '') +
@@ -427,8 +436,23 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       last = rows.findLast(b => !b.missing);
       const points = rows.map(b => timeline ? b.close == null ? { time: b.time } : { time: b.time, value: b.close } :
         { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close });
-      const vols = rows.map(b => b.volumeLots == null ? { time: b.time } : {
-        time: b.time, value: b.volumeLots, color: b.close >= (b.open ?? base) ? '#d9302577' : '#15956777'
+      const openByMinute = timeline ? new Map((payload.bars ?? []).map(b => [b.minute, b.open])) : null;
+      let prevPrice = base > 0 ? base : null;
+      let volColor = '#94a3b877';
+      const vols = rows.map(b => {
+        if (b.volumeLots == null) return { time: b.time };
+        if (!timeline) {
+          return { time: b.time, value: b.volumeLots, color: b.close >= b.open ? '#d9302577' : '#15956777' };
+        }
+        if (b.close == null) return { time: b.time, value: b.volumeLots, color: '#94a3b877' };
+        const ref = prevPrice ?? openByMinute.get(b.minute) ?? null;
+        if (ref != null) {
+          if (b.close > ref) volColor = '#d9302577';
+          else if (b.close < ref) volColor = '#15956777';
+          else if (volColor === '#94a3b877' && base > 0) volColor = b.close >= base ? '#d9302577' : '#15956777';
+        }
+        prevPrice = b.close;
+        return { time: b.time, value: b.volumeLots, color: volColor };
       });
       const incremental = !daily && !timeline && previous.length && rows.length >= previous.length &&
         rows[previous.length - 1].time === previous.at(-1).time && previous.slice(0, -1).every((p, i) =>

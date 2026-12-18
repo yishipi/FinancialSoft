@@ -59,7 +59,7 @@ export function minuteContext(store, sym, now, holidays) {
   const quote = store.getLatestSnapshot(sym.secid);
   const levels = quote?.levels;
   const live = !levels?.dataPausedReason && isMarketQuoteCurrent({ ...levels, price: quote?.price }, now, holidays)
-    ? levels.intradayEvidence?.quote : null;
+    ? (levels.intradayEvidence?.quote ?? (levels.quotePrevClose > 0 ? { prevClose: levels.quotePrevClose } : null)) : null;
   const disputed = new Set(store.marketPriceConflicts(key, domain).map(row => row.date));
   const raw = history?.valid ? history.raw : [];
   const adjusted = new Map(history?.adjusted?.map(b => [b.date, b]));

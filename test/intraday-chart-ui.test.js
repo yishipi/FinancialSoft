@@ -775,3 +775,114 @@ test('Chrome 午休 11:31 自动收口补刷、有界 2 次退避后停刷，且
   assert.equal(requests.length, 6);
   assert.deepEqual(errors, []);
 });
+
+test('自选未持仓股 quotePrevClose 与腾讯 mkline 同日 qt[4] 可补齐盘中昨收并严守校验', async t => {
+  const { app, clock } = await fixture(t);
+  clock.now = at('11:30');
+  const get = await client(app);
+  // 模拟东财断连、新浪返回完整 120 根但无 preClose
+  app.intraday.sources.get = async url => ({
+    ok: () => true, dispose: async () => {},
+    text: async () => {
+      if (url.includes('trends2')) throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+      if (!url.includes('sina')) return '{}';
+      return 'var _x=(' + JSON.stringify(trends(day, 120).data.trends.map(row => {
+        const [d, o, c, h, l, v, a] = row.split(',');
+        return { day: d, open: +o, close: +c, high: +h, low: +l, volume: +v * 100, amount: +a };
+      })) + ');';
+    }
+  });
+  // 非持仓自选股快照只有 quotePrevClose（无 intradayEvidence）
+  const putSnap = (overrides = {}) => app.store.upsertLatestSnapshot({
+    targetKey: sym.secid, targetName: '中芯国际', targetKind: 'stock', capturedAt: new Date(clock.now).toISOString(),
+    id: 'flat-snap', price: 10, pctChange: 0, score: 50, action: 'watch', actionLabel: '观望', confidence: 60,
+    dimensions: [], reasons: [], risks: [], llmReview: null, emailed: false, emailStatus: '', shortTerm: null,
+    levels: { quoteObservedAt: clock.now, quoteDate: day, quotePrevClose: 9.85, quoteUnverified: false, ...overrides }
+  });
+  putSnap();
+  const ok = await (await get('code=688981')).json();
+  assert.equal(ok.source, 'sina');
+  assert.equal(ok.referenceReady, true);
+  assert.equal(ok.prevClose, 9.85);
+  // 未核验或已暂停快照不得放行 quotePrevClose
+  putSnap({ quoteUnverified: true });
+  assert.equal((await (await get('code=688981')).json()).prevClose, null);
+  putSnap({ dataPausedReason: '数据待核验' });
+  assert.equal((await (await get('code=688981')).json()).prevClose, null);
+
+  // 腾讯 mkline 仅在 qt[2] 代码匹配且 qt[30] 日期匹配时提取 qt[4] 昨收
+  const tSym = normalizeSymbol('601319');
+  const makeQq = (qt) => JSON.stringify({
+    code: 0,
+    data: {
+      sh601319: {
+        m1: [['202612180931', '6.95', '6.95', '6.96', '6.94', '100']],
+        qt: { sh601319: qt }
+      }
+    }
+  });
+  const qtOk = Array(35).fill('');
+  qtOk[1] = '中国人保'; qtOk[2] = '601319'; qtOk[4] = '6.96'; qtOk[30] = '20261218113000';
+  const parsedOk = parseMinuteDays('tencent', tSym, makeQq(qtOk), Date.parse('2026-12-18T11:30:00+08:00'), [], 1);
+  assert.equal(parsedOk.get('2026-12-18')?.prevClose, 6.96);
+  const qtWrongDate = [...qtOk]; qtWrongDate[30] = '20261217150000';
+  assert.equal(parseMinuteDays('tencent', tSym, makeQq(qtWrongDate), Date.parse('2026-12-18T11:30:00+08:00'), [], 1).get('2026-12-18')?.prevClose, null);
+  const qtWrongCode = [...qtOk]; qtWrongCode[2] = '600519';
+  assert.equal(parseMinuteDays('tencent', tSym, makeQq(qtWrongCode), Date.parse('2026-12-18T11:30:00+08:00'), [], 1).get('2026-12-18')?.prevClose, null);
+});
+
+test('Chrome 午盘无昨收分时仍固定左半屏 09:31-11:30 且下跌量柱显示绿色', chrome, async t => {
+  const { app, clock } = await fixture(t);
+  clock.now = at('12:10');
+  clock.count = 120;
+  // 东财断连退回新浪（无 prevClose），价格从 6.98 一路跌至 6.91
+  app.intraday.sources.get = async url => ({
+    ok: () => true, dispose: async () => {},
+    text: async () => {
+      if (url.includes('trends2')) throw Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+      if (!url.includes('sina')) return '{}';
+      const rows = SLOTS.slice(0, 120).map((m, i) => {
+        const hh = String(Math.floor(m / 60)).padStart(2, '0');
+        const mm = String(m % 60).padStart(2, '0');
+        const close = +(6.98 - i * 0.0006).toFixed(2);
+        return { day: `${day} ${hh}:${mm}:00`, open: +(close + 0.01).toFixed(2), high: +(close + 0.01).toFixed(2),
+          low: close, close, volume: 80000, amount: close * 80000 };
+      });
+      return 'var _x=(' + JSON.stringify(rows) + ');';
+    }
+  });
+  const { page, errors } = await openPage(t, app);
+  await page.goto(app.launchUrl);
+  await page.locator('[data-news-chart="sh688981"]').click();
+  const panel = page.locator('[data-market-panel]');
+  await panel.locator('.kline-readout').filter({ hasText: '11:30' }).waitFor();
+  await page.waitForFunction(() => window.__ticks.includes('15:00'));
+
+  const metrics = await page.evaluate(() => {
+    const canvases = [...document.querySelectorAll('[data-market-panel] canvas')];
+    const main = canvases.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+    const w = main.width, h = main.height;
+    const img = main.getContext('2d').getImageData(0, 0, w, h).data;
+    let minX = Infinity, maxX = -1, redVol = 0, greenVol = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const r = img[i], g = img[i + 1], b = img[i + 2], a = img[i + 3];
+        if (a > 100 && b > 200 && r < 110 && g > 100 && g < 160) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+        if (y > h * 0.85 && a > 100) {
+          if (r - g > 35 && r - b > 35) redVol++;
+          if (g - r > 25 && b - r > 15) greenVol++;
+        }
+      }
+    }
+    return { w, minPct: minX / w * 100, maxPct: maxX / w * 100, redVol, greenVol };
+  });
+  assert.ok(metrics.minPct < 10, `09:31 应从最左侧起步，实际 ${metrics.minPct.toFixed(1)}%`);
+  assert.ok(metrics.maxPct > 42 && metrics.maxPct < 56, `11:30 应停在中轴附近，实际 ${metrics.maxPct.toFixed(1)}%`);
+  assert.ok(metrics.greenVol > 0, `持续下跌分时量柱应出现绿色，实际 greenVol=${metrics.greenVol}`);
+  assert.equal(metrics.redVol, 0, `单边下跌不应出现红色量柱，实际 redVol=${metrics.redVol}`);
+  assert.deepEqual(errors, []);
+});

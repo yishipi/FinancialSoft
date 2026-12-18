@@ -36,12 +36,17 @@ function decodeRows(id, sym, body, width) {
   }
   if (code !== 0) return {};
   const node = data?.[sym.tencentCode];
-  return { rows: node?.['m' + width], name: node?.qt?.[sym.tencentCode]?.[1] };
+  const qt = Array.isArray(node?.qt?.[sym.tencentCode]) ? node.qt[sym.tencentCode] : null;
+  const rawDate = typeof qt?.[30] === 'string' ? qt[30].replace(/-/g, '') : '';
+  const preCloseDate = /^\d{8}/.test(rawDate)
+    ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : '';
+  const preClose = qt?.[2] === sym.code && preCloseDate ? toNum(qt[4]) : null;
+  return { rows: node?.['m' + width], name: qt?.[1], preClose, preCloseDate };
 }
 
 /** 单个坏日不影响相邻交易日。重复、越界、残缺字段整日退回下一源。 */
 export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
-  const { rows, preClose, name } = decodeRows(id, sym, body, width);
+  const { rows, preClose, preCloseDate, name } = decodeRows(id, sym, body, width);
   const result = new Map();
   if (!Array.isArray(rows)) return result;
   const clock = getShanghaiTime(now);
@@ -100,8 +105,9 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
       end.forming = true;
     }
     // 多日响应只有当前简称，不能替历史交易日证明名称。
+    const matchedPrevClose = preClose > 0 && (preCloseDate ? date === preCloseDate : date === latest) ? preClose : null;
     result.set(date, { source: id, bars, capturedAt: now, name: date === clock.dateStr && typeof name === 'string' ? name : '',
-      prevClose: date === latest && preClose > 0 ? preClose : null });
+      prevClose: matchedPrevClose });
   }
   return result;
 }
