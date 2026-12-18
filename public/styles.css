@@ -114,6 +114,9 @@ nav button[aria-current] { color: #fff; background: #263b74; font-weight: 620; }
 .connection { display: flex; align-items: center; gap: 8px; margin: 4px 0 0 2px; color: #b9c6de; font-size: 12px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #8e9eba; flex-shrink: 0; }
 .connection.online .dot { background: #34d399; }
+.connection.degraded .dot { background: #fbbf24; }
+.connection.idle .dot { background: #94a3b8; }
+.connection.offline .dot { background: #f87171; }
 .connection.scanning .dot { background: #60a5fa; animation: pulse-dot 1.2s ease-in-out infinite; }
 .scan-pulse { margin: 0 0 0 18px; color: #93a6c8; font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .offline-status { margin: 2px 0 0 2px; color: #fcd34d; font-size: 12px; }
@@ -644,6 +647,11 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 /* 持仓/自选 4 列视觉减噪与风险左色条 */
 .ledger-row { cursor: pointer; transition: background .12s ease; }
 .ledger-row:hover { background: var(--row-hover); }
+.ledger-row.row-flash { animation: row-flash-highlight 2.5s ease; }
+@keyframes row-flash-highlight {
+  0%, 35% { background: var(--accent-soft); }
+  100% { background: transparent; }
+}
 .compact-ledger tr.row-risk-hit td:first-child { box-shadow: inset 3px 0 0 var(--up); }
 .compact-ledger tr.row-risk-sell td:first-child { box-shadow: inset 3px 0 0 var(--down); }
 .compact-ledger tr.row-risk-warn td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
@@ -725,6 +733,34 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 .t0-panel .actions { flex-wrap:wrap; }
 .t0-panel button[hidden] { display:none; }
 
+/* 排障折叠区与抽屉内短线 8 因子网格（浅/深色自适应、零内联样式） */
+.troubleshoot-fold {
+  border: 1px dashed var(--border); border-radius: 9px;
+  background: var(--surface-alt); padding: 9px 13px;
+}
+.troubleshoot-fold summary {
+  cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.troubleshoot-fold[open] summary { color: var(--ink); }
+.troubleshoot-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+
+.drawer-fold summary {
+  cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-weight: 650; font-size: 13.5px; color: var(--ink); list-style: none;
+}
+.drawer-fold summary::-webkit-details-marker { display: none; }
+.drawer-fold summary::before { content: "▸"; display: inline-block; margin-right: 6px; color: var(--muted); transition: transform .15s ease; }
+.drawer-fold[open] summary::before { transform: rotate(90deg); }
+.drawer-fold summary > span:first-child { margin-right: auto; }
+.drawer-factors-body { margin-top: 10px; }
+.factor-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.factor-grid .algo-card { padding: 10px 12px; }
+.factor-grid .algo-card header h4 { margin: 0; font-size: 13px; color: var(--ink); }
+@media (max-width: 640px) {
+  .factor-grid { grid-template-columns: 1fr; }
+}
+
 /* 深色盯盘主题覆盖（保持零内联样式与对比度可读） */
 :root[data-theme="dark"] th,
 :root[data-theme="dark"] .screener th,
@@ -785,3 +821,8 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
 :root[data-theme="dark"] dialog::backdrop { background: #020617b3; }
 :root[data-theme="dark"] #screen-detail:not(:empty),
 :root[data-theme="dark"] #screen-results:not(:empty) { border-top-color: var(--border); }
+:root[data-theme="dark"] .troubleshoot-fold { background: var(--surface-alt); border-color: var(--border); }
+:root[data-theme="dark"] .factor-grid .algo-card header h4 { color: var(--ink); }
+@media (prefers-reduced-motion: reduce) {
+  .ledger-row.row-flash { animation: none; background: var(--accent-soft); }
+}

@@ -451,9 +451,9 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await details.locator('summary').click();
     };
     await testCollapsedCommission('#bt-form', 'bt-cost-fold');
-    await page.locator('[data-bt-tab="rotation"]').click();
+    await page.locator('[data-subview="rotation"]').click();
     await testCollapsedCommission('#rot-form', 'rot-cost-fold');
-    await page.locator('[data-bt-tab="single"]').click();
+    await page.locator('[data-subview="backtest"]').click();
     await page.locator('nav [data-view="dashboard"]').click();
 
     // 1. ⓘ 专业术语悬停说明（零 CSP 报错、内容准确）
@@ -552,7 +552,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
 
     const totalWatch = app.store.listWatchlist().filter(w => w.enabled).length;
     // 批量回测保留可核验的区间值，逐指标检查高亮和表尾统计。
-    await page.locator('#btn-open-matrix').click();
+    await page.locator('[data-subview="matrix"]').click();
     await page.getByRole('heading', { name: '回测矩阵', exact: true }).waitFor();
     assert.equal(await page.locator('nav [aria-current]').getAttribute('data-view'), 'backtest');
     assert.equal(await page.locator('[data-subview=matrix]').getAttribute('aria-pressed'), 'true');
@@ -656,10 +656,10 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
 
     // 旧单标请求继续更新匹配的矩阵行，详情保持用户后来选择的标的和策略。
     await page.locator('nav [data-view="backtest"]').click();
-    await page.locator('[data-bt-tab="factors"]').click();
+    await page.locator('[data-subview="rotation"]').click();
     await page.locator('[data-subview="matrix"]').click();
     await page.locator('[data-matrix-inspect-secid="1.600000"]').first().click();
-    assert.equal(await page.locator('[data-bt-tab="single"]').getAttribute('aria-selected'), 'true');
+    assert.equal(await page.locator('[data-subview="backtest"]').getAttribute('aria-pressed'), 'true');
     await page.getByText(/回测适配诊断 · 测试银行/).waitFor();
     const delayedRunStarted = Promise.withResolvers();
     const releaseDelayedRun = Promise.withResolvers();
@@ -742,6 +742,9 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await route.continue();
     }, { times: 1 });
     try {
+      if (!await page.locator('[data-detail-id="bt-troubleshoot"]').evaluate(el => el.open)) {
+        await page.locator('[data-detail-id="bt-troubleshoot"] summary').click();
+      }
       await page.locator('#btn-bt-rebuild').click();
       await rebuildStarted.promise;
       await page.locator('[data-subview="matrix"]').click();

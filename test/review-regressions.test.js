@@ -2413,7 +2413,13 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     }
     assert.deepEqual(errors, []);
     assert.equal(await page.locator('#bt-form [name=timeframe]').count(), 0);
+    assert.equal(await page.locator('#btn-st-scan').count(), 0);
+    assert.equal(await page.locator('.subtab-bar').count(), 0);
+    const troubleshoot = page.locator('[data-detail-id="bt-troubleshoot"]');
+    assert.equal(await troubleshoot.evaluate(el => el.open), false);
+    await troubleshoot.locator('summary').click();
     await page.getByRole('button', { name: '校验并重建本地日 K' }).waitFor();
+    await troubleshoot.locator('summary').click();
     await page.locator('#bt-form [name=code]').fill('600123');
     await page.locator('#bt-form [name=initialCapital]').fill('230000');
     await page.locator('#bt-form .cost-fold summary').click();
@@ -2428,19 +2434,21 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.locator('nav [data-view=watchlist]').click();
     await page.locator('nav [data-view=backtest]').click();
     for (const name of draftFields) assert.equal(await page.locator(`#bt-form [name=${name}]`).inputValue(), '');
-    await page.locator('[data-bt-tab=factors]').click();
+    await page.locator('nav [data-view=dashboard]').click();
+    const marketDetails = page.locator('[data-detail-id="market-analysis"]');
+    if (await marketDetails.count() && !await marketDetails.evaluate(el => el.open)) {
+      await marketDetails.locator('summary').click();
+    }
     await page.getByText(advice, { exact: true }).waitFor();
     const originalBuyThreshold = app.store.settings().buyThreshold;
     app.store.saveSettings({ buyThreshold: 72 });
     await page.getByText(advice, { exact: true }).waitFor({ state: 'detached', timeout: 12_000 });
-    await page.locator('nav [data-view=dashboard]').click();
     assert.equal(await page.getByText(advice, { exact: true }).count(), 0);
     assert.equal(await page.getByText('3300.31', { exact: true }).count(), 0);
     assert.equal(await page.getByText('90%', { exact: true }).count(), 0);
     assert.equal(await page.getByText('8000 亿', { exact: true }).count(), 0);
     app.store.saveSettings({ buyThreshold: originalBuyThreshold });
     await page.locator('nav [data-view=backtest]').click();
-    await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
     const defaultRun = page.waitForResponse(response => new URL(response.url()).pathname === '/api/backtest/run');
     await page.locator('#bt-form button[type=submit]').click();
@@ -2477,6 +2485,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await second.goto(app.issueLaunchUrl());
     await second.locator('nav [data-view=backtest]').click();
     await second.locator('#bt-form input[name=code]').fill('SH600000');
+    if (!await second.locator('[data-detail-id="bt-troubleshoot"]').evaluate(el => el.open)) {
+      await second.locator('[data-detail-id="bt-troubleshoot"] summary').click();
+    }
     await second.locator('#btn-bt-rebuild').click();
     await second.getByText(/已重建 600000 本地K线.*日 K 仍待核验，吊灯保护线继续暂停/).waitFor();
     await page.getByText(/请重新运行回测/).waitFor({ timeout: 12_000 });
@@ -2498,6 +2509,9 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await alternative.click();
     await page.locator(`[data-bt-strat="${otherStrategy}"]`).getByText('已设实盘').waitFor({ timeout: 12_000 });
     assert.equal(await page.locator('#bt-form input[name=initialCapital]').inputValue(), '125000');
+    if (!await page.locator('[data-detail-id="bt-troubleshoot"]').evaluate(el => el.open)) {
+      await page.locator('[data-detail-id="bt-troubleshoot"] summary').click();
+    }
     await page.locator('#btn-bt-rebuild').click();
     await page.getByText(/已重建 600000 本地K线/).waitFor();
     assert.equal(await page.locator('[data-bind-strat]').count(), 0);
@@ -2671,7 +2685,6 @@ test('Chrome 加载拆分视图，重建后的历史版本在任一窗口都不�
     await page.locator('[data-screen-tab=radar].active').waitFor();
     await page.locator('#btn-scan-radar').waitFor();
     await page.locator('nav [data-view=backtest]').click();
-    await page.locator('[data-bt-tab=single]').click();
     await page.locator('#bt-form input[name=code]').fill('SH600000');
     await page.route('**/api/backtest/run', async route => {
       const response = await route.fetch();

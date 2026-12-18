@@ -4,7 +4,7 @@ import { esc, fmtTime } from './format.js';
 import { renderDashboard } from './views/dashboard.js';
 import { currentWatchSignal, hasWatchIssue, watchSignalPauseReason } from './views/shared.js';
 import { renderPositions, renderWatchlist } from './views/watchlist.js';
-import { backtestBusy, invalidateAtrBacktest, readBacktestParams, renderBacktest, renderBacktestMatrix } from './views/backtest.js';
+import { backtestBusy, invalidateAtrBacktest, readBacktestParams, renderBacktest, renderBacktestMatrix, renderRotationBacktest } from './views/backtest.js';
 import { destroyActiveCharts } from './components/klineChart.js';
 import { renderSignals } from './views/signals.js';
 import { renderSandboxes } from './views/sandboxes.js';
@@ -62,7 +62,7 @@ const state = {
   signalFilter: 'trades',
   watchFilter: 'all',
   watchSort: 'default',
-  backtestTab: 'single',
+  flashWatchId: '',
   settingsDirty: false,
   settingsEditRevision: 0,
   dailyReviewDate: '',
@@ -118,7 +118,8 @@ let activeTipTarget = null;
 let pinnedTip = false;
 let backtestVersionSequence = 0;
 const pendingActions = new Map();
-const expandedDetails = new Set();
+const detailToggleState = new Map();
+let flashTimer;
 
 function hideFloatingTip() {
   activeTipTarget = null;
@@ -186,13 +187,24 @@ window.addEventListener('scroll', hideFloatingTip, true);
 window.addEventListener('resize', hideFloatingTip);
 
 function updateConnectionText(data) {
-  const sc = data.scanner;
+  const sc = data.scanner || {};
   const gwMode = data.marketGateway?.mode;
   const modeTag = gwMode === 'simple' ? ' · 极简直连' : gwMode === 'gateway' ? ' · 纯网关' : gwMode === 'hybrid' ? ' · 混合网关' : '';
-  connection.classList.toggle('scanning', Boolean(sc.scanning));
+  const hasErrors = Boolean(
+    sc.marketDataError || sc.marketDecisionError || sc.verificationRequired || sc.lastError ||
+    Object.keys(sc.targetDataErrors || {}).length > 0 ||
+    (data.dataEngine !== 'simple' && data.marketGateway?.circuitOpen)
+  );
+  const unscanned = !sc.scanning && !sc.lastScanAt;
+  connection.classList.remove('offline', 'degraded', 'idle', 'scanning');
+  connection.classList.add('online');
+  if (sc.scanning) connection.classList.add('scanning');
+  else if (hasErrors) connection.classList.add('degraded');
+  else if (unscanned) connection.classList.add('idle');
+  connection.dataset.healthState = sc.scanning ? 'scanning' : hasErrors ? 'degraded' : unscanned ? 'idle' : 'ok';
   connectionText.textContent = sc.scanning
     ? `正在扫描行情…${modeTag}`
-    : `${sc.enabled ? '自动扫描已开启' : '自动扫描已暂停'} · ${sc.session.label}${modeTag}`;
+    : `${sc.enabled ? '自动扫描已开启' : '自动扫描已暂停'} · ${hasErrors ? '部分行情异常' : unscanned ? '尚未扫描' : (sc.session?.label || '正常')}${modeTag}`;
   if (scanPulse) {
     scanPulse.hidden = false;
     scanPulse.textContent = sc.scanning
@@ -201,18 +213,19 @@ function updateConnectionText(data) {
   }
 }
 
-const isBacktestView = view => view === 'backtest' || view === 'matrix';
+const isBacktestView = view => view === 'backtest' || view === 'matrix' || view === 'rotation';
 
-/** 两个回测视图只在影响各自内容的状态变化时响应后台轮询。 */
+/** 三个回测视图只在影响各自内容的状态变化时响应后台轮询。 */
 function backtestHealthKey(data, view) {
   const watchlist = data?.watchlist?.map(item =>
     [item.secid, item.id, item.name, item.enabled, item.decisionRevision, item.preferredStrategy, item.benchmarkCode, item.positionStatus, item.stopStage]);
   if (view === 'matrix') return JSON.stringify([watchlist, state.backtestRunning, data?.settings?.tradingCosts]);
-  return JSON.stringify([data?.scanner.marketDataError, data?.scanner.marketDecisionError, data?.scanner.targetDataErrors,
-    data?.scanner.radarError, data?.currentMarketSignal?.capturedAt, data?.radar?.capturedAt, data?.radar?.rankedCount,
-    data?.latestSignals?.[state.shortTermTargetKey]?.capturedAt,
-    data?.latestSignals?.[state.shortTermTargetKey || data?.watchlist?.[0]?.secid]?.intradayT0,
-    watchlist, data?.settings?.tradingCosts]);
+  if (view === 'rotation') {
+    return JSON.stringify([data?.scanner?.marketDataError, data?.scanner?.radarError,
+      data?.radar?.capturedAt, data?.radar?.rankedCount, state.rotationRunning, data?.settings?.tradingCosts]);
+  }
+  return JSON.stringify([data?.scanner?.marketDataError, data?.scanner?.marketDecisionError, data?.scanner?.targetDataErrors,
+    watchlist, state.backtestRunning, data?.settings?.tradingCosts]);
 }
 
 const transport = createTransport();
@@ -309,7 +322,6 @@ function openBacktest(item, { autoRun = true } = {}) {
   if (!code) return;
   saveBacktestDraft();
   if (item.secid) state.shortTermTargetKey = item.secid;
-  state.backtestTab = 'single';
   state.backtestParams = { ...state.backtestParams, code };
   const blocked = backtestBusy(state) || state.offline;
   state.pendingAutoBacktest = Boolean(autoRun && !blocked);
@@ -319,6 +331,40 @@ function openBacktest(item, { autoRun = true } = {}) {
   } else {
     navigate('backtest');
   }
+}
+
+/** 重复添加已有标的（含持仓/待接回/跨窗并发 409）时平滑定位并短暂高亮。 */
+function locateWatchItem(item, fallbackStatus = '') {
+  if (!item) {
+    const loc = fallbackStatus === 'flat' ? '自选股' : '持仓管理';
+    notify(`该标的已在「${loc}」中`, true);
+    return;
+  }
+  const targetView = state.view === 'positions' && item.positionStatus !== 'flat' ? 'positions' : 'watchlist';
+  if (targetView === 'positions') {
+    state.positionsFilter = 'all';
+    state.positionsSearch = '';
+  } else {
+    state.watchFilter = 'all';
+    state.watchSearch = '';
+  }
+  clearTimeout(flashTimer);
+  state.flashWatchId = item.id;
+  flashTimer = setTimeout(() => {
+    if (state.flashWatchId === item.id) {
+      state.flashWatchId = '';
+      document.getElementById(`watch-row-${item.id}`)?.classList.remove('row-flash');
+    }
+  }, 2600);
+  if (state.view !== targetView) navigate(targetView);
+  else render();
+  requestAnimationFrame(() => {
+    document.getElementById(`watch-row-${item.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+  const statusText = item.positionStatus === 'holding' ? '持仓中'
+    : item.positionStatus === 'sold_watch' ? '已卖待接回' : '空仓观察';
+  const viewName = targetView === 'positions' ? '持仓管理' : '自选股';
+  notify(`${item.name} (${item.code}) 已在「${viewName}」中（当前${statusText}），已为你定位`);
 }
 
 let screenGeneration = 0;
@@ -345,11 +391,12 @@ const views = {
   watchlist: renderWatchlist,
   backtest: renderBacktest,
   matrix: renderBacktestMatrix,
+  rotation: renderRotationBacktest,
   signals: renderSignals,
   sandboxes: renderSandboxes,
   settings: renderSettings
 };
-const dialogs = createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction });
+const dialogs = createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction, locateWatchItem, refresh });
 const quickChart = document.getElementById('quick-chart');
 quickChart.onsubmit = event => {
   event.preventDefault();
@@ -434,7 +481,9 @@ function noteConnectionFailure(error) {
   ++backtestVersionSequence;
   state.offline = true;
   if (error.status === 401) state.sessionExpired = true;
-  connection.classList.remove('online', 'scanning');
+  connection.classList.remove('online', 'scanning', 'degraded', 'idle');
+  connection.classList.add('offline');
+  connection.dataset.healthState = 'offline';
   if (scanPulse) scanPulse.hidden = true;
   connectionText.textContent = state.sessionExpired ? '控制台授权已失效'
     : error.code === 'invalid_config_file' ? error.message : '未连接本机服务';
@@ -603,7 +652,10 @@ function render({ refreshSettings = false } = {}) {
   workspace.querySelectorAll('.table-scroll').forEach((table, index) => { table.scrollLeft = tableOffsets[index] ?? 0; });
   lastRenderedBacktestHealth = isBacktestView(state.view) ? backtestHealthKey(state.data, state.view) : null;
   workspace.querySelectorAll('details[data-detail-id]').forEach(details => {
-    details.open = expandedDetails.has(details.dataset.detailId);
+    const id = details.dataset.detailId;
+    const key = details.dataset.defaultOpen === 'true' ? `${id}:alert` : id;
+    if (detailToggleState.has(key)) details.open = detailToggleState.get(key);
+    else if (details.dataset.defaultOpen === 'true') details.open = true;
   });
   applyDynamicStyles();
   for (const action of pendingActions.values()) applyPendingControl(action);
@@ -665,7 +717,7 @@ async function runAction(operation, body, okMsg, { refreshAfter = true, button =
     return true;
   } catch (error) {
     if (error.status === 401) return false;
-    const location = error.existingStatus === 'flat' ? '自选观察' : '持仓管理';
+    const location = error.existingStatus === 'flat' ? '自选股' : '持仓管理';
     notify(error.code === 'watch_already_exists' ? '该标的已在「' + location + '」中' : error.message, true);
     if (error.code === 'watch_already_exists') await refresh(true, true);
     if (error.code === 'market_verification_required') await promptMarketVerification();
@@ -704,7 +756,7 @@ function strategyLabel(id) {
 
 // 二级入口仍经过 navigate，以保留草稿、离开确认和时效复验。
 const viewGroups = {
-  backtest: { backtest: '策略回测', matrix: '回测矩阵', signals: '买卖信号' },
+  backtest: { backtest: '单标回测', matrix: '批量矩阵', rotation: 'ETF 轮动回测', signals: '信号与胜率' },
   settings: { settings: '系统与通知', sandboxes: '行情通道与沙盒' }
 };
 
@@ -718,7 +770,7 @@ function renderSubnavigation() {
   const tabs = document.createElement('div');
   tabs.className = 'seg-group workspace-tabs';
   tabs.setAttribute('role', 'group');
-  tabs.setAttribute('aria-label', group === 'settings' ? '系统设置' : '回测与信号');
+  tabs.setAttribute('aria-label', group === 'settings' ? '系统设置' : '策略回测');
   for (const [view, label] of Object.entries(viewGroups[group])) {
     const button = document.createElement('button');
     button.type = 'button';
@@ -769,8 +821,8 @@ workspace.addEventListener('toggle', event => {
   const details = event.target;
   const id = details.dataset?.detailId;
   if (!id || !details.isConnected) return;
-  if (details.open) expandedDetails.add(id);
-  else expandedDetails.delete(id);
+  const key = details.dataset.defaultOpen === 'true' ? `${id}:alert` : id;
+  detailToggleState.set(key, details.open);
 }, true);
 
 editor.querySelector('.close').onclick = () => editor.close();
@@ -876,7 +928,9 @@ function startStatePolling() {
   } catch (error) {
     state.sessionExpired = true;
     state.offline = true;
-    connection.classList.remove('online', 'scanning');
+    connection.classList.remove('online', 'scanning', 'degraded', 'idle');
+  connection.classList.add('offline');
+  connection.dataset.healthState = 'offline';
   if (scanPulse) scanPulse.hidden = true;
     connectionText.textContent = '控制台未授权';
     workspace.setAttribute('aria-busy', 'false');

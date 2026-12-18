@@ -1,4 +1,4 @@
-import { esc, fmtPrice } from '../format.js';
+import { esc, fmtPct, fmtPrice } from '../format.js';
 
 /** 自选、看板和持仓弹窗只显示服务端已核验的吊灯保护价。 */
 export function renderChandelierRisk(item, signal, { offline = false } = {}) {
@@ -568,4 +568,111 @@ export function renderIntradayObservation(status) {
     <p>${esc(status.reason)}</p>${status.alignedWithWave ? '<span class="hint">与主策略同向</span>' : ''}
     ${r ? `<div class="hint">上方观察位 ${fmtPrice(r.sellSetup)} · 回落确认位 ${fmtPrice(r.sellReversal)}<br>
       下方观察位 ${fmtPrice(r.buySetup)} · 反抽确认位 ${fmtPrice(r.buyReversal)}</div>` : ''}</div>`;
+}
+
+/** 按完整证券身份（market+code / secid / tencentCode）定位已有自选或持仓标的；裸 6 位仅在唯一匹配时返回。 */
+export function matchExistingWatchItem(watchlist = [], rawCode = '') {
+  const raw = String(rawCode || '').trim().toLowerCase();
+  if (!raw || !watchlist?.length) return null;
+  const secidMatch = /^([01])\.(\d{6})$/.exec(raw);
+  if (secidMatch) {
+    const targetSecid = `${secidMatch[1]}.${secidMatch[2]}`;
+    return watchlist.find(w => String(w.secid || '').toLowerCase() === targetSecid) || null;
+  }
+  const prefixed = /^(sh|sz|bj)[.\s-]?(\d{6})$/.exec(raw) || /^(\d{6})\.(sh|sz|bj)$/.exec(raw);
+  if (prefixed) {
+    const market = /^(sh|sz|bj)$/.test(prefixed[1]) ? prefixed[1] : prefixed[2];
+    const code = /^(sh|sz|bj)$/.test(prefixed[1]) ? prefixed[2] : prefixed[1];
+    const tencent = `${market}${code}`;
+    return watchlist.find(w =>
+      String(w.tencentCode || `${w.market || ''}${w.code || ''}`).toLowerCase() === tencent
+    ) || null;
+  }
+  if (/^\d{6}$/.test(raw)) {
+    const matches = watchlist.filter(w => String(w.code || '') === raw);
+    return matches.length === 1 ? matches[0] : null;
+  }
+  return null;
+}
+
+export function rBreakerStateLabel(code) {
+  const map = {
+    breakout_buy: '突破买点',
+    breakout_sell: '破位卖点',
+    reversal_sell: '冲高反转卖',
+    reversal_buy: '探底反转买',
+    near_sell_setup: '观察卖区',
+    near_buy_setup: '观察买区',
+    range: '区间观察'
+  };
+  return map[code] || '--';
+}
+
+export function dualThrustStateLabel(code) {
+  const map = { break_up: '上破通道', break_down: '下破通道', inside: '通道内' };
+  return map[code] || '--';
+}
+
+/** 短线 8 项数学因子纯渲染器：仅在有效实时信号下渲染 8 张卡片，离线/暂停/无信号时清晰说明原因。 */
+export function renderShortTermFactors(sig, { pauseReason = '', offline = false, disabled = false } = {}) {
+  if (offline) return `<p class="hint">${esc(OFFLINE_QUOTE_REASON)}，短线数学因子暂不可用。</p>`;
+  if (disabled) return '<p class="hint">该标的已停用监控，短线数学因子暂不更新。</p>';
+  if (pauseReason) return `<p class="hint">实时判断已暂停（${esc(pauseReason)}），暂不展示短线数学因子。</p>`;
+  const st = sig?.shortTerm;
+  if (!st || !st.regime) return '<p class="hint">尚未采集到该标的的有效短线因子，完成扫盘核验后在此展示。</p>';
+  const alg = st.algorithms || {};
+  const probs = st.regime.probabilities || {};
+  return `
+    <div class="regime-box ${esc(st.regime.state)}">
+      短线自适应评分 <strong>${st.score}/100</strong> <span class="badge ${esc(st.action)}">${esc(st.actionLabel)}</span> ·
+      HMM：<strong>${esc(st.regime.label)}</strong>（涨 ${((probs.trend_up ?? 0) * 100).toFixed(0)}% / 震 ${((probs.range ?? 0) * 100).toFixed(0)}% / 跌 ${((probs.downtrend ?? 0) * 100).toFixed(0)}%）
+      ${st.regime.strategyAdvice ? `<div class="hint mt-4">${esc(st.regime.strategyAdvice)}</div>` : ''}
+    </div>
+    <div class="factor-grid mt-8">
+      <div class="algo-card">
+        <header><h4>RSRS 阻力支撑强度 ${infoTip('rsrs', 'RSRS 阻力支撑强度')}</h4><span class="badge ${alg.rsrs?.signal === 'bullish' ? 'buy' : alg.rsrs?.signal === 'bearish' ? 'sell' : 'hold'}">${alg.rsrs ? `右偏 ${alg.rsrs.rightSkewScore}` : '--'}</span></header>
+        <div class="algo-metric">${alg.rsrs ? `β = ${alg.rsrs.beta} · R² = ${alg.rsrs.r2}` : '数据不足'}</div>
+        <div class="algo-desc">${esc(alg.rsrs?.label || '需至少 23 根日K')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>R-Breaker 日内六价位 ${infoTip('rBreaker', 'R-Breaker 日内六价位')}</h4><span class="badge ${alg.rBreaker?.state?.includes('buy') ? 'buy' : alg.rBreaker?.state?.includes('sell') ? 'sell' : 'hold'}">${esc(rBreakerStateLabel(alg.rBreaker?.state))}</span></header>
+        ${alg.rBreaker ? `
+          <div class="rb-levels">
+            <span>突破买: <strong>${alg.rBreaker.bBreak}</strong></span><span>观察卖: <strong>${alg.rBreaker.sSetup}</strong></span>
+            <span>反转卖: <strong>${alg.rBreaker.sEnter}</strong></span><span>反转买: <strong>${alg.rBreaker.bEnter}</strong></span>
+            <span>观察买: <strong>${alg.rBreaker.bSetup}</strong></span><span>突破卖: <strong>${alg.rBreaker.sBreak}</strong></span>
+          </div>` : '<div class="algo-metric">--</div>'}
+        <div class="algo-desc">${esc(alg.rBreaker?.label || '等待行情数据')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>Dual Thrust 通道 ${infoTip('dualThrust', 'Dual Thrust 通道')}</h4><span class="badge ${alg.dualThrust?.state === 'break_up' ? 'buy' : alg.dualThrust?.state === 'break_down' ? 'sell' : 'hold'}">${esc(dualThrustStateLabel(alg.dualThrust?.state))}</span></header>
+        <div class="algo-metric">${alg.dualThrust ? `${alg.dualThrust.lower} ~ ${alg.dualThrust.upper}` : '--'}</div>
+        <div class="algo-desc">${esc(alg.dualThrust?.label || '前5个已收盘交易日的动态上下轨')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>隔夜 vs 日内拆分 (T+1) ${infoTip('overnight', '隔夜 vs 日内拆分')}</h4><span class="badge ${alg.overnight?.signal === 'weak_to_strong' || alg.overnight?.signal === 'oversold_rebound' ? 'buy' : alg.overnight?.signal === 'gap_fade_risk' || alg.overnight?.signal === 'short_reversal_sell' ? 'sell' : 'hold'}">${alg.overnight ? `5日 ${fmtPct(alg.overnight.ret5d)}` : '--'}</span></header>
+        <div class="algo-metric">${alg.overnight ? `隔夜 ${fmtPct(alg.overnight.rOvernight)} / 日内 ${fmtPct(alg.overnight.rIntraday)}` : '--'}</div>
+        <div class="algo-desc">${esc(alg.overnight?.label || '分析跳空缺口与日内承接')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>卡尔曼滤波趋势 (Kalman) ${infoTip('kalman', '卡尔曼滤波趋势')}</h4><span class="badge ${alg.kalman?.direction === 'up' ? 'buy' : alg.kalman?.direction === 'down' ? 'sell' : 'hold'}">${alg.kalman ? `${alg.kalman.velocityPct >= 0 ? '+' : ''}${alg.kalman.velocityPct}%/日` : '--'}</span></header>
+        <div class="algo-metric">${alg.kalman ? `滤波价 ${fmtPrice(alg.kalman.filteredPrice)}` : '--'}</div>
+        <div class="algo-desc">${esc(alg.kalman?.label || '对数空间常速度去噪斜率')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>DTW 历史相似形态 ${infoTip('dtw', 'DTW 历史相似形态')}</h4><span class="badge ${alg.dtw?.signal === 'bullish' ? 'buy' : alg.dtw?.signal === 'bearish' ? 'sell' : 'hold'}">${alg.dtw ? `3日胜率 ${alg.dtw.next3d.winRate}%` : '--'}</span></header>
+        <div class="algo-metric">${alg.dtw ? `1日 ${fmtPct(alg.dtw.next1d.avgReturn)} · 3日 ${fmtPct(alg.dtw.next3d.avgReturn)} · 5日 ${fmtPct(alg.dtw.next5d.avgReturn)}` : '样本不足'}</div>
+        <div class="algo-desc">${esc(alg.dtw?.label || '搜索历史最相似 K 线走势统计胜率')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>协整配对价差 (vs上证) ${infoTip('pairs', '协整配对价差')}</h4><span class="badge ${alg.pairs?.signal === 'undervalued_rebound' ? 'buy' : alg.pairs?.signal === 'overextended_fade' ? 'sell' : 'hold'}">${alg.pairs ? `Z = ${alg.pairs.zScore}` : '--'}</span></header>
+        <div class="algo-metric">${alg.pairs ? `β = ${alg.pairs.beta}${alg.pairs.halfLife ? ` · 半衰期 ${alg.pairs.halfLife}日` : ''}` : '--'}</div>
+        <div class="algo-desc">${esc(alg.pairs?.label || '对数价差 OLS 回归与 AR(1) 回归速度')}</div>
+      </div>
+      <div class="algo-card">
+        <header><h4>HMM 状态转移概率 ${infoTip('hmm', 'HMM 状态转移概率')}</h4><span class="badge busy">置信 ${st.regime.confidence}%</span></header>
+        <div class="algo-metric">${esc(st.regime.label)}</div>
+        <div class="algo-desc">拉升 ${((probs.trend_up ?? 0) * 100).toFixed(1)}% · 震荡 ${((probs.range ?? 0) * 100).toFixed(1)}% · 下跌 ${((probs.downtrend ?? 0) * 100).toFixed(1)}%</div>
+      </div>
+    </div>`;
 }

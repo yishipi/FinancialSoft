@@ -9,10 +9,10 @@ import {
 export function renderWatchlist(context) { renderLedger(context, false); }
 export function renderPositions(context) { renderLedger(context, true); }
 
-/** 共用账本、校验与操作，按仓位状态划分视图。 */
+/** 共用账本、校验与操作：自选股展示全池（含持仓与待接回），持仓管理专注仓位账本。 */
 function renderLedger({ workspace, navigate, state, render, openDetail, openWatchDialog, openPositionDialog, openBacktest, runAction, strategyLabel, promptMarketVerification }, positions) {
   const { watchlist: allItems, latestSignals, settings, enabledChannels, scanner, strategies } = state.data;
-  const watchlist = allItems.filter(item => (item.positionStatus !== 'flat') === positions);
+  const watchlist = positions ? allItems.filter(item => item.positionStatus !== 'flat') : allItems;
   const filterKey = positions ? 'positionsFilter' : 'watchFilter';
   const sortKey = positions ? 'positionsSort' : 'watchSort';
   const searchKey = positions ? 'positionsSearch' : 'watchSearch';
@@ -50,6 +50,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         return false;
       }
       if (filter === 'buy') return ['buy', 'strong_buy'].includes(row.sig?.action);
+      if (filter === 'flat') return row.item.positionStatus === 'flat';
       if (filter === 'holding') return row.item.positionStatus === 'holding';
       if (filter === 'sold_watch') return row.item.positionStatus === 'sold_watch';
       if (filter === 'issue') return row.hasIssue;
@@ -69,6 +70,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   };
 
   const issueCount = enriched.filter(r => r.hasIssue).length;
+  const flatCount = enriched.filter(r => r.item.positionStatus === 'flat').length;
   const holdingCount = enriched.filter(r => r.item.positionStatus === 'holding').length;
   const soldCount = enriched.filter(r => r.item.positionStatus === 'sold_watch').length;
 
@@ -93,10 +95,11 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                 : hasIssue ? 'row-risk-warn'
                 : item.positionStatus !== 'holding' && ['buy', 'strong_buy'].includes(sig?.action) ? 'row-risk-buy' : '';
               return `
-                <tr class="ledger-row ${rowTone}" data-row-detail="${esc(item.id)}">
+                <tr id="watch-row-${esc(item.id)}" class="ledger-row ${rowTone}${state.flashWatchId === item.id ? ' row-flash' : ''}" data-row-detail="${esc(item.id)}">
                   <td>
                     <div class="ledger-title-line">
                       <button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button>
+                      ${!positions ? renderPositionBadge(item) : ''}
                       ${state.data.capabilities?.coreIntradayT0 && item.intradayT0?.effectivePolicy === 'core_t0' ? '<span class="badge core-t0-badge">底仓T</span>' : ''}
                     </div>
                     ${state.data.capabilities?.coreIntradayT0 && !state.offline && !paused && item.intradayT0Leg?.inTargetZone === true
@@ -140,7 +143,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                     <div class="actions">
                       <button class="small" data-detail-watch="${esc(item.id)}">详情</button>
                       ${state.data.capabilities?.intradayCharts ? `<button class="small" data-chart-watch="${esc(item.id)}">看图</button>` : ''}
-                      <button class="small ${positions ? '' : 'primary'}" data-mark-buy="${esc(item.id)}">${buyLabel}</button>
+                      <button class="small ${item.positionStatus === 'holding' ? '' : 'primary'}" data-mark-buy="${esc(item.id)}">${buyLabel}</button>
                       <details class="action-menu" data-detail-id="more-${esc(item.id)}">
                         <summary class="small">更多 ▾</summary>
                         <div class="action-menu-pop">
@@ -149,7 +152,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                           <select class="inline-select" data-quick-strategy="${esc(item.id)}" aria-label="专属实盘策略">
                             ${strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>策略：${esc(strategyLabel(id))}</option>`).join('')}
                           </select>
-                          ${positions ? `<button class="small" data-mark-sell="${esc(item.id)}">${item.positionStatus === 'holding' ? '修正账本为已卖出' : '确认卖出基准'}</button>` : ''}
+                          ${item.positionStatus !== 'flat' ? `<button class="small" data-mark-sell="${esc(item.id)}">${item.positionStatus === 'holding' ? '修正账本为已卖出' : '确认卖出基准'}</button>` : ''}
                           ${item.positionStatus === 'holding' ? `<button class="small" data-correct-watch="${esc(item.id)}">修正账本</button>` : ''}
                           <button class="small" data-edit-watch="${esc(item.id)}">编辑</button>
                           ${item.positionStatus !== 'flat' ? `<button class="small" data-mark-flat="${esc(item.id)}">${item.positionStatus === 'sold_watch' ? '移回观察' : '清空仓位'}</button>` : ''}
@@ -170,8 +173,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   workspace.innerHTML = `
     <div class="page-heading">
       <div>
-        <h1>${positions ? '持仓管理' : '自选观察'}</h1>
-        <p>${positions ? '持仓按专属策略跟踪风险，已清仓标的在下方观察接回机会。' : '记录关注的股票和 ETF，成交后点击「我买了」登记持仓。'}</p>
+        <h1>${positions ? '持仓管理' : '自选股'}</h1>
+        <p>${positions ? '持仓按专属策略跟踪风险，已清仓标的在下方观察接回机会。' : '全部自选标的（自动包含持仓与待接回），输入已有代码将自动定位，点击行即可看图与体检。'}</p>
       </div>
       <div class="actions">
         <button class="primary" id="btn-add-watch">${positions ? '登记持仓' : '+ 添加标的'}</button>
@@ -179,7 +182,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
       </div>
     </div>
 
-    ${portfolio.holdingCount > 0 ? `
+    ${positions && portfolio.holdingCount > 0 ? `
       <dl class="stats">
         <div class="stat">
           <dt>${portfolio.valuedCount < portfolio.holdingCount ? '已估值市值' : '持仓总市值'}</dt>
@@ -206,10 +209,15 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
     <div class="filter-bar">
       <div class="seg-group" role="group" aria-label="自选筛选">
         ${[
-          ['all', `${positions ? '全部' : '全部观察'} (${watchlist.length})`],
+          ['all', `全部 (${watchlist.length})`],
           ...(positions ? [
             ['holding', `持仓中 (${holdingCount})`],
-            ['sold_watch', `待接回 (${soldCount})`]] : [['buy', '触发买点']]),
+            ['sold_watch', `待接回 (${soldCount})`]]
+            : [
+            ['flat', `仅观察 (${flatCount})`],
+            ['holding', `持仓中 (${holdingCount})`],
+            ['sold_watch', `待接回 (${soldCount})`],
+            ['buy', '触发买点']]),
           ['issue', `异常/待处理 (${issueCount})`]
         ].map(([k, label]) => `<button type="button" class="seg-btn ${filter === k ? 'active' : ''}" data-watch-filter="${k}">${label}</button>`).join('')}
       </div>
@@ -231,6 +239,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
 
   const renderTablesMarkup = raw => {
     const rows = buildVisible(raw);
+    if (!positions) return table(rows);
     const sold = rows.filter(r => r.item.positionStatus === 'sold_watch');
     return `${filter === 'sold_watch' ? (sold.length ? '' : '<p class="empty">暂无待接回标的。</p>') : table(rows.filter(r => r.item.positionStatus !== 'sold_watch'))}
       ${sold.length ? `<details class="section section-body" ${filter === 'sold_watch' ? 'open' : 'data-detail-id="sold-positions"'}>

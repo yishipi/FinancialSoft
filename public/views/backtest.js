@@ -1,7 +1,6 @@
-import { renderIntradayObservation } from './shared.js';
 import { esc, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import { destroyActiveCharts, mountBacktestKlineChart, mountEquityCompareChart } from '../components/klineChart.js';
-import { currentWatchSignal, infoTip, OFFLINE_QUOTE_REASON, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
+import { infoTip, matchExistingWatchItem, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
 
 let chartBackfillSequence = 0;
 
@@ -319,28 +318,17 @@ function renderMatrixAverages({ retSum, alphaSum, oosSum, averageCount }) {
     <div class="hint">均超额 <span class="${pctClass(avgAlpha)}">${fmtPct(avgAlpha)}</span> · 样外 <span class="${pctClass(avgOos)}">${fmtPct(avgOos)}</span></div>`;
 }
 
-/** 渲染策略诊断、回测表单、自选×全算法对比矩阵和行情重建入口。 */
-export function renderBacktest({ workspace, state, api, notify, render, refresh, runAction, strategyLabel, promptMarketVerification, navigate, saveBacktestDraft }) {
+/** 单标深度回测工作台（单层扁平布局，移除重复扫盘按钮并将日 K 重建收起至排障折叠区）。 */
+export function renderBacktest({ workspace, state, api, notify, render, refresh, runAction, strategyLabel, promptMarketVerification, saveBacktestDraft }) {
   const { watchlist, latestSignals, scanner } = state.data;
-  const mSig = state.offline ? null : state.data.currentMarketSignal;
-  const radar = state.offline ? null : state.data.radar;
-  const mSt = mSig?.shortTerm || null;
-
   const activeItem = watchlist.find(w => w.secid === state.shortTermTargetKey) || watchlist[0] || null;
   state.shortTermTargetKey = activeItem?.secid ?? '';
-  const pauseReason = activeItem && !activeItem.enabled ? '标的已停用'
-    : state.offline ? OFFLINE_QUOTE_REASON : scanner.marketDataError || scanner.targetDataErrors?.[activeItem?.secid];
-  const activeSig = !pauseReason && activeItem ? currentWatchSignal(activeItem, latestSignals[activeItem.secid]) : null;
-  const st = activeSig?.shortTerm || null;
-  const alg = st?.algorithms || {};
 
   if (state.backtestParams.code == null && activeItem) {
     state.backtestParams.code = `${activeItem.market}${activeItem.code}`;
   }
   const bp = state.backtestParams;
-  const rp = state.rotationParams || { days: state.rotationDays || 300, initialCapital: '', commissionWan: '', minCommission: '', slippagePct: '' };
   const dailyCount = DAILY_STRATEGY_IDS.length;
-  const activeTab = ['single', 'rotation', 'factors'].includes(state.backtestTab) ? state.backtestTab : 'single';
   const defaultWan = +((state.data.settings?.tradingCosts?.commissionRate ?? 0.00025) * 10000).toFixed(4);
   const defaultMin = state.data.settings?.tradingCosts?.minCommission ?? 5;
   const defaultSlip = +((state.data.settings?.tradingCosts?.slippageRate ?? 0.001) * 100).toFixed(4);
@@ -354,117 +342,23 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
     (!bt.watchId || btWatchItem?.id === bt.watchId && btWatchItem.enabled);
   const batch = state.batchBacktest;
 
+  const targetItem = matchExistingWatchItem(watchlist, bp.code) || btWatchItem || null;
+  const targetPause = targetItem
+    ? (scanner.targetDataErrors?.[targetItem.secid] || latestSignals?.[targetItem.secid]?.levels?.dataPausedReason || '')
+    : '';
+  const hasRebuildAlert = Boolean(targetItem && (
+    targetItem.valuationBasisPending || targetItem.stopStage === 'needs_review' || targetItem.peakNeedsReview ||
+    /日\s*K|除权|断点|争议|双源|定稿/.test(targetPause)
+  ));
+
   workspace.innerHTML = `
     <div class="page-heading">
       <div>
-        <h1>短线数学算法与本地历史回测</h1>
-        <p>按工作流拆分单标的回测、18 只 ETF 轮动与实时短线因子；鼠标移到 <strong>i</strong> 上可查看术语通俗解释。</p>
-      </div>
-      <div class="actions">
-        <button class="secondary" id="btn-open-matrix">打开回测矩阵</button>
-        <button class="primary" id="btn-st-scan">立即刷新实时因子</button>
+        <h1>单标回测</h1>
+        <p>横向对比 ${dailyCount} 套日 K 策略并按样本内最优绑定实盘；短线 8 项数学因子已迁入各标的详情抽屉。</p>
       </div>
     </div>
 
-    <div class="subtab-bar" role="tablist" aria-label="回测工作区子标签">
-      <button type="button" class="subtab-btn ${activeTab === 'single' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'single'}" data-bt-tab="single">单标的深度回测</button>
-      <button type="button" class="subtab-btn ${activeTab === 'rotation' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'rotation'}" data-bt-tab="rotation">18 ETF 轮动（雷达 + 回测）</button>
-      <button type="button" class="subtab-btn ${activeTab === 'factors' ? 'active' : ''}" role="tab" aria-selected="${activeTab === 'factors'}" data-bt-tab="factors">实时短线因子</button>
-    </div>
-
-    ${activeTab === 'factors' ? `
-    ${mSt ? `
-      <section class="section">
-        <div class="section-header">
-          <h2>当前大盘 HMM 状态与短线策略指引 ${infoTip('hmm', 'HMM 市场状态')}</h2>
-          <span class="badge ${mSt.regime.state === 'trend_up' ? 'buy' : mSt.regime.state === 'downtrend' ? 'sell' : 'warn'}">${esc(mSt.regime.label)} · 置信 ${mSt.regime.confidence}%</span>
-        </div>
-        <div class="section-body">
-          <div class="regime-box ${esc(mSt.regime.state)}">${esc(mSt.advice)}</div>
-        </div>
-      </section>` : ''}
-
-    <section class="section">
-      <div class="section-header">
-        <div>
-          <h2>个股 / ETF 短线数学模型全景</h2>
-          <p>按 HMM 状态 ${infoTip('hmm', 'HMM 市场状态')} 自动调整权重，输出实时短线评分与日内做T提示</p>
-        </div>
-        <div class="actions">
-          <select id="st-target-select">
-            ${watchlist.map(w => `<option value="${esc(w.secid)}" ${w.secid === activeItem?.secid ? 'selected' : ''}>${esc(w.name)} (${esc(w.code)})</option>`).join('')}
-          </select>
-        </div>
-      </div>
-      <div class="section-body">
-        ${pauseReason ? `<div class="hint">实时判断已暂停。${esc(pauseReason)}</div>` : ''}
-        ${st ? `
-          <div class="regime-box ${esc(st.regime.state)}">
-            <strong>${esc(activeSig.targetName)}</strong> · 现价 <strong>${fmtPrice(activeSig.price)}</strong> (${fmtPct(activeSig.pctChange)}) ·
-            短线自适应评分 <strong>${st.score}/100</strong> <span class="badge ${st.action}">${esc(st.actionLabel)}</span> ·
-            HMM 状态：<strong>${esc(st.regime.label)}</strong>（涨 ${(st.regime.probabilities.trend_up * 100).toFixed(0)}% / 震 ${(st.regime.probabilities.range * 100).toFixed(0)}% / 跌 ${(st.regime.probabilities.downtrend * 100).toFixed(0)}%）
-            ${renderIntradayObservation(activeSig?.intradayT0)}
-            <div class="hint mt-4">${esc(st.regime.strategyAdvice)}</div>
-          </div>
-
-          <div class="algo-grid mt-12">
-            <div class="algo-card">
-              <header><h3>RSRS 阻力支撑强度 ${infoTip('rsrs', 'RSRS 阻力支撑强度')}</h3><span class="badge ${alg.rsrs?.signal === 'bullish' ? 'buy' : alg.rsrs?.signal === 'bearish' ? 'sell' : 'hold'}">${alg.rsrs ? `右偏 ${alg.rsrs.rightSkewScore}` : '--'}</span></header>
-              <div class="algo-metric">${alg.rsrs ? `β = ${alg.rsrs.beta} · R² = ${alg.rsrs.r2}` : '数据不足'}</div>
-              <div class="algo-desc">${esc(alg.rsrs?.label || '需至少 23 根日K')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>R-Breaker 日内六价位 ${infoTip('rBreaker', 'R-Breaker 日内六价位')}</h3><span class="badge ${alg.rBreaker?.state?.includes('buy') ? 'buy' : alg.rBreaker?.state?.includes('sell') ? 'sell' : 'hold'}">${esc(rBreakerStateLabel(alg.rBreaker?.state))}</span></header>
-              ${alg.rBreaker ? `
-                <div class="rb-levels">
-                  <span>突破买: <strong>${alg.rBreaker.bBreak}</strong></span><span>观察卖: <strong>${alg.rBreaker.sSetup}</strong></span>
-                  <span>反转卖: <strong>${alg.rBreaker.sEnter}</strong></span><span>反转买: <strong>${alg.rBreaker.bEnter}</strong></span>
-                  <span>观察买: <strong>${alg.rBreaker.bSetup}</strong></span><span>突破卖: <strong>${alg.rBreaker.sBreak}</strong></span>
-                </div>` : '<div class="algo-metric">--</div>'}
-              <div class="algo-desc">${esc(alg.rBreaker?.label || '等待行情数据')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>Dual Thrust 通道 ${infoTip('dualThrust', 'Dual Thrust 通道')}</h3><span class="badge ${alg.dualThrust?.state === 'break_up' ? 'buy' : alg.dualThrust?.state === 'break_down' ? 'sell' : 'hold'}">${esc(dualThrustStateLabel(alg.dualThrust?.state))}</span></header>
-              <div class="algo-metric">${alg.dualThrust ? `${alg.dualThrust.lower} ~ ${alg.dualThrust.upper}` : '--'}</div>
-              <div class="algo-desc">${esc(alg.dualThrust?.label || '前5个已收盘交易日的动态上下轨')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>隔夜 vs 日内拆分 (T+1) ${infoTip('overnight', '隔夜 vs 日内拆分')}</h3><span class="badge ${alg.overnight?.signal === 'weak_to_strong' || alg.overnight?.signal === 'oversold_rebound' ? 'buy' : alg.overnight?.signal === 'gap_fade_risk' || alg.overnight?.signal === 'short_reversal_sell' ? 'sell' : 'hold'}">${alg.overnight ? `5日 ${fmtPct(alg.overnight.ret5d)}` : '--'}</span></header>
-              <div class="algo-metric">${alg.overnight ? `隔夜 ${fmtPct(alg.overnight.rOvernight)} / 日内 ${fmtPct(alg.overnight.rIntraday)}` : '--'}</div>
-              <div class="algo-desc">${esc(alg.overnight?.label || '分析跳空缺口与日内承接')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>卡尔曼滤波趋势 (Kalman) ${infoTip('kalman', '卡尔曼滤波趋势')}</h3><span class="badge ${alg.kalman?.direction === 'up' ? 'buy' : alg.kalman?.direction === 'down' ? 'sell' : 'hold'}">${alg.kalman ? `${alg.kalman.velocityPct >= 0 ? '+' : ''}${alg.kalman.velocityPct}%/日` : '--'}</span></header>
-              <div class="algo-metric">${alg.kalman ? `滤波价 ${fmtPrice(alg.kalman.filteredPrice)}` : '--'}</div>
-              <div class="algo-desc">${esc(alg.kalman?.label || '对数空间常速度去噪斜率')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>DTW 历史相似形态 ${infoTip('dtw', 'DTW 历史相似形态')}</h3><span class="badge ${alg.dtw?.signal === 'bullish' ? 'buy' : alg.dtw?.signal === 'bearish' ? 'sell' : 'hold'}">${alg.dtw ? `3日胜率 ${alg.dtw.next3d.winRate}%` : '--'}</span></header>
-              <div class="algo-metric">${alg.dtw ? `1日 ${fmtPct(alg.dtw.next1d.avgReturn)} · 3日 ${fmtPct(alg.dtw.next3d.avgReturn)} · 5日 ${fmtPct(alg.dtw.next5d.avgReturn)}` : '样本不足'}</div>
-              <div class="algo-desc">${esc(alg.dtw?.label || '搜索历史最相似 K 线走势统计胜率')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>协整配对价差 (vs上证) ${infoTip('pairs', '协整配对价差')}</h3><span class="badge ${alg.pairs?.signal === 'undervalued_rebound' ? 'buy' : alg.pairs?.signal === 'overextended_fade' ? 'sell' : 'hold'}">${alg.pairs ? `Z = ${alg.pairs.zScore}` : '--'}</span></header>
-              <div class="algo-metric">${alg.pairs ? `β = ${alg.pairs.beta}${alg.pairs.halfLife ? ` · 半衰期 ${alg.pairs.halfLife}日` : ''}` : '--'}</div>
-              <div class="algo-desc">${esc(alg.pairs?.label || '对数价差 OLS 回归与 AR(1) 回归速度')}</div>
-            </div>
-
-            <div class="algo-card">
-              <header><h3>HMM 状态转移概率 ${infoTip('hmm', 'HMM 状态转移概率')}</h3><span class="badge busy">置信 ${st.regime.confidence}%</span></header>
-              <div class="algo-metric">${esc(st.regime.label)}</div>
-              <div class="algo-desc">拉升 ${(st.regime.probabilities.trend_up * 100).toFixed(1)}% · 震荡 ${(st.regime.probabilities.range * 100).toFixed(1)}% · 下跌 ${(st.regime.probabilities.downtrend * 100).toFixed(1)}%</div>
-            </div>
-          </div>` : '<div class="empty">尚未采集该标的的实时短线因子，请先点击右上角「立即刷新实时因子」。</div>'}
-      </div>
-    </section>` : ''}
-
-    ${activeTab === 'single' ? `
     <section class="section" id="bt-detail-anchor">
       <div class="section-header">
         <div>
@@ -511,7 +405,6 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
             <input name="initialCapital" type="number" min="10000" max="100000000" step="any" value="${esc(bp.initialCapital)}" placeholder="默认 100000">
           </label>
           <button type="submit" class="primary" ${backtestBusy(state) ? 'disabled' : ''}>${state.backtestRunning ? '回测计算中…' : `对比 ${dailyCount} 套日K策略`}</button>
-          <button type="button" id="btn-bt-rebuild" ${backtestBusy(state) ? 'disabled' : ''}>校验并重建本地日 K</button>
           <details class="cost-fold" data-detail-id="bt-cost-fold">
             <summary>高级交易费用参数（默认继承设置：佣金万${defaultWan} · 最低 ¥${defaultMin}${defaultMin === 0 ? ' 免五' : ''} · 滑点 ${defaultSlip}%）</summary>
             <div class="cost-fold-grid">
@@ -527,6 +420,15 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
             </div>
           </details>
         </form>
+        <details class="troubleshoot-fold mt-12" data-detail-id="bt-troubleshoot" data-default-open="${hasRebuildAlert ? 'true' : 'false'}" ${hasRebuildAlert ? 'open' : ''}>
+          <summary>数据异常排障（日线缺段或除权争议时使用）${hasRebuildAlert ? ' <span class="badge warn">当前标的待核验</span>' : ''}</summary>
+          <div class="troubleshoot-body">
+            <p class="hint">仅当本地日 K 缺失、除权断点冲突或吊灯保护线暂停时使用，平时无需点击。点击后将按当前输入代码重新执行多源双证拉取与校验。</p>
+            <div class="actions mt-8">
+              <button type="button" class="small" id="btn-bt-rebuild" ${backtestBusy(state) ? 'disabled' : ''}>校验并重建本地日 K</button>
+            </div>
+          </div>
+        </details>
 
         ${bt ? `
           <div class="bt-diagnosis mt-12">
@@ -645,101 +547,8 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
             </div>` : ''}
         ` : `<div class="empty mt-8">点击上方任意自选标的/ETF，或输入任意 A 股/ETF 代码后点击「对比 ${dailyCount} 套日K策略」，即可横向对比全部 ${dailyCount} 套策略，并一键绑定最优策略到实盘。</div>`}
       </div>
-    </section>` : ''}
-
-    ${activeTab === 'rotation' ? `
-    ${state.data.marketGateway?.mode === 'native' ? renderRadarTable(radar) : ''}
-
-    <section class="section" id="bt-rotation-section">
-      <div class="section-header">
-        <div>
-          <h2>18 只 ETF 极简轮动历史回测（Top 1 · 5 日调仓）${infoTip('etfRotation', '18 只 ETF 极简轮动')}</h2>
-          <p>独立参数区（不依赖单标的代码）：20日平滑动量（斜率×R²）选 Top 1，弱市清仓转现金，对比沪深300与零前视等权基准</p>
-        </div>
-      </div>
-      <div class="section-body">
-        <form id="rot-form" class="bt-bar mb-8" novalidate>
-          <label>回测周期
-            <select id="rot-days-select" name="days" aria-label="轮动回测周期">
-              ${[180, 300, 500].map(d => `<option value="${d}" ${(rp.days || state.rotationDays || 300) === d ? 'selected' : ''}>近 ${d} 交易日</option>`).join('')}
-            </select>
-          </label>
-          <label>初始资金（元）
-            <input name="initialCapital" type="number" min="10000" max="100000000" step="any" value="${esc(rp.initialCapital)}" placeholder="默认 100000">
-          </label>
-          <button type="submit" class="primary" id="btn-run-rotation" ${backtestBusy(state) || state.offline ? 'disabled' : ''}>${state.rotationRunning ? '轮动回测中…' : '运行 18 只 ETF 轮动回测'}</button>
-          <details class="cost-fold" data-detail-id="rot-cost-fold">
-            <summary>轮动交易费用参数（默认继承设置：佣金万${defaultWan} · 最低 ¥${defaultMin}${defaultMin === 0 ? ' 免五' : ''} · 滑点 ${defaultSlip}%）</summary>
-            <div class="cost-fold-grid">
-              <label>单边佣金（万分之）
-                <input name="commissionWan" type="number" min="0" max="100" step="any" value="${esc(rp.commissionWan)}" placeholder="默认 ${defaultWan}">
-              </label>
-              <label>最低佣金（元，0=免五）
-                <input name="minCommission" type="number" min="0" max="50" step="any" value="${esc(rp.minCommission ?? '')}" placeholder="默认 ${defaultMin}">
-              </label>
-              <label>单边滑点（%）
-                <input name="slippagePct" type="number" min="0" max="3" step="any" value="${esc(rp.slippagePct)}" placeholder="默认 ${defaultSlip}">
-              </label>
-            </div>
-          </details>
-        </form>
-        ${state.rotationResult ? (() => {
-          const rot = state.rotationResult;
-          const m = rot.metrics;
-          const b = rot.benchmarks;
-          const cov = rot.coverage;
-          return `
-            <div class="bt-diagnosis">
-              <strong>轮动回测区间：${esc(rot.period.startDate)} ~ ${esc(rot.period.endDate)}</strong>（共 ${rot.period.tradingDays} 交易日 · 样本外起点 ${esc(rot.period.inSampleEnd)} · 可用 ETF ${cov.usableEtfCount}/${cov.poolSize} · 佣金万${+(rot.costs.commissionRate * 10000).toFixed(4)} / 最低 ¥${rot.costs.minCommission}）
-              ${rot.currentSuggestion?.reason ? '<div class="hint mt-4">末日决定 · ' + esc(rot.currentSuggestion.reason) + '</div>' : ''}
-              ${rot.terminatedReason ? `<div class="hint mt-4">提示：持仓 ${esc(rot.brokenCode)} 于 ${esc(rot.terminatedAt)} 发生未核验价格断层，正式净值与绩效已严格截止到 ${esc(rot.lastVerifiedDate)}。</div>` : ''}
-              <div class="hint mt-4">空仓天数占比 ${m.cashDaysPct}% · 调仓次数 ${m.switchCount} 次 · 停牌/缺柱估值 ${cov.staleValuationDays} 天 · 选优暂停 ${cov.selectionPausedDays} 天 · 等权基准纳入 ${b.equalWeightIncludedCount} 只</div>
-            </div>
-            <dl class="stats mt-12">
-              <div class="stat"><dt>轮动总收益</dt><dd class=" ${pctClass(m.totalReturnPct)}">${fmtPct(m.totalReturnPct)}</dd><small>样本外 ${fmtPct(m.oosReturnPct)}</small></div>
-              <div class="stat"><dt>沪深300基准</dt><dd class=" ${b.hs300ReturnPct == null ? '' : pctClass(b.hs300ReturnPct)}">${b.hs300ReturnPct == null ? '--' : fmtPct(b.hs300ReturnPct)}</dd><small>超额 ${b.hs300ExcessReturnPct == null ? '--' : fmtPct(b.hs300ExcessReturnPct)}</small></div>
-              <div class="stat"><dt>18只等权基准</dt><dd class=" ${b.equalWeightReturnPct == null ? '' : pctClass(b.equalWeightReturnPct)}">${b.equalWeightReturnPct == null ? '--' : fmtPct(b.equalWeightReturnPct)}</dd><small>超额 ${b.equalWeightExcessReturnPct == null ? '--' : fmtPct(b.equalWeightExcessReturnPct)}</small></div>
-              <div class="stat"><dt>最大回撤 / 夏普</dt><dd class=" down">-${m.maxDrawdownPct}%</dd><small>夏普 ${m.sharpe} · 费用 ¥${m.totalFees}</small></div>
-            </dl>
-            <div class="kline-box mt-12" id="rot-chart-box">
-              <div class="kline-head">
-                <strong>轮动净值三线对比</strong>
-                <div class="chart-legend">
-                  <span><i class="legend-dot ma20"></i>ETF 极简轮动</span>
-                  <span><i class="legend-dot ma60"></i>沪深300(510300)</span>
-                  <span><i class="legend-dot vwap"></i>等权基准(${b.equalWeightIncludedCount}只)</span>
-                </div>
-              </div>
-              <div class="kline-canvas"></div>
-              <div class="kline-attribution">Chart powered by TradingView Lightweight Charts™</div>
-            </div>
-            <div class="table-scroll mt-12">
-              <table>
-                <thead><tr><th>日期</th><th>动作</th><th>原持仓</th><th>目标</th><th>说明</th></tr></thead>
-                <tbody>
-                  ${rot.rebalanceLogs.slice(0, 25).map(log => `
-                    <tr>
-                      <td class="num">${esc(log.date)}</td>
-                      <td>${esc(log.action)}</td>
-                      <td class="num">${esc(log.from || '现金')}</td>
-                      <td class="num">${esc(log.to || '现金')}</td>
-                      <td>${esc(log.reason)}</td>
-                    </tr>`).join('') || '<tr><td colspan="5" class="empty">暂无调仓记录</td></tr>'}
-                </tbody>
-              </table>
-            </div>`;
-        })() : '<div class="empty">点击右上角「运行 18 只 ETF 轮动回测」，对比 Top 1 极简轮动策略与沪深 300 / 18 只等权基准的历史表现。</div>'}
-      </div>
-    </section>` : ''}
+    </section>
   `;
-
-  workspace.querySelectorAll('[data-bt-tab]').forEach(btn => {
-    btn.onclick = () => {
-      saveBacktestDraft();
-      state.backtestTab = btn.dataset.btTab;
-      render();
-    };
-  });
 
   const klineBox = document.getElementById('bt-kline-box');
   destroyActiveCharts();
@@ -750,96 +559,16 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
       button.onclick = () => mounted?.focusDate(button.dataset.chartTrade);
     });
   }
-  const rotChartBox = document.getElementById('rot-chart-box');
-  if (rotChartBox && state.rotationResult?.equityCurve?.length) {
-    const eq = state.rotationResult.equityCurve;
-    mountEquityCompareChart(rotChartBox, {
-      inSampleEnd: state.rotationResult.period.inSampleEnd,
-      seriesList: [
-        { color: '#2563eb', lineWidth: 2, data: eq.map(p => ({ time: p.date, value: p.equity })) },
-        { color: '#d97706', lineWidth: 1.5, dashed: true, data: eq.filter(p => p.benchmark != null).map(p => ({ time: p.date, value: p.benchmark })) },
-        { color: '#7c3aed', lineWidth: 1.5, dashed: true, data: eq.filter(p => p.equalWeight != null).map(p => ({ time: p.date, value: p.equalWeight })) }
-      ]
-    });
-  }
-  const rotDaysSel = document.getElementById('rot-days-select');
-  if (rotDaysSel) {
-    rotDaysSel.onchange = () => {
-      state.rotationDays = Number(rotDaysSel.value) || 300;
-      const rotForm = workspace.querySelector('#rot-form');
-      if (rotForm) state.rotationParams = readBacktestParams(rotForm);
-    };
-  }
-  const rotForm = document.getElementById('rot-form');
-  if (rotForm) {
-    rotForm.onsubmit = async e => {
-      e.preventDefault();
-      if (backtestBusy(state) || state.offline) return;
-      if (!reportBacktestValidity(rotForm)) return;
-      const rotDraft = readBacktestParams(rotForm);
-      state.rotationParams = rotDraft;
-      const days = rotDraft.days || state.rotationDays || 300;
-      const params = backtestRequest(rotDraft);
-      state.rotationDays = days;
-      state.rotationRunning = true;
-      render();
-      try {
-        state.rotationResult = await api.runRotationBacktest({
-          days,
-          initialCapital: params.initialCapital,
-          commissionRate: params.commissionRate,
-          minCommission: params.minCommission,
-          slippageRate: params.slippageRate
-        });
-        notify(`18 只 ETF 轮动回测完成（总收益 ${fmtPct(state.rotationResult.metrics.totalReturnPct)}）`);
-      } catch (err) {
-        if (err.status === 401) return;
-        if (err.code === 'market_verification_required') await promptMarketVerification();
-        notify(err.message, true);
-      } finally {
-        state.rotationRunning = false;
-        if (state.view === 'backtest' || state.view === 'matrix') {
-          saveBacktestDraft();
-          render();
-        }
-      }
-    };
-  }
-
-  const stScanBtn = document.getElementById('btn-st-scan');
-  if (stScanBtn) stScanBtn.onclick = () => runAction('scanNow', {}, '实时短线因子已刷新', { button: stScanBtn, busyText: '刷新中…' });
-  const radarScanBtn = document.getElementById('btn-scan-radar');
-  if (radarScanBtn) radarScanBtn.onclick = () => runAction('scanRadar', {}, '18 只主流 ETF 轮动雷达已更新', { button: radarScanBtn, busyText: '扫描中…' });
 
   const btForm = document.getElementById('bt-form');
   const runPreset = (code, watchSecid = '') => {
     if (backtestBusy(state)) return;
     saveBacktestDraft();
     if (watchSecid) state.shortTermTargetKey = watchSecid;
-    if (btForm) {
-      btForm.elements.code.value = code;
-      btForm.requestSubmit();
-    } else {
-      state.backtestParams = { ...state.backtestParams, code };
-      state.backtestTab = 'single';
-      state.pendingAutoBacktest = true;
-      render();
-    }
+    btForm.elements.code.value = code;
+    btForm.requestSubmit();
   };
 
-  const openMatrixBtn = document.getElementById('btn-open-matrix');
-  if (openMatrixBtn) openMatrixBtn.onclick = () => navigate('matrix');
-
-  const sel = document.getElementById('st-target-select');
-  if (sel) {
-    sel.onchange = () => {
-      state.shortTermTargetKey = sel.value;
-      const picked = watchlist.find(w => w.secid === sel.value);
-      if (btForm) state.backtestParams = readBacktestParams(btForm);
-      if (picked) state.backtestParams.code = `${picked.market}${picked.code}`;
-      render();
-    };
-  }
   workspace.querySelectorAll('[data-bt-sort]').forEach(btn => {
     btn.onclick = () => {
       const key = btn.dataset.btSort;
@@ -887,17 +616,6 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   });
   workspace.querySelectorAll('[data-bt-preset]').forEach(btn => {
     btn.onclick = () => runPreset(btn.dataset.btPreset, btn.dataset.btWatchSecid || '');
-  });
-  workspace.querySelectorAll('[data-radar-bt]').forEach(btn => {
-    btn.onclick = () => runPreset(btn.dataset.radarBt);
-  });
-  workspace.querySelectorAll('[data-radar-watch]').forEach(btn => {
-    btn.onclick = () => runAction('saveWatchItem', {
-      code: btn.dataset.radarWatch,
-      kind: 'etf',
-      name: btn.dataset.radarName,
-      enabled: true
-    }, `已将 ${btn.dataset.radarName} 加入自选监控`, { button: btn, busyText: '添加中…' });
   });
 
   /** 收尾时按当前视图重新核验行情，保留用户在途编辑的表单草稿。 */
@@ -1143,7 +861,6 @@ function bindMatrixActions({ workspace, state, api, notify, render, refresh, run
       };
       state.backtestResult = detail;
       state.selectedBacktestStrategy = cell.dataset.matrixInspectStrat;
-      state.backtestTab = 'single';
       navigate('backtest');
       document.getElementById('bt-detail-anchor')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
@@ -1278,22 +995,182 @@ export function renderBacktestMatrix(context) {
   bindMatrixActions({ ...context, saveDraft });
 }
 
-function rBreakerStateLabel(code) {
-  const map = {
-    breakout_buy: '突破买点',
-    breakout_sell: '破位卖点',
-    reversal_sell: '冲高反转卖',
-    reversal_buy: '探底反转买',
-    near_sell_setup: '观察卖区',
-    near_buy_setup: '观察买区',
-    range: '区间观察'
-  };
-  return map[code] || '--';
-}
+/** 独立 18 ETF 轮动历史回测页（Node 模式下实盘雷达统一收口至选股中心，仅原生无选股模式保留雷达兜底）。 */
+export function renderRotationBacktest({ workspace, state, api, notify, render, runAction, promptMarketVerification, navigate, openBacktest, saveBacktestDraft }) {
+  const radar = state.offline ? null : state.data.radar;
+  const nativeMode = state.data.marketGateway?.mode === 'native';
+  const rp = state.rotationParams || { days: state.rotationDays || 300, initialCapital: '', commissionWan: '', minCommission: '', slippagePct: '' };
+  const defaultWan = +((state.data.settings?.tradingCosts?.commissionRate ?? 0.00025) * 10000).toFixed(4);
+  const defaultMin = state.data.settings?.tradingCosts?.minCommission ?? 5;
+  const defaultSlip = +((state.data.settings?.tradingCosts?.slippageRate ?? 0.001) * 100).toFixed(4);
 
-function dualThrustStateLabel(code) {
-  const map = { break_up: '上破通道', break_down: '下破通道', inside: '通道内' };
-  return map[code] || '--';
+  workspace.innerHTML = `
+    <div class="page-heading">
+      <div>
+        <h1>ETF 轮动回测</h1>
+        <p>专注 18 只主线 ETF 历史轮动净值曲线与参数对照；实盘轮动雷达统一在选股中心查看。</p>
+      </div>
+      ${nativeMode ? '' : '<div class="actions"><button type="button" class="secondary" id="btn-go-screener-radar">查看实时 ETF 轮动雷达 →</button></div>'}
+    </div>
+
+    ${nativeMode ? renderRadarTable(radar) : ''}
+
+    <section class="section" id="bt-rotation-section">
+      <div class="section-header">
+        <div>
+          <h2>18 只 ETF 极简轮动历史回测（Top 1 · 5 日调仓）${infoTip('etfRotation', '18 只 ETF 极简轮动')}</h2>
+          <p>独立参数区（不依赖单标的代码）：20日平滑动量（斜率×R²）选 Top 1，弱市清仓转现金，对比沪深300与零前视等权基准</p>
+        </div>
+      </div>
+      <div class="section-body">
+        <form id="rot-form" class="bt-bar mb-8" novalidate>
+          <label>回测周期
+            <select id="rot-days-select" name="days" aria-label="轮动回测周期">
+              ${[180, 300, 500].map(d => `<option value="${d}" ${(rp.days || state.rotationDays || 300) === d ? 'selected' : ''}>近 ${d} 交易日</option>`).join('')}
+            </select>
+          </label>
+          <label>初始资金（元）
+            <input name="initialCapital" type="number" min="10000" max="100000000" step="any" value="${esc(rp.initialCapital)}" placeholder="默认 100000">
+          </label>
+          <button type="submit" class="primary" id="btn-run-rotation" ${backtestBusy(state) || state.offline ? 'disabled' : ''}>${state.rotationRunning ? '轮动回测中…' : '运行 18 只 ETF 轮动回测'}</button>
+          <details class="cost-fold" data-detail-id="rot-cost-fold">
+            <summary>轮动交易费用参数（默认继承设置：佣金万${defaultWan} · 最低 ¥${defaultMin}${defaultMin === 0 ? ' 免五' : ''} · 滑点 ${defaultSlip}%）</summary>
+            <div class="cost-fold-grid">
+              <label>单边佣金（万分之）
+                <input name="commissionWan" type="number" min="0" max="100" step="any" value="${esc(rp.commissionWan)}" placeholder="默认 ${defaultWan}">
+              </label>
+              <label>最低佣金（元，0=免五）
+                <input name="minCommission" type="number" min="0" max="50" step="any" value="${esc(rp.minCommission ?? '')}" placeholder="默认 ${defaultMin}">
+              </label>
+              <label>单边滑点（%）
+                <input name="slippagePct" type="number" min="0" max="3" step="any" value="${esc(rp.slippagePct)}" placeholder="默认 ${defaultSlip}">
+              </label>
+            </div>
+          </details>
+        </form>
+        ${state.rotationResult ? (() => {
+          const rot = state.rotationResult;
+          const m = rot.metrics;
+          const b = rot.benchmarks;
+          const cov = rot.coverage;
+          return `
+            <div class="bt-diagnosis">
+              <strong>轮动回测区间：${esc(rot.period.startDate)} ~ ${esc(rot.period.endDate)}</strong>（共 ${rot.period.tradingDays} 交易日 · 样本外起点 ${esc(rot.period.inSampleEnd)} · 可用 ETF ${cov.usableEtfCount}/${cov.poolSize} · 佣金万${+(rot.costs.commissionRate * 10000).toFixed(4)} / 最低 ¥${rot.costs.minCommission}）
+              ${rot.currentSuggestion?.reason ? '<div class="hint mt-4">末日决定 · ' + esc(rot.currentSuggestion.reason) + '</div>' : ''}
+              ${rot.terminatedReason ? `<div class="hint mt-4">提示：持仓 ${esc(rot.brokenCode)} 于 ${esc(rot.terminatedAt)} 发生未核验价格断层，正式净值与绩效已严格截止到 ${esc(rot.lastVerifiedDate)}。</div>` : ''}
+              <div class="hint mt-4">空仓天数占比 ${m.cashDaysPct}% · 调仓次数 ${m.switchCount} 次 · 停牌/缺柱估值 ${cov.staleValuationDays} 天 · 选优暂停 ${cov.selectionPausedDays} 天 · 等权基准纳入 ${b.equalWeightIncludedCount} 只</div>
+            </div>
+            <dl class="stats mt-12">
+              <div class="stat"><dt>轮动总收益</dt><dd class=" ${pctClass(m.totalReturnPct)}">${fmtPct(m.totalReturnPct)}</dd><small>样本外 ${fmtPct(m.oosReturnPct)}</small></div>
+              <div class="stat"><dt>沪深300基准</dt><dd class=" ${b.hs300ReturnPct == null ? '' : pctClass(b.hs300ReturnPct)}">${b.hs300ReturnPct == null ? '--' : fmtPct(b.hs300ReturnPct)}</dd><small>超额 ${b.hs300ExcessReturnPct == null ? '--' : fmtPct(b.hs300ExcessReturnPct)}</small></div>
+              <div class="stat"><dt>18只等权基准</dt><dd class=" ${b.equalWeightReturnPct == null ? '' : pctClass(b.equalWeightReturnPct)}">${b.equalWeightReturnPct == null ? '--' : fmtPct(b.equalWeightReturnPct)}</dd><small>超额 ${b.equalWeightExcessReturnPct == null ? '--' : fmtPct(b.equalWeightExcessReturnPct)}</small></div>
+              <div class="stat"><dt>最大回撤 / 夏普</dt><dd class=" down">-${m.maxDrawdownPct}%</dd><small>夏普 ${m.sharpe} · 费用 ¥${m.totalFees}</small></div>
+            </dl>
+            <div class="kline-box mt-12" id="rot-chart-box">
+              <div class="kline-head">
+                <strong>轮动净值三线对比</strong>
+                <div class="chart-legend">
+                  <span><i class="legend-dot ma20"></i>ETF 极简轮动</span>
+                  <span><i class="legend-dot ma60"></i>沪深300(510300)</span>
+                  <span><i class="legend-dot vwap"></i>等权基准(${b.equalWeightIncludedCount}只)</span>
+                </div>
+              </div>
+              <div class="kline-canvas"></div>
+              <div class="kline-attribution">Chart powered by TradingView Lightweight Charts™</div>
+            </div>
+            <div class="table-scroll mt-12">
+              <table>
+                <thead><tr><th>日期</th><th>动作</th><th>原持仓</th><th>目标</th><th>说明</th></tr></thead>
+                <tbody>
+                  ${rot.rebalanceLogs.slice(0, 25).map(log => `
+                    <tr>
+                      <td class="num">${esc(log.date)}</td>
+                      <td>${esc(log.action)}</td>
+                      <td class="num">${esc(log.from || '现金')}</td>
+                      <td class="num">${esc(log.to || '现金')}</td>
+                      <td>${esc(log.reason)}</td>
+                    </tr>`).join('') || '<tr><td colspan="5" class="empty">暂无调仓记录</td></tr>'}
+                </tbody>
+              </table>
+            </div>`;
+        })() : '<div class="empty">点击上方「运行 18 只 ETF 轮动回测」，对比 Top 1 极简轮动策略与沪深 300 / 18 只等权基准的历史表现。</div>'}
+      </div>
+    </section>
+  `;
+
+  destroyActiveCharts();
+  const rotChartBox = document.getElementById('rot-chart-box');
+  if (rotChartBox && state.rotationResult?.equityCurve?.length) {
+    const eq = state.rotationResult.equityCurve;
+    mountEquityCompareChart(rotChartBox, {
+      inSampleEnd: state.rotationResult.period.inSampleEnd,
+      seriesList: [
+        { color: '#2563eb', lineWidth: 2, data: eq.map(p => ({ time: p.date, value: p.equity })) },
+        { color: '#d97706', lineWidth: 1.5, dashed: true, data: eq.filter(p => p.benchmark != null).map(p => ({ time: p.date, value: p.benchmark })) },
+        { color: '#7c3aed', lineWidth: 1.5, dashed: true, data: eq.filter(p => p.equalWeight != null).map(p => ({ time: p.date, value: p.equalWeight })) }
+      ]
+    });
+  }
+  document.getElementById('btn-go-screener-radar')?.addEventListener('click', () => {
+    state.screenerTab = 'radar';
+    navigate('screener');
+  });
+  const radarScanBtn = document.getElementById('btn-scan-radar');
+  if (radarScanBtn) radarScanBtn.onclick = () => runAction('scanRadar', {}, '18 只主流 ETF 轮动雷达已更新', { button: radarScanBtn, busyText: '扫描中…' });
+  workspace.querySelectorAll('[data-radar-bt]').forEach(btn => {
+    btn.onclick = () => openBacktest({ code: btn.dataset.radarBt });
+  });
+  workspace.querySelectorAll('[data-radar-watch]').forEach(btn => {
+    btn.onclick = () => runAction('saveWatchItem', {
+      code: btn.dataset.radarWatch,
+      kind: 'etf',
+      name: btn.dataset.radarName,
+      enabled: true
+    }, `已将 ${btn.dataset.radarName} 加入自选股`, { button: btn, busyText: '添加中…' });
+  });
+  const rotDaysSel = document.getElementById('rot-days-select');
+  if (rotDaysSel) {
+    rotDaysSel.onchange = () => {
+      state.rotationDays = Number(rotDaysSel.value) || 300;
+      const rotForm = workspace.querySelector('#rot-form');
+      if (rotForm) state.rotationParams = readBacktestParams(rotForm);
+    };
+  }
+  const rotForm = document.getElementById('rot-form');
+  if (rotForm) {
+    rotForm.onsubmit = async e => {
+      e.preventDefault();
+      if (backtestBusy(state) || state.offline) return;
+      if (!reportBacktestValidity(rotForm)) return;
+      const rotDraft = readBacktestParams(rotForm);
+      state.rotationParams = rotDraft;
+      const days = rotDraft.days || state.rotationDays || 300;
+      const params = backtestRequest(rotDraft);
+      state.rotationDays = days;
+      state.rotationRunning = true;
+      render();
+      try {
+        state.rotationResult = await api.runRotationBacktest({
+          days,
+          initialCapital: params.initialCapital,
+          commissionRate: params.commissionRate,
+          minCommission: params.minCommission,
+          slippageRate: params.slippageRate
+        });
+        notify(`18 只 ETF 轮动回测完成（总收益 ${fmtPct(state.rotationResult.metrics.totalReturnPct)}）`);
+      } catch (err) {
+        if (err.status === 401) return;
+        if (err.code === 'market_verification_required') await promptMarketVerification();
+        notify(err.message, true);
+      } finally {
+        state.rotationRunning = false;
+        if (['rotation', 'backtest', 'matrix'].includes(state.view)) {
+          saveBacktestDraft();
+          render();
+        }
+      }
+    };
+  }
 }
 
 function fmtAxisMoney(v) {

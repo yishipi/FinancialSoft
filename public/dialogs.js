@@ -1,9 +1,9 @@
 import { mountBacktestKlineChart, mountIntradayTimelineChart } from './components/klineChart.js';
 import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
-import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, watchSignalPauseReason } from './views/shared.js';
+import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, matchExistingWatchItem, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
 
 /** 管理共用编辑弹窗和各类表单提交。 */
-export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction }) {
+export function createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction, locateWatchItem }) {
   let positionPrefill = null;
   let detail = null;
   const save = editorForm?.querySelector('[type="submit"]');
@@ -60,6 +60,10 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
             <button type="button" data-t0-save>开始跟踪</button></div>
         </details><p class="hint" data-t0-message role="status"></p>
       </fieldset>` : ''}
+      ${mode === 'watch' ? `<details class="detail-band drawer-fold" data-detail-factors>
+        <summary><span>短线数学因子拆解（8 项）</span><span class="hint" data-factors-badge></span></summary>
+        <div class="drawer-factors-body" data-factors-body></div>
+      </details>` : ''}
       ${state.data.capabilities?.autoBacktest ? `<section class="detail-band">
         <div data-study></div>
         <button type="button" data-run-study>运行完整回测与 K 线（可能联网）</button>
@@ -462,8 +466,20 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
     view.updateIntraday?.();
     updateStudy(view, health);
+    const updateFactors = (sigValue, opts = {}) => {
+      const body = editorFields.querySelector('[data-factors-body]');
+      const badge = editorFields.querySelector('[data-factors-badge]');
+      if (!body) return;
+      body.innerHTML = renderShortTermFactors(sigValue, opts);
+      if (!badge) return;
+      const st = !opts.offline && !opts.disabled && !opts.pauseReason ? sigValue?.shortTerm : null;
+      badge.textContent = st ? `短线 ${st.score}/100 · ${st.regime.label}`
+        : opts.offline ? '离线已暂停' : opts.disabled ? '已停用' : opts.pauseReason ? '已暂停' : '待扫描';
+    };
     if (view.blocked) {
-      root.textContent = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
+      const blockedMsg = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
+      root.textContent = blockedMsg;
+      updateFactors(null, { offline: state.offline, pauseReason: blockedMsg });
       return;
     }
     if (!current) {
@@ -483,6 +499,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const raw = health.latestSignals[item.secid];
     const pause = watchSignalPauseReason(current, raw, { scanner: health.scanner });
     const sig = pause ? null : currentWatchSignal(current, raw);
+    updateFactors(sig, { pauseReason: pause, offline: state.offline, disabled: view.disabled });
     const held = current.positionStatus === 'holding';
     const pnlYuan = held && !current.valuationBasisPending && current.costPrice > 0 && current.holdingShares && sig
       ? (sig.price - current.costPrice) * current.holdingShares : null;
@@ -770,12 +787,21 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     state.dialogSubmit = async () => {
       const f = editorForm.elements;
       const pos = f.positionStatus.value;
+      const rawCode = f.code.value.trim();
       const optionalNumber = field => field.value === '' ? null : Number(field.value);
       if (incomplete) throw new Error('原始标的信息不完整，请刷新后再编辑');
+      if (!item) {
+        const existing = matchExistingWatchItem(state.data?.watchlist, rawCode);
+        if (existing) {
+          locateWatchItem?.(existing);
+          return 'located';
+        }
+      }
       const patch = {
         id: item?.id,
         decisionRevision: item?.decisionRevision,
-        code: f.code.value.trim(),
+        ...(!item && !native ? { createOnly: true } : {}),
+        code: rawCode,
         name: f.name.value.trim(),
         preferredStrategy: f.preferredStrategy.value,
         benchmarkCode: f.benchmarkCode.disabled ? undefined : f.benchmarkCode.value,
@@ -796,7 +822,21 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
           if (!native && key !== 'decisionRevision' && patch[key] === original) delete patch[key];
         }
       }
-      await api.saveWatchItem(patch);
+      try {
+        await api.saveWatchItem(patch);
+      } catch (err) {
+        if (!item && err.code === 'watch_already_exists') {
+          let existing = null;
+          try {
+            const latest = await api.getState();
+            if (latest?.watchlist) state.data = latest;
+            existing = matchExistingWatchItem(state.data?.watchlist, rawCode);
+          } catch { /* 若刷新失败，回退状态提示 */ }
+          locateWatchItem?.(existing, err.existingStatus);
+          return 'located';
+        }
+        throw err;
+      }
       notify(item ? '标的已更新' : pos === 'holding' ? '已登记持仓' : '标的已加入自选');
       return pos === 'flat' ? 'watchlist' : 'positions';
     };

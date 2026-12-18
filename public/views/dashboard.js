@@ -136,7 +136,7 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
         </div>
         <div class="actions">
           <button class="small" id="btn-go-positions">持仓管理</button>
-          <button class="small" id="btn-go-watch">自选观察</button>
+          <button class="small" id="btn-go-watch">自选股</button>
         </div>
       </div>
       ${status ? `<div class="section-body muted">${esc(status)}</div>` : ''}
@@ -330,8 +330,7 @@ export function renderDashboard({ workspace, openDetail, state, api, notify, ref
   radarBtn.onclick = () => runAction('scanRadar', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
   document.getElementById('btn-go-radar').onclick = () => {
     if (state.data.marketGateway?.mode === 'native') {
-      state.backtestTab = 'rotation';
-      navigate('backtest');
+      navigate('rotation');
     } else {
       state.screenerTab = 'radar';
       navigate('screener');
