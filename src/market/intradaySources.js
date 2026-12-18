@@ -98,7 +98,8 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
       if (end.minute - clock.minutesOfDay > width) continue;
       end.forming = true;
     }
-    result.set(date, { source: id, bars, capturedAt: now, name: typeof name === 'string' ? name : '',
+    // 多日响应只有当前简称，不能替历史交易日证明名称。
+    result.set(date, { source: id, bars, capturedAt: now, name: date === clock.dateStr && typeof name === 'string' ? name : '',
       prevClose: date === latest && preClose > 0 ? preClose : null });
   }
   return result;
@@ -107,7 +108,6 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
 /** 只读直连。按标的和请求窗口合并上游请求，最后一位订阅者离开后才中止。 */
 export class IntradaySources {
   #pending = new Map();
-  #refresh = new Map();
   #windows = new Map();
 
   constructor({ fetchImpl = fetch, now = Date.now } = {}) {
@@ -152,9 +152,9 @@ export class IntradaySources {
     return new Map();
   }
 
-  /** 图表专用只读窗口。每次只返回一家完整来源，不经过主库采集器。 */
-  async chartWindow(sym, { timeframe, holidays, signal, through }) {
-    const key = [sym.tencentCode, timeframe, through, holidays.join()].join('|');
+  /** 只读窗口仅在成功后短时复用。手动刷新同样遵守成功窗口间隔，失败可立即重试。 */
+  async chartWindow(sym, { timeframe, holidays, signal, through, domain }) {
+    const key = [sym.tencentCode, timeframe, through, domain, holidays.join()].join('|');
     const now = this.now();
     for (const [code, job] of this.#windows) if (job.until <= now) this.#windows.delete(code);
     if (this.#windows.has(key)) return this.#windows.get(key).result;
@@ -182,25 +182,15 @@ export class IntradaySources {
       }
       return null;
     }, signal);
-    this.#windows.set(key, { result, until: now + 10000 });
+    if (result) this.#windows.set(key, { result, until: this.now() + 10000 });
     return result;
   }
 
   /** 逐日挑选整份候选，校验不通过时继续找备源，不拼接不同来源。 */
-  async collect(sym, { dates, holidays = [], signal, refresh = false, accept = () => true, mode = 'archive' }) {
+  async collect(sym, { dates, holidays = [], signal, domain, accept = () => true, mode = 'archive' }) {
     const multi = dates.length > 1 || dates[0] !== getShanghaiTime(this.now()).dateStr;
-    const key = [sym.tencentCode, mode, multi, dates.join(), holidays.join()].join('|');
-    if (refresh && !this.#pending.has(key)) {
-      const now = this.now();
-      for (const [code, until] of this.#refresh) if (until <= now) this.#refresh.delete(code);
-      if (this.#refresh.has(sym.tencentCode)) return new Map();
-      this.#refresh.set(sym.tencentCode, now + 10_000);
-    }
+    const key = [sym.tencentCode, mode, domain, multi, dates.join(), holidays.join()].join('|');
     return this.#shared(key, async shared => {
-      // 用户切周期或关闭弹窗中止最后一个订阅时，未完成的请求不占用强刷额度。
-      if (mode === 'chart' && refresh) shared.addEventListener('abort', () => {
-        if (this.#pending.get(key)?.controller.signal === shared) this.#refresh.delete(sym.tencentCode);
-      }, { once: true });
       const selected = new Map();
       const done = new Set();
       for (const id of vendors) {
@@ -221,7 +211,7 @@ export class IntradaySources {
     }, signal);
   }
 
-  /** 主库只证明最后一个收盘日。更早的日期一次取原价窗口，逐日核对两家独立供应商。 */
+  /** 历史日逐日核对两家原价。null 表示本轮已有明确反证，后来的票不能覆盖。 */
   async proveHistory(sym, bars, signal) {
     const proof = new Map(bars.map(bar => [bar.date, new Set()]));
     const ctx = { request: { get: (url, options) => this.get(url, { ...options, signal }) } };
@@ -229,15 +219,16 @@ export class IntradaySources {
     const tol = priceTick(sym.kind) / 2 + 1e-8;
     for (const id of ['tencent', 'sina', 'eastmoney', 'sohu']) {
       // 日线适配器自己判断市场支持范围。腾讯北交所日线可用，分钟接口不可用。
-      if ([...proof.values()].every(ids => ids.size >= 2)) break;
+      if ([...proof.values()].every(ids => ids === null || ids.size >= 2)) break;
       signal?.throwIfAborted();
       const source = dailySources.find(s => s.id === id);
       const rows = await source.bars(ctx, sym, { mode: 'raw', limit: 12, day }).catch(() => []);
       for (const bar of bars) {
         const row = rows.find(b => b.date === bar.date);
-        if (row && ['open', 'high', 'low', 'close'].every(k => Math.abs(bar[k] - row[k]) <= tol)) {
-          proof.get(bar.date).add(id);
-        }
+        const votes = proof.get(bar.date);
+        if (!votes || !row || !hasValidOhlc(row)) continue;
+        if (['open', 'high', 'low', 'close'].every(k => Math.abs(bar[k] - row[k]) <= tol)) votes.add(id);
+        else proof.set(bar.date, null);
       }
     }
     return proof;

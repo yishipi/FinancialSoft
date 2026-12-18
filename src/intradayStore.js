@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { hasValidOhlc, isBarDate } from './input.js';
+import { hasValidOhlc, isBarDate, isTradableSymbol } from './input.js';
 import { priceTick } from './priceBasis.js';
 import { SLOTS } from './intradayResample.js';
 import { getExchangeLimitPrices } from './market/exchangeRules.js';
@@ -10,6 +10,13 @@ import { rawDailyLots } from './market/intradaySources.js';
 import { getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** 证券代码和空白占位符不提供名称证据。 */
+export function minuteStockName(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.normalize('NFKC').replace(/\s/g, '');
+  return /^(?:(?:sh|sz|bj|[01]\.)?\d+(?:\.(?:sh|sz|bj))?|[-—]+)$/i.test(text) ? '' : text;
+}
 const minuteVersion = bars => digest(bars.map(b =>
   [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]));
 
@@ -52,36 +59,47 @@ export function minuteContext(store, sym, now, holidays) {
     const unknownScale = sym.kind === 'stock' && sym.code.startsWith('688') && (!source || bar?.volumeResolution);
     const volume = bar && !bar.volumeConflict && !unknownScale ? rawDailyLots(sym, source, bar.volume) : null;
     const reference = event?.exRightPrevClose ?? bar?.referencePrevClose ?? prev?.close;
-    const fingerprint = eligible ? digest([domain, calendar, date, bar.open, bar.close, bar.high, bar.low, volume,
+    // v2 重新核验旧版可能忽略冲突的日线证明，同时隔离依赖旧证明的回放缓存。
+    const fingerprint = eligible ? digest([2, domain, calendar, date, bar.open, bar.close, bar.high, bar.low, volume,
       reference, bar.limitUp, bar.limitDown, event, adjusted.get(date)?.exRightPreviousDate]) : null;
     return { bar, eligible, vendors, volume, fingerprint, reference,
       quote: levels?.quoteDate === date ? live : null };
   } };
 }
 
-/** 对账只接受已收齐的原始分钟。抽样或缺槽数据仍可留作有来源标识的看盘数据。 */
-export function inspectMinuteDay(sym, date, day, context, proof = []) {
-  const { source, bars, capturedAt } = day;
-  const { bar, eligible, vendors, volume, reference, quote, fingerprint } = context.forDate(date);
-  const tolerance = priceTick(sym.kind) / 2 + 1e-8;
-  const sampled = source === 'tencent';
-  const prevClose = bar ? reference ?? day.prevClose : quote?.prevClose ?? day.prevClose ?? reference;
+/** 只复用上游原始前收。报价给出的前收和限价随本次读取的核验结果变化。 */
+function minuteReference(sym, date, sourcePrevClose, { bar, reference, quote }, high, low) {
+  const prevClose = bar ? reference ?? sourcePrevClose : quote?.prevClose ?? sourcePrevClose ?? reference;
   const inferred = getExchangeLimitPrices(prevClose, sym.code, sym.kind, date);
   const limited = sym.kind !== 'index' && Number.isFinite(inferred.limitUp);
   const limitUp = limited ? bar?.limitUp ?? quote?.limitUp ?? inferred.limitUp : null;
   const limitDown = limited ? bar?.limitDown ?? quote?.limitDown ?? inferred.limitDown : null;
+  const tolerance = priceTick(sym.kind) / 2 + 1e-8;
+  const outside = limited && (high > limitUp + tolerance || low < limitDown - tolerance);
+  return { sourcePrevClose: sourcePrevClose ?? null, prevClose: prevClose ?? null,
+    referenceObserved: quote?.prevClose > 0 || sourcePrevClose > 0, limitUp, limitDown, limitsEstimated: outside || !limited };
+}
+
+/** 对账只接受已收齐的原始分钟。抽样或缺槽数据仍可留作有来源标识的看盘数据。 */
+export function inspectMinuteDay(sym, date, day, context, proof = []) {
+  const { source, bars, capturedAt } = day;
+  const input = context.forDate(date);
+  const { bar, eligible, vendors, volume, fingerprint } = input;
+  const tolerance = priceTick(sym.kind) / 2 + 1e-8;
+  const sampled = source === 'tencent';
+  let sourcePrevClose = day.prevClose;
+  if (day.verifiedSourceDomain) sourcePrevClose = day.verifiedSourceDomain === context.domain ? day.sourcePrevClose : null;
   const high = Math.max(...bars.map(b => b.high)), low = Math.min(...bars.map(b => b.low));
   const sum = bars.reduce((total, b) => total + b.volumeLots, 0);
-  const outside = limited && (high > limitUp + tolerance || low < limitDown - tolerance);
   const complete = bars.length === SLOTS.length && !bars.at(-1).forming;
   const matches = eligible && volume != null && Math.abs(bars[0].open - bar.open) <= tolerance &&
     Math.abs(bars.at(-1).close - bar.close) <= tolerance &&
     Math.abs(high - bar.high) <= (sampled ? bar.high * 0.0015 : tolerance) &&
     Math.abs(low - bar.low) <= (sampled ? bar.low * 0.0015 : tolerance) &&
     (volume === 0 ? sum === 0 : sum > 0 && Math.abs(sum - volume) <= Math.max(5, volume * 0.015));
-  const ids = [...new Set((vendors.length ? vendors : [...proof]).filter(id => typeof id === 'string' && id))].sort();
+  const ids = [...new Set((vendors.length ? vendors : [...(proof ?? [])]).filter(id => typeof id === 'string' && id))].sort();
   const reason = !complete ? 'incomplete' : sampled ? 'sampled_ohlc' : !eligible ? 'daily_pending' :
-    !matches ? 'daily_mismatch' : ids.length < 2 ? 'proof_pending' : '';
+    !matches ? 'daily_mismatch' : proof === null ? 'proof_conflict' : ids.length < 2 ? 'proof_pending' : '';
   const present = new Set(bars.map(b => b.minute));
   return {
     source, kind: sym.kind, capturedAt, barCount: bars.length, firstMinute: bars[0].minute, lastMinute: bars.at(-1).minute,
@@ -89,9 +107,8 @@ export function inspectMinuteDay(sym, date, day, context, proof = []) {
     hasAmount: bars.every(b => b.amount != null), sampledOhlc: sampled, reason,
     finalized: !reason, verifiedDailyOpen: bar?.open, verifiedDailyClose: bar?.close,
     verifiedDailyHigh: bar?.high, verifiedDailyLow: bar?.low, verifiedDailyVolumeLots: volume,
-    verifiedSourceDomain: context.domain, fingerprint, vendors: ids, prevClose: prevClose ?? null,
-    referenceObserved: Boolean(quote?.prevClose > 0 || (day.referenceObserved ?? (day.prevClose > 0))),
-    limitUp, limitDown, limitsEstimated: outside || !limited, minuteVersion: minuteVersion(bars)
+    verifiedSourceDomain: context.domain, fingerprint, vendors: ids, minuteVersion: minuteVersion(bars),
+    ...minuteReference(sym, date, sourcePrevClose, input, high, low)
   };
 }
 
@@ -124,6 +141,10 @@ export class IntradayStore {
         );
         CREATE INDEX IF NOT EXISTS idx_t0_events_sym_date ON intraday_t0_events(symbol,tradeDate);
         CREATE INDEX IF NOT EXISTS idx_t0_active ON intraday_t0_events(watchId) WHERE endedAt IS NULL;
+        CREATE TABLE IF NOT EXISTS intraday_observed_names (
+          symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL,
+          PRIMARY KEY(symbol,tradeDate,domain)
+        );
         CREATE TABLE IF NOT EXISTS intraday_open_reference (
           symbol TEXT NOT NULL, tradeDate TEXT NOT NULL, domain TEXT NOT NULL, prevClose REAL NOT NULL,
           observedAt INTEGER NOT NULL, capturedAt INTEGER NOT NULL, PRIMARY KEY(symbol,tradeDate,domain)
@@ -142,6 +163,26 @@ export class IntradayStore {
   }
 
   close() { this.db.close(); }
+
+  /** 扫盘和已接受的分钟响应共用同一份按交易日、行情域隔离的名称证据。 */
+  observeName(sym, domain, quote) {
+    this.#rememberName(sym, domain, quote.quoteDate, quote.quoteObservedAt, quote.name);
+  }
+
+  #rememberName(sym, domain, date, observedAt, value) {
+    const name = minuteStockName(value);
+    if (sym.kind !== 'stock' || !domain || !name || !Number.isFinite(observedAt) ||
+        date !== getShanghaiTime(observedAt).dateStr) return;
+    // 同日若出现受限名称，不让正常简称覆盖已知反证。
+    const insert = isTradableSymbol({ ...sym, name }) ? 'INSERT OR IGNORE' : 'INSERT OR REPLACE';
+    this.db.prepare(insert + ' INTO intraday_observed_names VALUES (?,?,?,?)')
+      .run(sym.tencentCode, date, domain, name);
+  }
+
+  observedName(symbol, date, domain) {
+    return this.db.prepare('SELECT name FROM intraday_observed_names WHERE symbol=? AND tradeDate=? AND domain=?')
+      .get(symbol, date, domain)?.name;
+  }
 
   /** 仅记录首根分钟收柱前亲历的参考价。历史补档不能倒推当时已知的除权依据。 */
   observeOpen(symbol, domain, quote, now) {
@@ -250,8 +291,13 @@ export class IntradayStore {
     if (!input.fingerprint || input.fingerprint !== meta.fingerprint || meta.verifiedSourceDomain !== context.domain ||
         (meta.finalized && new Set(meta.vendors).size < 2)) {
       meta.vendors = [];
-      if (meta.finalized) meta.reason = 'daily_changed';
+      if (meta.finalized || meta.reason === 'proof_conflict') meta.reason = 'daily_changed';
       meta.finalized = false;
+    }
+    if (date > context.last) {
+      const sourcePrevClose = meta.verifiedSourceDomain === context.domain ? meta.sourcePrevClose : null;
+      Object.assign(meta, minuteReference(sym, date, sourcePrevClose, input,
+        Math.max(...bars.map(b => b.high)), Math.min(...bars.map(b => b.low))));
     }
     return { meta, bars };
   }
@@ -267,11 +313,30 @@ export class IntradayStore {
     const meta = inspectMinuteDay(sym, date, day, context, proof);
     if (old?.bars.length) {
       const { meta: prev } = old;
-      if (prev.finalized || capturedAt < prev.capturedAt || (!meta.finalized && prev.reason === 'daily_changed')) return false;
+      if (prev.finalized || capturedAt < prev.capturedAt) return false;
+      if (!meta.finalized && prev.reason === 'daily_changed') {
+        // 旧证明复验失败只记本次冲突，不替换旧分钟或沿用原有票数。
+        if (meta.reason !== 'proof_conflict' || prev.minuteVersion !== meta.minuteVersion ||
+            prev.verifiedSourceDomain !== context.domain) return false;
+        this.#write(() => {
+          this.db.prepare(`UPDATE minute_day_meta SET finalized=0, updatedAt=?,
+            evidence=json_set(evidence,'$.reason','proof_conflict','$.fingerprint',?,'$.vendors',json('[]'))
+            WHERE symbol=? AND tradeDate=?`).run(context.now, meta.fingerprint, key, date);
+          this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(key, date);
+        });
+        return false;
+      }
+      if (prev.reason === 'proof_conflict' && !meta.finalized && prev.minuteVersion === meta.minuteVersion) return false;
       if (!meta.finalized && (prev.lastMinute > meta.lastMinute || prev.barCount > bars.length ||
           (!prev.sampledOhlc && meta.sampledOhlc && prev.barCount === bars.length))) return false;
     }
     this.#write(() => {
+      // 换源覆盖整日前先迁入旧版只保存在 evidence 中的当日名称，严禁跨域搬用。
+      const prev = old?.meta;
+      if (prev) this.#rememberName(sym, prev.verifiedSourceDomain, date, prev.capturedAt, prev.name);
+      const name = (!day.verifiedSourceDomain || day.verifiedSourceDomain === context.domain) &&
+        getShanghaiTime(capturedAt).dateStr === date ? day.name : '';
+      this.#rememberName(sym, context.domain, date, capturedAt, name);
       this.db.prepare('DELETE FROM minute_bars WHERE symbol=? AND tradeDate=?').run(key, date);
       const insert = this.db.prepare('INSERT INTO minute_bars VALUES (?,?,?,?,?,?,?,?,?,?)');
       for (const b of bars) insert.run(key, date, b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount, source);
@@ -282,7 +347,7 @@ export class IntradayStore {
           meta.verifiedDailyLow ?? null, meta.verifiedDailyVolumeLots, context.domain, meta.prevClose,
           meta.limitUp, meta.limitDown, +meta.limitsEstimated, capturedAt, context.now,
           JSON.stringify({ firstMinute, lastMinute, missingMinutes, forming, reason, fingerprint, vendors, minuteVersion,
-            referenceObserved: meta.referenceObserved, name: day.name }));
+            referenceObserved: meta.referenceObserved, sourcePrevClose: meta.sourcePrevClose, name }));
       this.db.prepare('DELETE FROM intraday_replay_cache WHERE symbol=? AND tradeDate=?').run(key, date);
     });
     return true;
@@ -291,11 +356,12 @@ export class IntradayStore {
   /** 历史观察事件独立留存，仅清理不在自选或持仓中的临时图表和回放。 */
   pruneUnwatched(watched, retentionDays = 60, today) {
     const cutoff = new Date(Date.parse(today) - retentionDays * 86400000).toISOString().slice(0, 10);
-    const expired = this.db.prepare('SELECT symbol,tradeDate FROM minute_day_meta WHERE tradeDate<?').all(cutoff)
+    const expired = this.db.prepare(`SELECT symbol,tradeDate FROM minute_day_meta WHERE tradeDate<?
+      UNION SELECT symbol,tradeDate FROM intraday_observed_names WHERE tradeDate<?`).all(cutoff, cutoff)
       .filter(row => !watched.has(row.symbol));
     if (!expired.length) return;
     this.#write(() => {
-      for (const table of ['minute_bars', 'minute_day_meta', 'intraday_replay_cache']) {
+      for (const table of ['minute_bars', 'minute_day_meta', 'intraday_replay_cache', 'intraday_observed_names']) {
         const drop = this.db.prepare(`DELETE FROM ${table} WHERE symbol=? AND tradeDate=?`);
         for (const row of expired) drop.run(row.symbol, row.tradeDate);
       }

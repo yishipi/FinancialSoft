@@ -5,6 +5,7 @@ import { adjustMultiDayMinuteBars, buildTimelineSeries, resampleMinuteBars } fro
 import { prepareDailyReplay } from './market/replay.js';
 import { rawDailyLots } from './market/intradaySources.js';
 import { calcRBreaker } from './shortTermMath.js';
+import { matchesFinalClose, priceTick } from './priceBasis.js';
 
 const unavailable = () => new AppError('所选日期暂无可用图表，请稍后刷新或选择已有归档的日期', {
   status: 502, code: 'chart_unavailable'
@@ -46,7 +47,7 @@ export async function intradayChart(archive, params, signal) {
     prevClose: null, limitDown: null, limitUp: null, bars: [], timeline: [], vwapEstimated: false,
     ...data
   });
-  const getWindow = () => sources.chartWindow(sym, { timeframe, holidays, signal, through });
+  const getWindow = () => sources.chartWindow(sym, { timeframe, holidays, signal, through, domain: start.domain });
   const history = store.readMarketHistory(key);
   if (timeframe === '1d') {
     const completed = through < start.last ? through : start.last;
@@ -74,13 +75,7 @@ export async function intradayChart(archive, params, signal) {
   let context = start;
   let cached = false;
   if (!record?.bars.length || (!record.meta.finalized && (refresh === '1' || through === clock.dateStr))) {
-    const selected = await archive.collectDays(sym, [through], start, signal, 'chart', true);
-    context = current();
-    const day = selected.get(through);
-    if (day && start.forDate(through).fingerprint === context.forDate(through).fingerprint) {
-      cached = !minutes.saveDayBars(sym, through, day, context);
-    } else cached = true;
-    record = minutes.readDay(sym, through, context);
+    ({ record, context, cached } = await archive.refreshChartDay(sym, through, start, record, signal, current));
   }
   if (!record?.bars.length) throw unavailable();
   const { bars, meta } = record;
@@ -93,7 +88,7 @@ export async function intradayChart(archive, params, signal) {
     finalized: meta.finalized, sampledOhlc: meta.sampledOhlc, hasAmount: meta.hasAmount, reason: meta.reason,
     prevClose, limitDown: referenceReady ? meta.limitDown : null, limitUp: referenceReady ? meta.limitUp : null,
     limitsEstimated: meta.limitsEstimated, behind: coverage.behind, referenceReady,
-    capturedAt: meta.capturedAt, minuteVersion: meta.minuteVersion, cached: cached || coverage.behind,
+    capturedAt: meta.capturedAt, minuteVersion: meta.minuteVersion, cached: cached || !coverage.complete,
     missingMinutes: meta.missingMinutes.length, basis: 'raw'
   });
   const snapshot = store.readMarketHistory(key);
@@ -108,7 +103,7 @@ export async function intradayChart(archive, params, signal) {
         allowCorporateActions: sym.kind === 'stock', unverifiedBoundaryDates: snapshot.unverifiedBoundaryDates });
       const prior = replay.windowAt(rawBars.length - 1, 2).findLast(b => b.date < through);
       const expected = latestCompletedTradingDate(Date.parse(through + 'T09:00:00+08:00'), holidays);
-      if (prior?.date === expected && Math.abs(prior.close - prevClose) < 0.0001) result.rBreaker = calcRBreaker(prior);
+      if (prior?.date === expected && matchesFinalClose(prior.close, prevClose, priceTick(sym.kind))) result.rBreaker = calcRBreaker(prior);
     }
   } else if (date || timeframe === '1m') {
     result.bars = resampleMinuteBars(bars, timeframe);

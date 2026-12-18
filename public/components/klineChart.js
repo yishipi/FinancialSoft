@@ -368,7 +368,13 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
     const volume = chart.addSeries(HistogramSeries, { priceScaleId: '', priceFormat: { type: 'volume' },
       lastValueVisible: false, priceLineVisible: false });
     volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
-    const average = timeline && chart.addSeries(LineSeries, { ...line, color: '#df931d', lineWidth: 2 });
+    const average = timeline && data.kind !== 'index' && chart.addSeries(LineSeries, { ...line, color: '#df931d', lineWidth: 2 });
+    let showAverage = Boolean(average);
+    function measure(rows) {
+      if (!symmetric) return;
+      extent = Math.max(base * 0.005, ...rows.flatMap(b => showAverage ? [b.close, b.vwap] : [b.close])
+        .filter(Number.isFinite).map(v => Math.abs(v - base)));
+    }
     if (timeline) {
       const anchor = chart.addSeries(LineSeries, { ...line, visible: false });
       anchor.setData(Array.from({ length: 240 }, (_, i) => ({ time: stamp(data.date, i + (i < 120 ? 571 : 661)) })));
@@ -389,7 +395,7 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       if (!b) { readout.textContent = '等待首根收柱'; return; }
       const label = daily ? b.time : timeLabel(b.time);
       if (b.missing) { readout.textContent = label + ' · 数据缺失'; return; }
-      const price = timeline ? `价 ${fmt(b.close)}  均 ${fmt(b.vwap)}` :
+      const price = timeline ? `价 ${fmt(b.close)}` + (showAverage ? `  均 ${fmt(b.vwap)}` : '') :
         `开 ${fmt(b.open)}  高 ${fmt(b.high)}  低 ${fmt(b.low)}  收 ${fmt(b.close)}`;
       readout.textContent = `${label}  ${price}  量 ${b.volumeLots?.toLocaleString('zh-CN') ?? '—'} 手` +
         (b.forming ? ' · 形成中' : b.missingMinutes ? ' · 缺 ' + b.missingMinutes + ' 分钟' : '') +
@@ -397,7 +403,12 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
     }
     chart.subscribeCrosshairMove(p => show(daily ? dateLabel(p.time) : p.time));
     function layers({ vwap, lines }) {
-      if (average) average.applyOptions({ visible: vwap });
+      if (average && showAverage !== vwap) {
+        showAverage = vwap;
+        measure(previous);
+        average.applyOptions({ visible: vwap });
+        show();
+      }
       const next = JSON.stringify(lines);
       if (overlayKey === next) return;
       overlayKey = next;
@@ -410,8 +421,7 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       const rows = (timeline ? payload.timeline : payload.bars).map(b => ({
         ...b, time: daily ? b.date : stamp(b.tradeDate ?? payload.date, b.minute)
       }));
-      if (symmetric) extent = Math.max(base * 0.005, ...rows.flatMap(b => [b.close, b.vwap])
-        .filter(Number.isFinite).map(v => Math.abs(v - base)));
+      measure(rows);
       byTime.clear();
       for (const b of rows) byTime.set(b.time, b);
       last = rows.findLast(b => !b.missing);
@@ -446,7 +456,9 @@ export function mountIntradayTimelineChart(panel, data, onDay) {
       if (!timeline) return;
       const points = rows.map(row => {
         const buy = row.action === 't_buy';
-        return { time: stamp(data.date, row.minute), position: buy ? 'belowBar' : 'aboveBar',
+        // 实盘观察记发生时刻，图表用收柱时刻。只映射两个半场开盘，不移动模拟成交。
+        const minute = row.live && (row.minute === 570 || row.minute === 780) ? row.minute + 1 : row.minute;
+        return { time: stamp(data.date, minute), position: buy ? 'belowBar' : 'aboveBar',
           shape: row.live ? 'circle' : buy ? 'arrowUp' : 'arrowDown',
           color: row.live ? '#9775dc' : buy ? '#d93025' : '#159567',
           text: (row.live ? '实观' : '模拟') + (buy ? '买' : '卖') };

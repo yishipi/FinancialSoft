@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
-import { AppError, decimal, integer, isBarDate, normalizeTradableSymbol, requireTradableSymbol } from './input.js';
+import { AppError, decimal, integer, isBarDate, isTradableSymbol, normalizeTradableSymbol, requireTradableSymbol } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 import { resolveTradingCosts, stampDutyRateFor } from './tradingCosts.js';
 import { getExchangeLimitPrices, orderQuantityRules } from './market/exchangeRules.js';
 import { prepareDailyReplay } from './market/replay.js';
 import { rawDailyLots } from './market/intradaySources.js';
 import { SLOTS } from './intradayResample.js';
-import { inspectMinuteDay } from './intradayStore.js';
+import { inspectMinuteDay, minuteStockName } from './intradayStore.js';
 import { replayMinutes, summarizeReplay } from './intradayReplay.js';
+import { matchesFinalClose } from './priceBasis.js';
 
 const previousDay = (date, holidays) => latestCompletedTradingDate(Date.parse(date + 'T09:00:00+08:00'), holidays);
 const disclosure = '分钟模拟不含盘中五维波段、新闻评分和实际持仓防线。默认按当前持股或约两万元模拟一份底仓，未复原历史持仓成本。低吸需要双方模型样本，锁板计失败，未决不计胜率。';
@@ -65,8 +66,13 @@ function replayDay({ minutes, sym, ctx, options, windows }, date) {
   if (meta.reason === 'minute_changed') return { skippedReason: '分钟版本与归档不符' };
   if (meta.sampledOhlc || bars.length !== SLOTS.length || bars.some((b,i) => b.minute !== SLOTS[i] || b.forming))
     return { skippedReason: '分钟缺柱、未收柱或仅有抽样价格' };
+  if (meta.reason === 'proof_conflict') return { skippedReason: '历史日线来源价格冲突' };
   if (!meta.finalized) return { skippedReason: '日线双源证明或分钟对账未通过' };
-  requireTradableSymbol({ ...sym, name: meta.name });
+  if (sym.kind === 'stock') {
+    const names = [meta.name, minutes.observedName(key, date, ctx.domain)].map(minuteStockName).filter(Boolean);
+    if (!names.length) return { skippedReason: '缺少已核验证券名称' };
+    if (names.some(name => !isTradableSymbol({ ...sym, name }))) return { skippedReason: '当日为 ST 或受限标的' };
+  }
   const verified = inspectMinuteDay(sym, date, { ...meta, bars }, ctx, meta.vendors);
   if (!verified.finalized || verified.minuteVersion !== meta.minuteVersion || verified.limitsEstimated)
     return { skippedReason: '分钟版本或涨跌停范围异常' };
@@ -78,7 +84,7 @@ function replayDay({ minutes, sym, ctx, options, windows }, date) {
   const { limitUp, limitDown, tick } = getExchangeLimitPrices(ref, sym.code, sym.kind, date);
   if (corporateAction && minutes.openingReference(key, date, ctx.domain)?.prevClose !== ref)
     return { skippedReason: '除权日缺少开盘前已核验的参考价' };
-  if (!(ref > 0) || Math.abs(ref - prev) > tick / 2 + 1e-8 || verified.prevClose !== ref ||
+  if (!matchesFinalClose(ref, prev, tick) || verified.prevClose !== ref ||
       verified.limitUp > limitUp || verified.limitDown < limitDown)
     return { skippedReason: '前收或限价与当日价格口径不一致' };
   const config = options(ref);

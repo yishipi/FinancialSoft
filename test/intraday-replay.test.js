@@ -12,6 +12,8 @@ import { replayMinutes, summarizeReplay } from '../src/intradayReplay.js';
 import { intradayReplayQuery } from '../src/intradayReplayService.js';
 import { latestCompletedTradingDate } from '../src/tradingClock.js';
 import { IntradayStore } from '../src/intradayStore.js';
+import { intradayChart } from '../src/intradayChart.js';
+import { IntradaySources } from '../src/market/intradaySources.js';
 
 const date = '2026-12-17';
 const at = time => Date.parse(date + 'T' + time + ':00+08:00');
@@ -154,7 +156,7 @@ const today = { date, open:10, high:10.45, low:9.8, close:10, referencePrevClose
 function seed(archive, raw = [...history,today], adjusted = raw, changes = win) {
   publish(archive,stock,raw,adjusted);
   publish(archive,benchmark,[...history,today]);
-  assert.ok(archive.minutes.saveDayBars(stock,date,{ source:'eastmoney',bars:series(changes),capturedAt:now },
+  assert.ok(archive.minutes.saveDayBars(stock,date,{ source:'eastmoney',name:'测试股份',bars:series(changes),capturedAt:now },
     archive.context(stock)));
 }
 function memory(t) {
@@ -164,6 +166,119 @@ function memory(t) {
   t.after(async () => { await archive.close();store.close(); });
   return archive;
 }
+
+test('回放按日核验真实名称，空名、纯代码、异域、过期及受限名称不能命中旧缓存', t => {
+  const a = memory(t);
+  seed(a);
+  const run = () => intradayReplayQuery(a,query);
+  assert.equal(run().pairs.length,1);
+  // 模拟旧版只存 evidence.name 的归档，独立证据表中尚无该证券。
+  a.minutes.db.exec('DELETE FROM intraday_observed_names');
+  const rename = name => a.minutes.db.prepare("UPDATE minute_day_meta SET evidence=json_set(evidence,'$.name',?)").run(name);
+  rename('');
+  assert.match(run().skippedReason,/缺少已核验/);
+  a.store.saveWatchItem({...stock,name:'当前正常'});
+  rename(stock.code);
+  const observed = { name:'盘中名称',quoteDate:date,quoteObservedAt:at('10:00') };
+  a.minutes.observeName(stock,'other',observed);
+  a.minutes.observeName(stock,'sandbox',{...observed,quoteDate:cursor,quoteObservedAt:Date.parse(cursor+'T10:00+08:00')});
+  a.minutes.observeName(stock,'sandbox',{...observed,name:'sh600789'});
+  assert.match(run().skippedReason,/缺少已核验/);
+  a.minutes.observeName(stock,'sandbox',observed);
+  assert.equal(run().pairs.length,1);
+  rename('*ST测试');
+  const stats = intradayReplayQuery(a,{ ...query,days:60 },true);
+  assert.equal(stats.skipReasons['当日为 ST 或受限标的'],1);
+  assert.equal(stats.skippedDays,60);
+  assert.equal(stats.replayedDays,0);
+  rename('正常简称');
+  a.minutes.observeName(stock,'sandbox',{...observed,name:'退市测试'});
+  a.minutes.observeName(stock,'sandbox',observed);
+  assert.match(run().skippedReason,/受限/);
+  a.minutes.db.exec("UPDATE minute_day_meta SET evidence=json_set(evidence,'$.fingerprint','old-proof')");
+  assert.match(run().skippedReason,/双源证明/);
+});
+
+test('东财盘中名称随换源保留，新浪整日不能清除受限证据或丢失普通名称',async t => {
+  for (const [name,legacy] of [['*ST样本',false],['正常股份',false],['*ST旧档',true],['旧档股份',true]]) {
+    const a = memory(t);
+    let clock = at('10:30');
+    a.now = () => clock;
+    const stamp = m => date+' '+[Math.floor(m/60),m%60].map(v=>String(v).padStart(2,'0')).join(':');
+    a.sources = new IntradaySources({now:a.now,fetchImpl:async url => {
+      if (url.includes('trends2') && clock < now) return Response.json({rc:0,data:{
+        market:1,code:stock.code,name,preClose:10,trends:SLOTS.slice(0,60).map(m=>stamp(m)+',10,10,10,10,1000,1000000')
+      }});
+      if (!url.includes('sina')) return new Response('',{status:502});
+      const rows = series(win).map(b=>({...b,day:stamp(b.minute)+':00',volume:100000,amount:b.close*100000}));
+      return new Response('var _x=('+JSON.stringify(rows)+');');
+    }});
+    publish(a,stock,history);
+    const signal = new AbortController().signal;
+    assert.equal((await intradayChart(a,{code},signal)).name,name);
+    if (legacy) a.minutes.db.exec('DELETE FROM intraday_observed_names');
+    if (name.startsWith('*')) a.minutes.observeName(stock,'sandbox',{name:'普通简称',quoteDate:date,quoteObservedAt:clock});
+    clock = now;
+    publish(a,stock,[...history,today]);
+    assert.equal(await a.archiveSymbol(stock,[date],signal),true);
+    assert.equal(a.minutes.readDay(stock,date,a.context(stock)).meta.source,'sina');
+    assert.equal(a.minutes.observedName(code,date,'sandbox'),name);
+    assert.equal(a.minutes.observedName(code,date,'gateway'),undefined);
+    const result = intradayReplayQuery(a,query);
+    assert.equal(result.skippedReason,name.startsWith('*') ? '当日为 ST 或受限标的' : '');
+  }
+});
+
+test('分钟名称证据重启后仍分域保存，受限名称不被跨日补档冲掉',async t => {
+  const root = await mkdtemp(join(tmpdir(),'finsoft-minute-name-'));
+  const path = join(root,'minutes.sqlite');
+  const a = memory(t);
+  const ctx = a.context(stock);
+  let db = new IntradayStore(path);
+  t.after(async () => { db.close(); await rm(root,{recursive:true,force:true}); });
+  const day = {source:'eastmoney',bars:series(win),name:'*ST样本',capturedAt:now};
+  assert.ok(db.saveDayBars(stock,date,day,ctx));
+  db.close();
+  db = new IntradayStore(path);
+  assert.ok(db.saveDayBars(stock,date,{...day,name:'当前名称',capturedAt:now+86400000},ctx));
+  assert.equal(db.observedName(code,date,ctx.domain),'*ST样本');
+  assert.equal(db.observedName(code,date,'gateway'),undefined);
+  assert.equal(db.observedName(code,'2026-12-18',ctx.domain),undefined);
+});
+
+test('旧证明重验冲突只更新诊断，保留分钟并清掉旧票及缓存，独立双源恢复后重新开放',async t => {
+  const a = memory(t);
+  seed(a);
+  const prior = history.at(-1);
+  const day = {source:'eastmoney',name:'历史名称',capturedAt:Date.parse(prior.date+'T15:15+08:00'),
+    bars:series().map(b=>({...b,tradeDate:prior.date,high:prior.high,low:prior.low}))};
+  a.minutes.saveDayBars(stock,prior.date,day,a.context(stock),['tencent','sina']);
+  const run = () => intradayReplayQuery(a,{...query,date:prior.date});
+  const cacheCount = () => a.minutes.db.prepare('SELECT count(*) AS n FROM intraday_replay_cache WHERE tradeDate=?').get(prior.date).n;
+  assert.equal(run().skippedReason,'');
+  assert.equal(cacheCount(),1);
+  a.minutes.db.prepare("UPDATE minute_day_meta SET evidence=json_set(evidence,'$.fingerprint','v1') WHERE tradeDate=?").run(prior.date);
+  let conflict = true;
+  a.sources = new IntradaySources({now:a.now,fetchImpl:async url => {
+    if (url.includes('fqkline')) return Response.json({code:0,data:{[code]:{day:[[prior.date,10,10,10.2,9.8,240000]]}}});
+    if (url.includes('sina')) return Response.json([{...prior,day:prior.date,high:conflict ? 10.5 : 10.2}]);
+    return new Response('',{status:502});
+  }});
+  const refresh = () => a.archiveSymbol(stock,[prior.date],new AbortController().signal);
+  const read = () => a.minutes.readDay(stock,prior.date,a.context(stock));
+  const original = read().bars;
+  assert.equal(await refresh(),false);
+  assert.equal(read().meta.reason,'proof_conflict');
+  assert.equal(read().meta.finalized,false);
+  assert.deepEqual(read().meta.vendors,[]);
+  assert.deepEqual(read().bars,original);
+  assert.equal(cacheCount(),0);
+  assert.equal(run().skippedReason,'历史日线来源价格冲突');
+  conflict = false;
+  assert.equal(await refresh(),true);
+  assert.equal(run().skippedReason,'');
+  assert.deepEqual(read().meta.vendors,['sina','tencent']);
+});
 
 test('回放缓存 · 参数、主库指纹、分钟修订、行情域变化均不能复用旧交易', t => {
   const a = memory(t);
@@ -192,6 +307,27 @@ test('回放缓存 · 参数、主库指纹、分钟修订、行情域变化均�
   assert.ok(daily().skippedReason);
 });
 
+test('60 日统计保留正常日，受限、冲突与未取到名称按天分开统计',t => {
+  const a = memory(t);
+  seed(a);
+  const ctx = a.context(stock);
+  const older = history.slice(-3);
+  for (const [index,bar] of older.entries()) {
+    const bars = SLOTS.map(minute=>({...candle(10),source:'sina',tradeDate:bar.date,minute,
+      volumeLots:1000,amount:100000,high:10.2,low:9.8}));
+    a.minutes.saveDayBars(stock,bar.date,{bars,source:'sina',capturedAt:Date.parse(bar.date+'T16:00+08:00')},
+      ctx,index === 0 ? null : ['tencent','sina']);
+  }
+  const restricted = older[1].date;
+  a.minutes.observeName(stock,'sandbox',{name:'*ST样本',quoteDate:restricted,quoteObservedAt:Date.parse(restricted+'T10:00+08:00')});
+  const stats = intradayReplayQuery(a,{...query,days:60},true);
+  assert.equal(stats.replayedDays,1);
+  assert.equal(stats.skippedDays,59);
+  assert.equal(stats.skipReasons['历史日线来源价格冲突'],1);
+  assert.equal(stats.skipReasons['当日为 ST 或受限标的'],1);
+  assert.equal(stats.skipReasons['缺少已核验证券名称'],1);
+});
+
 test('T 日收盘仅作对账，改写最后一柱与日线收盘不影响已经完成的交易',t => {
   const a = memory(t), b = memory(t);
   seed(a);
@@ -199,6 +335,22 @@ test('T 日收盘仅作对账，改写最后一柱与日线收盘不影响已经
   const first = intradayReplayQuery(a,query), changed = intradayReplayQuery(b,query);
   assert.equal(first.pairs.length,1);
   for (const key of ['orders','markers','pairs','rBreaker']) assert.deepEqual(first[key],changed[key]);
+});
+
+test('送转后理论前收与实际前收相差不到半档，分时与回放的中轴相同',async t => {
+  const a = memory(t);
+  const prior = history.at(-1);
+  const bar = {...today,...candle(7.69),referencePrevClose:7.69};
+  publish(a,stock,[prior,bar],[{...prior,...candle(7.69),high:7.85,low:7.54},
+    {...bar,exRightPreviousDate:prior.date,exRightDistribution:'10送3股'}]);
+  a.minutes.saveDayBars(stock,date,{ source:'eastmoney',name:'测试股份',capturedAt:now,
+    bars:series().map(b=>({...b,...candle(7.69)})) },a.context(stock));
+  a.minutes.observeOpen(code,'sandbox',{quoteDate:date,quoteObservedAt:at('09:25'),price:7.69,prevClose:7.69},at('09:25'));
+  const chart = await intradayChart(a,{code,date},new AbortController().signal);
+  const replay = intradayReplayQuery(a,query);
+  assert.equal(replay.skippedReason,'');
+  assert.ok(chart.rBreaker.pivot > 7.69);
+  assert.equal(chart.rBreaker.pivot,replay.rBreaker.pivot);
 });
 
 test('除权回放 · 缺开盘参考与分配证据均跳过，T+30 再派现不影响 T 的价格口径', t => {
@@ -321,8 +473,9 @@ test('实盘归档 · 异步回执、重启接续去重、撤回再触发及删�
 test('Chrome · 历史标点、实盘对照、样本提示与逐笔跳转', { skip:process.env.FINSOFT_BROWSER_TESTS !== '1' }, async t => {
   const { app } = await server(t);
   seed(app.intraday);
-  app.intraday.minutes.observeEvent({ ...stock,id:'test',positionOpenedAt:date,decisionRevision:1 },
-    { price:10,levels:{quoteDate:date,quoteObservedAt:at('10:05')} },
+  for (const time of ['09:30','10:05','13:00']) app.intraday.minutes.observeEvent(
+    { ...stock,id:'test'+time,positionOpenedAt:date,decisionRevision:1 },
+    { price:10,levels:{quoteDate:date,quoteObservedAt:at(time)} },
     { status:'eligible',action:'t_sell',effectivePolicy:'core_t0',reason:'高抛观察' },app.store.activeSourceDomain,now);
   const { chromium } = await import('playwright-core');
   const browser = await chromium.launch({ executablePath:app.sandbox.findChrome(),headless:true });
@@ -344,12 +497,13 @@ test('Chrome · 历史标点、实盘对照、样本提示与逐笔跳转', { sk
     const row = stats.locator('[data-replay-day]');
     await row.waitFor();
     assert.match(await stats.innerText(),/样本偏少/);
-    await page.waitForSelector('.kline-canvas[data-marker-count="3"]');
+    await page.waitForSelector('.kline-canvas[data-marker-count="5"]');
+    assert.match(await page.locator('[data-replay-single]').innerText(),/09:30 实观高抛[\s\S]*13:00 实观高抛/);
     assert.match(await page.locator('[data-replay-single]').innerText(),/10:05 实观高抛/);
     await page.uncheck('[data-replay-markers]');
     await page.waitForSelector('.kline-canvas[data-marker-count="0"]');
     await row.click();
-    await page.waitForSelector('.kline-canvas[data-marker-count="3"]');
+    await page.waitForSelector('.kline-canvas[data-marker-count="5"]');
     assert.equal(await page.inputValue('[data-market-dates]'),date);
     await page.route('**/api/state?health=1*',async route => {
       const response = await route.fetch();
@@ -360,7 +514,7 @@ test('Chrome · 历史标点、实盘对照、样本提示与逐笔跳转', { sk
     app.store.syncMarketMode('gateway');
     await page.waitForFunction(() => !document.querySelector('[data-replay-stats]').textContent &&
       document.querySelector('[data-replay-single]').textContent.includes('未通过'), undefined, { timeout:16000 });
-    assert.equal(await page.getAttribute('.kline-canvas','data-marker-count'),'1');
+    assert.equal(await page.getAttribute('.kline-canvas','data-marker-count'),'3');
     assert.deepEqual(errors,[]);
     assert.deepEqual(await page.evaluate(() => window.violations),[]);
   } finally { await browser.close(); }

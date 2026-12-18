@@ -823,6 +823,7 @@ export class MarketScanner {
     if (current.decisionRevision !== item.decisionRevision) {
       throw busyError('核验名称期间持仓或监控状态已变更，请再次扫描');
     }
+    this.#archive(db => db.observeName(current, this.store.activeSourceDomain, quote));
     this.store.updateWatchName(item.secid, quote.name);
     const refreshed = this.store.watchItem(item.id);
     if (!isTradableSymbol(refreshed)) {
@@ -928,6 +929,7 @@ export class MarketScanner {
       throw new AppError(message, { code: 'data_unavailable', status: 409 });
     };
     requireCurrentQuote();
+    if (!quoteUnverified) this.#archive(db => db.observeName(current, this.store.activeSourceDomain, quote));
     if (!quoteUnverified && quote.name && quote.name !== current.name) this.store.updateWatchName(current.secid, quote.name);
     const watchItem = this.store.watchItem(current.id);
     if (!isTradableSymbol(watchItem)) {

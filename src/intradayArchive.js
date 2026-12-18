@@ -29,6 +29,7 @@ export class IntradayArchive {
   #closed = false;
   #window = '';
   #attempts = new Map();
+  #recentCharts = new Map();
 
   constructor(path, store, { holidays, busy, now = Date.now, fetchImpl, sources = new IntradaySources({ now, fetchImpl }) }) {
     this.minutes = new IntradayStore(path);
@@ -48,9 +49,29 @@ export class IntradayArchive {
     return minuteContext(this.store, sym, now, this.holidays(now));
   }
 
+  /** 看图仅复用本日期已成功写入的版本。无数据、写入失败和取消均不占用刷新间隔。 */
+  async refreshChartDay(sym, date, start, record, signal, current) {
+    const fingerprint = start.forDate(date).fingerprint;
+    const key = [sym.tencentCode, date, start.domain, start.calendar, start.last, fingerprint].join('|');
+    for (const [id, entry] of this.#recentCharts) if (entry.until <= start.now) this.#recentCharts.delete(id);
+    const recent = this.#recentCharts.get(key);
+    if (recent && record?.bars.length && recent.version === record.meta.minuteVersion &&
+        recent.capturedAt === record.meta.capturedAt) return { record, context: start, cached: false };
+    const selected = await this.collectDays(sym, [date], start, signal, 'chart');
+    const context = current();
+    const day = selected.get(date);
+    const accepted = day && fingerprint === context.forDate(date).fingerprint &&
+      this.minutes.saveDayBars(sym, date, day, context);
+    const saved = this.minutes.readDay(sym, date, context);
+    if (accepted) {
+      this.#recentCharts.set(key, { until: this.now() + 10000, version: saved.meta.minuteVersion, capturedAt: day.capturedAt });
+    }
+    return { record: saved, context, cached: !accepted };
+  }
+
   /** 看盘和补档共用同一逐日质量判据，进行中的交易日允许返回盘中截面。 */
-  collectDays(sym, dates, context, signal, mode = 'archive', refresh = false) {
-    return this.sources.collect(sym, { dates, holidays: this.holidays(context.now), signal, mode, refresh,
+  collectDays(sym, dates, context, signal, mode = 'archive') {
+    return this.sources.collect(sym, { dates, holidays: this.holidays(context.now), signal, mode, domain: context.domain,
       accept(day, date) {
         const meta = inspectMinuteDay(sym, date, day, context);
         if (date > context.last) {
@@ -182,6 +203,7 @@ export class IntradayArchive {
   invalidate() {
     this.#controller?.abort();
     this.#attempts.clear();
+    this.#recentCharts.clear();
   }
 
   pause() {

@@ -3,11 +3,12 @@ import { buildDisplayScale, prepareDailyReplay } from './market/replay.js';
 /** 上海收柱分钟，上午下午各 120 槽，午休不占桶。 */
 export const SLOTS = Object.freeze(Array.from({ length: 240 }, (_, i) => i < 120 ? i + 571 : i + 661));
 
-/** 只平画已确认的零成交槽。未知缺口不推测成交，也不再累计伪全天均价。 */
+/** 指数成交额与量不能换算为点位。证券均价仅累计连续可证的收柱槽。 */
 export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = false } = {}) {
   const byMinute = new Map(bars.map(bar => [bar.minute, bar]));
   const end = isToday ? nowMinute : 900;
   const timeline = [];
+  const withAverage = meta.kind !== 'index';
   let close = meta.prevClose ?? null;
   let sum = 0, volume = 0, complete = true;
   for (const minute of SLOTS) {
@@ -20,12 +21,14 @@ export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = fal
     }
     if (bar.volumeLots > 0) {
       close = bar.close;
-      volume += bar.volumeLots;
-      sum += meta.hasAmount ? bar.amount / 100 : close * bar.volumeLots;
+      if (withAverage) {
+        volume += bar.volumeLots;
+        sum += meta.hasAmount ? bar.amount / 100 : close * bar.volumeLots;
+      }
     }
     timeline.push({ minute, close, volumeLots: bar.volumeLots, vwap: complete && volume ? sum / volume : null });
   }
-  return { timeline, vwapEstimated: !meta.hasAmount };
+  return { timeline, vwapEstimated: withAverage && !meta.hasAmount };
 }
 
 /** 分半场合成，不跨日，也不为全空的桶造柱。 */

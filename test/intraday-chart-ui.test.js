@@ -15,10 +15,11 @@ const sym = normalizeSymbol(code);
 function trends(date, count, stock = sym) {
   const rows = SLOTS.slice(0, count).map((m, i) => {
     const time = [Math.floor(m / 60), m % 60].map(n => String(n).padStart(2,'0')).join(':');
+    if (stock.kind === 'index') return [date + ' ' + time,3616,3616,3616,3616,1000,1599000].join(',');
     const price = m === 900 ? 10 : 10 + Math.round(10 * Math.sin(i / 10)) / 100;
     return [date + ' ' + time,10,price,10.1,9.9,100,price * 10000].join(',');
   });
-  return { rc: 0, data: { name: '中芯国际', market: 1, code: stock.code, preClose: 10, trends: rows } };
+  return { rc: 0, data: { name: '中芯国际', market: 1, code: stock.code, preClose: stock.kind === 'index' ? 3622.14 : 10, trends: rows } };
 }
 
 async function fixture(t) {
@@ -96,11 +97,101 @@ test('图表接口受授权保护，快查不写主库，分时与上游长周�
   const idx = await fetchChart('code=sh000001');
   assert.equal(idx.kind,'index');
   assert.equal(idx.secid,'1.000001');
+  assert.equal(idx.prevClose,3622.14);
+  assert.equal(idx.timeline[0].close,3616);
+  assert.ok(idx.timeline.every(b => b.vwap === null));
+  assert.equal(idx.vwapEstimated,false);
   assert.equal(app.store.findWatchBySecid(sym.secid),null);
   assert.equal(app.store.readMarketHistory(code),null);
   clock.now += 60000;
   clock.count++;
   assert.equal((await fetchChart('code=688981&timeframe=1m&refresh=1')).bars.length,61);
+});
+
+test('日 K 窗口失败后手动刷新可以立即恢复，成功间隔从返回时计算',async t => {
+  const { app, clock, calls } = await fixture(t);
+  const get = await client(app);
+  const load = () => get('code=688981&timeframe=1d&refresh=1');
+  clock.suspend = () => new Response('',{status:502});
+  assert.equal((await load()).status,502);
+  const failed = calls.length;
+  clock.suspend = () => {
+    clock.now += 7000;
+    return Response.json({code:0,data:{[code]:{qfqday:[[prior,10,10,10,10,1000]]}}});
+  };
+  assert.equal((await load()).status,200);
+  clock.now += 5000;
+  assert.equal((await load()).status,200);
+  assert.equal(calls.length,failed+1);
+});
+
+test('切周期复用新鲜分钟数据，跨日冷查独立取数，过收柱点不得继续画线',async t => {
+  const { app, calls, clock } = await fixture(t);
+  const raw = [{date:prior,open:10,close:10,high:10.1,low:9.9,volume:24000}];
+  app.store.publishMarketHistory(sym,{kind:sym.kind,raw,adjusted:raw,sources:['sina','sina'],priceRevision:1,
+    proofCalendar:'[]',finalizedVendors:['tencent','sina'],finalizedDate:prior,revisionDates:[]});
+  const get = await client(app);
+  const load = async (params='') => {
+    const response = await get('code=688981'+params);
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  clock.now = at('10:31') - 1000;
+  const first = await load();
+  assert.equal(first.rBreaker.pivot,10);
+  assert.equal((await load('&timeframe=1m')).cached,false);
+  const again = await load('&refresh=1');
+  assert.equal(again.cached,false);
+  assert.equal(again.rBreaker.pivot,10);
+  assert.equal(calls.length,1);
+  const older = '2026-12-15';
+  clock.suspend = () => Response.json(trends(older,240));
+  assert.equal((await load('&date='+older)).timeline.length,240);
+  assert.ok(calls.length > 1);
+  clock.now += 2000;
+  const stale = await load();
+  assert.equal(stale.behind,true);
+  assert.equal(stale.cached,true);
+  assert.equal(stale.rBreaker,undefined);
+});
+
+test('10 秒内复用分钟时重新匹配报价前收、限价和证据有效性，不重复请求',async t => {
+  const {app,clock,calls} = await fixture(t);
+  const raw = [{date:prior,open:10,close:10,high:10.1,low:9.9,volume:24000}];
+  app.store.publishMarketHistory(sym,{kind:sym.kind,raw,adjusted:raw,sources:['sina','sina'],priceRevision:1,
+    proofCalendar:'[]',finalizedVendors:['tencent','sina'],finalizedDate:prior,revisionDates:[]});
+  const get = await client(app);
+  const load = async () => (await get('code=688981')).json();
+  const quote = (prevClose,valid=true) => app.store.upsertLatestSnapshot({
+    targetKey:sym.secid,targetName:'测试股份',targetKind:'stock',capturedAt:new Date(clock.now).toISOString(),
+    id:'quote',price:10,pctChange:0,score:50,action:'hold',actionLabel:'持有',confidence:70,
+    dimensions:[],reasons:[],risks:[],llmReview:null,emailed:false,emailStatus:'',shortTerm:null,
+    levels:{quoteObservedAt:clock.now,quoteDate:day,quoteUnverified:!valid,
+      intradayEvidence:{quote:{prevClose,limitDown:7.84,limitUp:11.76}}}
+  });
+  assert.equal((await load()).rBreaker.pivot,10);
+  clock.now += 1000;
+  quote(9.8);
+  const corrected = await load();
+  assert.equal(corrected.prevClose,9.8);
+  assert.equal(corrected.limitDown,7.84);
+  assert.equal(corrected.limitUp,11.76);
+  assert.equal(corrected.rBreaker,undefined);
+  quote(9.8,false);
+  assert.equal((await load()).prevClose,10);
+  assert.equal(calls.length,1);
+  clock.now += 11000;
+  const original = trends(day,60);
+  delete original.data.preClose;
+  clock.suspend = () => Response.json(original);
+  quote(9.8);
+  assert.equal((await load()).prevClose,9.8);
+  quote(9.8,false);
+  const unverified = await load();
+  assert.equal(unverified.referenceReady,false);
+  assert.equal(unverified.prevClose,null);
+  assert.equal(unverified.rBreaker,undefined);
+  assert.equal(calls.length,2);
 });
 
 test('盘中五分钟图按核验昨收衔接已归档日，除权前收有差异时截断',async t => {
@@ -199,6 +290,161 @@ async function openPage(t,app) {
   return { page, errors };
 }
 
+test('Chrome 指数分时忽略旧接口中量纲错误的均价与估算标记',chrome,async t => {
+  const { app } = await fixture(t);
+  const { page } = await openPage(t,app);
+  await page.route('**/api/intraday/chart?*',async r => {
+    const response = await r.fetch();
+    const json = await response.json();
+    for (const row of json.timeline) row.vwap = 15.99;
+    await r.fulfill({response,json:{...json,vwapEstimated:true}});
+  });
+  await page.goto(app.launchUrl);
+  await page.fill('#quick-chart input','sh000001');
+  await page.press('#quick-chart input','Enter');
+  const read = page.locator('[data-market-panel] .kline-readout');
+  await read.filter({hasText:'3616.00'}).waitFor();
+  assert.doesNotMatch(await read.innerText(),/均|15\.99/);
+  assert.equal(await page.locator('[data-market-vwap]').isVisible(),false);
+  assert.doesNotMatch(await page.locator('[data-market-summary]').innerText(),/均价/);
+});
+
+test('Chrome 最新长周期首柱延迟时退避重查，恢复后回到正常频率，指定历史日不自动刷新',chrome,async t => {
+  const {app,clock} = await fixture(t);
+  const {page,errors} = await openPage(t,app);
+  let attempts = 0;
+  const windowDays = [prior,prior,day,day];
+  await page.goto(app.launchUrl);
+  await page.fill('#quick-chart input','688981');
+  await page.press('#quick-chart input','Enter');
+  const panel = page.locator('[data-market-panel]');
+  const summary = panel.locator('[data-market-summary]');
+  await summary.filter({hasText:day}).waitFor();
+  clock.suspend = () => {
+    const d = windowDays[attempts++];
+    return new Response('var _x=('+JSON.stringify([{day:d+' 10:30:00',open:10,high:11,low:9,close:10,volume:500,amount:5000}])+');');
+  };
+  await panel.locator('[data-period="60m"]').click();
+  await summary.filter({hasText:'尚无当日柱'}).waitFor();
+  const advance = async (seconds, expectRequest) => {
+    const response = expectRequest && page.waitForResponse(r=>r.url().includes('/api/intraday/chart?'));
+    const health = page.waitForResponse(r=>r.url().includes('/api/state?health'));
+    clock.now += seconds*1000;
+    await page.clock.fastForward(seconds*1000);
+    await (await health).finished();
+    if (response) {
+      await (await response).finished();
+      await panel.locator('[data-market-status]').filter({hasText:'正在刷新'}).waitFor({state:'hidden'});
+    }
+  };
+  await advance(21,true);
+  assert.equal(attempts,2);
+  await advance(21,false);
+  assert.equal(attempts,2);
+  await advance(21,true);
+  await summary.filter({hasText:day}).waitFor();
+  assert.doesNotMatch(await summary.innerText(),/尚无当日柱/);
+  await advance(21,true);
+  assert.equal(attempts,4);
+  clock.suspend = null;
+  await panel.locator('[data-market-dates]').selectOption(prior);
+  await summary.filter({hasText:prior}).waitFor();
+  let reloads = 0;
+  page.on('request',r=>{ if (r.url().includes('/api/intraday/chart?')) reloads++; });
+  await advance(125,false);
+  assert.equal(reloads,0);
+  assert.deepEqual(errors,[]);
+});
+
+test('Chrome 开盘跨界 409 自动重选最新日期，连续跨界只重试一次',chrome,async t => {
+  const {app,clock} = await fixture(t);
+  clock.now = at('09:29');
+  clock.suspend = () => {
+    clock.now = at('09:31');
+    clock.suspend = null;
+    clock.count = 1;
+    return Response.json(trends(prior,240));
+  };
+  const {page,errors} = await openPage(t,app);
+  const statuses = [];
+  page.on('response',r=>{ if (r.url().includes('/api/intraday/chart?')) statuses.push(r.status()); });
+  await page.goto(app.launchUrl);
+  await page.fill('#quick-chart input','600789');
+  await page.press('#quick-chart input','Enter');
+  const panel = page.locator('[data-market-panel]');
+  await panel.locator('[data-market-summary]').filter({hasText:day}).waitFor();
+  assert.deepEqual(statuses,[409,200]);
+  await page.route('**/api/intraday/chart?*',r=>r.fulfill({status:409,json:{code:'chart_changed',error:'再次跨界'}}));
+  await panel.locator('[data-market-refresh]').click();
+  await panel.locator('[data-market-status]').filter({hasText:'再次跨界'}).waitFor();
+  const health = page.waitForResponse(r=>r.url().includes('/api/state?health'));
+  await page.clock.fastForward(45000);
+  await (await health).finished();
+  assert.deepEqual(statuses,[409,200,409,409]);
+  assert.deepEqual(errors,[]);
+});
+
+test('Chrome 最新图表定稿、加载失败及盘后停止请求，午后恢复长周期刷新',chrome,async t => {
+  const {app,clock} = await fixture(t);
+  const {page,errors} = await openPage(t,app);
+  let requests = 0, fail = false;
+  await page.route('**/api/intraday/chart?*', async route => {
+    requests++;
+    if (fail) return route.fulfill({status:502,json:{error:'不可用'}});
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({response,json:{...json,finalized:json.timeframe === 'timeline'}});
+  });
+  await page.goto(app.launchUrl);
+  await page.fill('#quick-chart input','688981');
+  await page.press('#quick-chart input','Enter');
+  const panel = page.locator('[data-market-panel]');
+  const summary = panel.locator('[data-market-summary]');
+  await summary.filter({hasText:'已核验'}).waitFor();
+  const tick = async ms => {
+    const health = page.waitForResponse(r => r.url().includes('/api/state?health=1'));
+    await page.clock.fastForward(ms);
+    await (await health).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  };
+  await tick(22000);
+  assert.equal(requests,1);
+  fail = true;
+  await panel.locator('[data-market-refresh]').click();
+  await panel.locator('[data-market-status]').filter({hasNotText:'加载'}).waitFor();
+  await summary.waitFor({state:'hidden'});
+  await tick(22000);
+  await tick(22000);
+  assert.equal(requests,2);
+  clock.now = at('12:30');
+  await tick(9000);
+  fail = false;
+  await panel.locator('[data-period="60m"]').click();
+  await summary.filter({hasText:'上游只读'}).waitFor();
+  await tick(22000);
+  assert.equal(requests,3);
+  clock.now = at('13:01');
+  const resumed = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+  await tick(9000);
+  await (await resumed).finished();
+  await panel.locator('[data-market-status]').filter({hasText:'正在刷新'}).waitFor({state:'hidden'});
+  assert.equal(requests,4);
+  for (const [index,time] of ['15:00','15:05','15:12'].entries()) {
+    clock.now = at(time);
+    const once = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+    await tick(9000);
+    await (await once).finished();
+    await panel.locator('[data-market-status]').filter({hasText:'正在刷新'}).waitFor({state:'hidden'});
+    await tick(22000);
+    assert.equal(requests,5+index);
+  }
+  clock.now = at('17:00');
+  await tick(9000);
+  await tick(22000);
+  assert.equal(requests,7);
+  assert.deepEqual(errors,[]);
+});
+
 test('Chrome 快查、定时更新、上海时标、日 K 钻取和历史快翻、加自选与移动布局',chrome,async t => {
   const {app,clock,calls} = await fixture(t);
   const {page,errors} = await openPage(t,app);
@@ -211,6 +457,10 @@ test('Chrome 快查、定时更新、上海时标、日 K 钻取和历史快翻�
   const read = panel.locator('.kline-readout');
   await canvas.waitFor();
   await read.filter({hasText:'10:30'}).waitFor();
+  await panel.locator('[data-market-vwap]').uncheck();
+  assert.doesNotMatch(await read.innerText(),/均/);
+  await panel.locator('[data-market-vwap]').check();
+  assert.match(await read.innerText(),/均/);
   await page.waitForFunction(() => ['0.00%','10.00','15:00'].every(s => window.__ticks.includes(s)));
   assert.equal(await page.locator('[data-detail-body]').isVisible(),false);
   await canvas.evaluate(el => { window.chartCanvas = el; });

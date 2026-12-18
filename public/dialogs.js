@@ -90,7 +90,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
   }
 
-  /** 看盘与实时持仓区相互独立，健康轮询只同步资格与图层。 */
+  /** 图表跟随服务端上海交易阶段。健康轮询只在交易阶段或上下文改变时唤醒加载。 */
   function mountMarketPanel(view, initial) {
     const panel = editorFields.querySelector('[data-market-panel]');
     const body = editorFields.querySelector('[data-detail-body]');
@@ -99,6 +99,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const periods = panel.querySelectorAll('[data-period]');
     const message = find('status'), join = find('join'), dates = find('dates');
     let selected = initial, timeframe = 'timeline', date = '', timer, controller, chart, payload, mountedKey;
+    let failed = false, laggingWindows = 0;
     const visible = () => detail === view && selected && editor.open && !document.hidden && !state.offline &&
       !view.blocked && (view.health ?? state.data)?.capabilities?.intradayCharts;
 
@@ -113,6 +114,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       find('layers').hidden = join.hidden = true;
     }
     function stop(keepStats = false) {
+      failed = false;
+      laggingWindows = 0;
       replay.cancel(keepStats);
       clearTimeout(timer);
       timer = null;
@@ -144,7 +147,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
           lines.push([label, payload.rBreaker[key], '#0d9488']);
         }
       }
-      find('vwap').parentElement.hidden = timeframe !== 'timeline';
+      find('vwap').parentElement.hidden = timeframe !== 'timeline' || payload.kind === 'index';
       find('layers').hidden = timeframe !== 'timeline' && !holding;
       chart.layers({ vwap: find('vwap').checked, lines });
     }
@@ -164,6 +167,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       }
       const source = { eastmoney: '东方财富', sina: '新浪', tencent: '腾讯', local: '本地日线' }[data.source] || data.source;
       const notes = [data.date, source, data.basis === 'qfq' ? '前复权' : '原价'];
+      const waiting = waitingForToday(data);
+      laggingWindows = waiting ? Math.min(laggingWindows + 1, 4) : 0;
+      if (waiting && ['morning','afternoon'].includes(refreshPhase())) notes.push('尚无当日柱，等待更新');
       if (data.historicalUpstreamOnly) notes.push('上游只读 · 未定稿');
       else if (data.finalized) notes.push('已核验');
       else notes.push(data.reason === 'daily_changed' ? '日线已变更 · 待复核' : '未定稿 · 仅供看图');
@@ -172,7 +178,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (data.referenceReady === false) notes.push('前收待核验');
       if (data.bars.at(-1)?.forming) notes.push('末柱形成中');
       if (data.sampledOhlc) notes.push('高低价为抽样值');
-      if (data.vwapEstimated) notes.push('均价为估算');
+      if (data.kind !== 'index' && data.vwapEstimated) notes.push('均价为估算');
       if (data.exRightTruncatedAt) notes.push('口径断点，已从 ' + data.exRightTruncatedAt + ' 截取');
       if (timeframe === 'timeline' && data.timeline.some(b => b.missing)) notes.push('部分分钟缺失');
       find('summary').textContent = notes.join(' · ');
@@ -188,8 +194,41 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       replay.update(chart, data, (view.health ?? state.data)?.capabilities?.intradayReplay, Boolean(date));
     }
 
-    async function load(refresh = false) {
+    // 15:00、日线定稿及补档启动各复查一次，盘后不持续请求。只读窗口也可能含当日行情。
+    function refreshPhase() {
+      const { phase, time } = (view.health ?? state.data)?.scanner?.session ?? {};
+      const minute = time?.minutesOfDay;
+      if (phase === 'morning' || (phase === 'afternoon' && minute < 900)) return phase;
+      if ((phase === 'afternoon' || phase === 'closed') && minute >= 900 && minute <= 912) {
+        if (minute < 905) return 'closing';
+        return minute < 912 ? 'settling' : 'archive';
+      }
+      return '';
+    }
+    // “最新”是查询意图。首根长周期柱尚未返回时，末柱日期仍然是上一交易日。
+    function waitingForToday(data) {
+      return !date && ['15m','30m','60m'].includes(timeframe) && data.historicalUpstreamOnly &&
+        data.date < (view.health ?? state.data)?.serverDate;
+    }
+    function canRefresh() {
+      const today = (view.health ?? state.data)?.serverDate;
+      return visible() && timeframe !== '1d' && (!date || date === today) &&
+        payload && !payload.finalized && (payload.date === today || waitingForToday(payload));
+    }
+    function schedule() {
+      const phase = refreshPhase();
+      if (!canRefresh() || (phase !== 'morning' && phase !== 'afternoon')) {
+        clearTimeout(timer);
+        timer = null;
+      } else if (!timer && !controller) {
+        // 缺当日柱时按 20、40、80、120 秒退避；出现当日柱后恢复常规频率。
+        const delay = Math.min(120000, 20000 * 2 ** Math.max(0, laggingWindows - 1));
+        timer = setTimeout(() => load(true), delay);
+      }
+    }
+    async function load(refresh = false, allowReselect = true) {
       if (!visible()) return;
+      failed = false;
       clearTimeout(timer);
       timer = null;
       controller?.abort();
@@ -202,13 +241,16 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       } catch (error) {
         if (controller !== request || !visible()) return;
         clearChart();
+        // 服务端已确认上下文跨界，最新图可按新的服务器时间重选一次。历史请求不改选日。
+        if (allowReselect && !date && error.status === 409 && error.code === 'chart_changed') {
+          return load(true, false);
+        }
+        failed = true;
         message.textContent = error.message;
       } finally {
         if (controller === request) {
           controller = null;
-          const today = (view.health ?? state.data)?.serverDate;
-          if (visible() && (!date || (date === today && !payload?.finalized)) && timeframe !== '1d')
-            timer = setTimeout(() => load(true), 20000);
+          schedule();
         }
       }
     }
@@ -221,9 +263,12 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       void load();
     }
     // 切域、跨日或回放能力变更后，历史图也要重新读取。普通健康轮询只更新持仓线。
-    let contextKey;
+    let contextKey, lastPhase;
     function sync() {
       const health = view.health ?? state.data;
+      const phase = refreshPhase();
+      const entered = phase && phase !== lastPhase;
+      lastPhase = phase;
       const nextKey = JSON.stringify([health?.serverDate, health?.dataEngine, health?.marketGateway?.mode,
         health?.capabilities?.intradayReplay]);
       if (contextKey && nextKey !== contextKey) stop();
@@ -231,8 +276,13 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (!visible()) {
         stop();
         message.textContent = state.offline ? '服务离线，行情图表已暂停' : '行情已暂停，请重新核验';
-      } else if (payload) layers();
-      else if (!controller && !timer) void load();
+      } else if (payload && !controller && entered && timeframe !== '1d' &&
+          (canRefresh() || (!date && (phase === 'morning' || phase === 'afternoon') && payload.date !== health.serverDate))) {
+        void load(true);
+      } else if (payload) {
+        layers();
+        schedule();
+      } else if (!controller && !failed) void load();
     }
     function switchTab(active) {
       selected = active;

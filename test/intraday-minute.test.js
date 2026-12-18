@@ -32,6 +32,18 @@ test('OCR 北交所分钟能力不影响日线双源取证',async () => {
   assert.deepEqual(proof.get(today),new Set(['eastmoney','tencent']));
 });
 
+test('无成交额时仅股票和 ETF 估算均价，指数不画估算线', () => {
+  const bars = [{ minute:571,close:3600,volumeLots:100 }];
+  const index = buildTimelineSeries(bars,{kind:'index',hasAmount:false});
+  assert.equal(index.vwapEstimated,false);
+  assert.equal(index.timeline[0].vwap,null);
+  for (const kind of ['stock','etf']) {
+    const security = buildTimelineSeries(bars,{kind,hasAmount:false});
+    assert.equal(security.vwapEstimated,true);
+    assert.equal(security.timeline[0].vwap,3600);
+  }
+});
+
 test('OCR 午休保留上午收柱，未收齐末桶标形成中，缺尾不伪装完整', () => {
   const body = 'var _x=(' + JSON.stringify(['10:30','11:30','14:00'].map(time => ({
     day:today+' '+time+':00',open:10, high:10, low:10, close:10, volume:100, amount:1000
@@ -204,6 +216,25 @@ test('跨日仿射只使用已核验事件，未解释断点及 ETF 截断，单
   }
 });
 
+test('历史补证按日隔离，第三票不能覆盖冲突，也不能忽视同批较晚出现的反证', async () => {
+  const window = dates.slice(0, 3);
+  const sources = new IntradaySources({ now: () => now, fetchImpl: async url => {
+    if (url.includes('fqkline')) return Response.json({ code:0, data:{ sh688981:{
+      day:window.map(d => [d,10,10,10,10,24100]) } } });
+    if (url.includes('sina')) return Response.json(window.slice(0,2).map((day,i) => ({
+      ...daily(day), day, high:i === 0 ? 10.5 : 10 })));
+    return Response.json({ data:{ market:1, code:stock.code,
+      klines:window.map((d,i) => d + ',10,10,' + (i === 1 ? 10.5 : 10) + ',10,241') } });
+  } });
+  const result = await sources.proveHistory(stock, window.map(daily));
+  assert.equal(result.get(window[0]), null);
+  assert.equal(result.get(window[1]), null);
+  assert.deepEqual(result.get(window[2]), new Set(['tencent','eastmoney']));
+  const days = parseMinuteDays('eastmoney',stock,east(dates.flatMap(rows),{name:'今日名称'}),now);
+  assert.equal(days.get(today).name,'今日名称');
+  assert.equal(days.get(window[0]).name,'');
+});
+
 test('历史逐日双源取证并排除其中一家不一致日，主库原样保留', async t => {
   const calls = [];
   const source = new IntradaySources({ now: () => now, fetchImpl: async url => {
@@ -219,7 +250,7 @@ test('历史逐日双源取证并排除其中一家不一致日，主库原样�
   const before = store.readMarketHistory(stock.tencentCode);
   await archive.archiveSymbol(stock, dates, new AbortController().signal);
   assert.equal(calls.filter(url => url.includes('trends2') && url.includes('ndays=5') && url.includes('iscr=0')).length, 1);
-  assert.equal(read(dates[0]).meta.reason, 'proof_pending');
+  assert.equal(read(dates[0]).meta.reason, 'proof_conflict');
   for (const date of dates.slice(1)) {
     assert.equal(read(date).meta.finalized, true);
     assert.deepEqual(read(date).meta.vendors, ['sina','tencent']);
@@ -259,27 +290,29 @@ test('整日事务失败回滚，较早响应不覆盖，过期只清临时数�
   const { archive, read } = setup(t);
   const { minutes } = archive;
   const ctx = archive.context(stock);
-  const base = day(today);
+  const base = { ...day(today),name:'当日简称' };
   minutes.saveDayBars(stock, today, base, ctx);
   assert.equal(minutes.saveDayBars(stock,today,{ ...base, capturedAt: now - 1 },ctx),false);
   minutes.db.exec("CREATE TRIGGER fail_midday BEFORE INSERT ON minute_bars WHEN NEW.minute=690 BEGIN SELECT RAISE(ABORT,'midday'); END");
-  assert.throws(() => minutes.saveDayBars(stock,today,{ ...base,capturedAt: now + 1 },ctx),/midday/);
+  assert.throws(() => minutes.saveDayBars(stock,today,{ ...base,name:'*ST失败候选',capturedAt: now + 1 },ctx),/midday/);
+  assert.equal(minutes.observedName(stock.tencentCode,today,ctx.domain),'当日简称');
   assert.equal(read().meta.capturedAt,now);
   assert.equal(read().bars.length,240);
   minutes.pruneUnwatched(new Set([stock.tencentCode]),60,'2027-03-01');
   assert.equal(read().bars.length,240);
   minutes.pruneUnwatched(new Set(),60,'2027-03-01');
   assert.equal(read(),null);
+  assert.equal(minutes.observedName(stock.tencentCode,today,ctx.domain),undefined);
 });
 
-test('合并订阅，末位脱离才取消，主动强刷节流', async () => {
+test('合并订阅，末位脱离才取消，取消后允许立即重试', async () => {
   const calls = [];
   const sources = new IntradaySources({ now: () => now, fetchImpl: (url,{ signal }) => {
     calls.push(signal);
     return new Promise((_,reject) => signal.addEventListener('abort', () => reject(signal.reason)));
   } });
   const a = new AbortController(), b = new AbortController();
-  const request = signal => sources.collect(stock, { dates, signal, refresh: true });
+  const request = signal => sources.collect(stock, { dates, signal, mode:'chart' });
   const p1 = request(a.signal), p2 = request(b.signal);
   assert.equal(calls.length, 1);
   a.abort();
@@ -288,9 +321,12 @@ test('合并订阅，末位脱离才取消，主动强刷节流', async () => {
   b.abort();
   await assert.rejects(p2, { name: 'AbortError' });
   assert.equal(calls[0].aborted, true);
+  const retry = new AbortController();
+  const next = request(retry.signal);
+  assert.equal(calls.length,2);
+  retry.abort();
+  await assert.rejects(next, { name:'AbortError' });
   await sources.close();
-  assert.equal((await request()).size,0);
-  assert.equal(calls.length,1);
 });
 
 test('调度忙时顺延，切域阻止在途归档落库', async t => {
