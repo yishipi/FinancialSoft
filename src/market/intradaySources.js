@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { hasValidOhlc, isBarDate } from '../input.js';
 import { getShanghaiTime, tradingDateEvidence, tradingDateState } from '../tradingClock.js';
 import { priceTick } from '../priceBasis.js';
@@ -105,6 +106,8 @@ export function parseMinuteDays(id, sym, body, now, holidays = [], width = 1) {
   return result;
 }
 
+const SOCKET_RETRY_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE']);
+
 /** 只读直连。按标的和请求窗口合并上游请求，最后一位订阅者离开后才中止。 */
 export class IntradaySources {
   #pending = new Map();
@@ -142,13 +145,24 @@ export class IntradaySources {
 
   async #read(id, sym, multi, width, holidays, signal) {
     const [headers, url] = endpoint(id, sym, multi, width);
-    const started = this.now();
-    try {
-      const response = await this.get(url, { headers, signal });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const started = this.now();
+      const wallStart = performance.now();
       try {
-        if (response.ok()) return parseMinuteDays(id, sym, await response.text(), started, holidays, width);
-      } finally { await response.dispose(); }
-    } catch { signal.throwIfAborted(); }
+        const response = await this.get(url, { headers, signal });
+        try {
+          if (response.ok()) return parseMinuteDays(id, sym, await response.text(), started, holidays, width);
+          return new Map();
+        } finally { await response.dispose(); }
+      } catch (error) {
+        signal?.throwIfAborted();
+        const code = error?.cause?.code || error?.code;
+        const fastSocketReset = id === 'eastmoney' && attempt === 0 && SOCKET_RETRY_CODES.has(code) &&
+          Math.max(this.now() - started, performance.now() - wallStart) < 2000;
+        if (!fastSocketReset) return new Map();
+        try { await sleep(150, undefined, { signal }); } catch { signal?.throwIfAborted(); return new Map(); }
+      }
+    }
     return new Map();
   }
 

@@ -29,6 +29,13 @@ export function minuteStockName(value) {
 const minuteVersion = bars => digest(bars.map(b =>
   [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]));
 
+/** 按上海已收分钟槽计算当前应有末槽，午休维持 11:30（690），盘后维持 15:00（900）。 */
+export function expectedLastSlot(date, now) {
+  const clock = getShanghaiTime(now);
+  const end = date === clock.dateStr ? clock.minutesOfDay : 900;
+  return SLOTS.findLast(m => m <= end) ?? 0;
+}
+
 /** 按上海已收分钟槽衡量覆盖。午休不增加应有根数，形成中的柱不抵扣缺口。 */
 export function minuteCoverage(date, bars, now) {
   const clock = getShanghaiTime(now);
@@ -344,8 +351,14 @@ export class IntradayStore {
         return false;
       }
       if (prev.reason === 'proof_conflict' && !meta.finalized && prev.minuteVersion === meta.minuteVersion) return false;
-      if (!meta.finalized && (prev.lastMinute > meta.lastMinute || prev.barCount > bars.length ||
-          (!prev.sampledOhlc && meta.sampledOhlc && prev.barCount === bars.length))) return false;
+      const sameSpan = prev.lastMinute === meta.lastMinute && prev.barCount === bars.length;
+      const degrades = (!prev.sampledOhlc && meta.sampledOhlc) ||
+        (!prev.forming && (
+          meta.forming ||
+          (prev.referenceObserved && !meta.referenceObserved) ||
+          (!prev.limitsEstimated && meta.limitsEstimated)
+        ));
+      if (!meta.finalized && (prev.lastMinute > meta.lastMinute || prev.barCount > bars.length || (sameSpan && degrades))) return false;
     }
     this.#write(() => {
       // 换源覆盖整日前先迁入旧版只保存在 evidence 中的当日名称，严禁跨域搬用。

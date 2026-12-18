@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isTradableSymbol } from './input.js';
 import { getShanghaiTime, latestCompletedTradingDate } from './tradingClock.js';
 import { IntradaySources } from './market/intradaySources.js';
-import { inspectMinuteDay, IntradayStore, minuteContext, minuteCoverage, retentionCutoff } from './intradayStore.js';
+import { expectedLastSlot, inspectMinuteDay, IntradayStore, minuteContext, minuteCoverage, retentionCutoff } from './intradayStore.js';
 
 const proofWindow = (ctx, dates) => JSON.stringify(dates.map(date => ctx.forDate(date).fingerprint));
 
@@ -118,14 +118,17 @@ export class IntradayArchive {
     return minuteContext(this.store, sym, now, this.holidays(now));
   }
 
-  /** 看图仅复用本日期已成功写入的版本。无数据、写入失败和取消均不占用刷新间隔。 */
+  /** 看图仅复用本日期已成功写入的版本。跨过新收柱槽立刻穿透，滞后数据缩短冷却至 3 秒防请求风暴。 */
   async refreshChartDay(sym, date, start, record, signal, current) {
     const fingerprint = start.forDate(date).fingerprint;
     const key = [sym.tencentCode, date, start.domain, start.calendar, start.last, fingerprint].join('|');
     for (const [id, entry] of this.#recentCharts) if (entry.until <= start.now) this.#recentCharts.delete(id);
     const recent = this.#recentCharts.get(key);
+    const slotMinute = expectedLastSlot(date, start.now);
     if (recent && record?.bars.length && recent.version === record.meta.minuteVersion &&
-        recent.capturedAt === record.meta.capturedAt) return { record, context: start, cached: false };
+        recent.capturedAt === record.meta.capturedAt && slotMinute <= recent.slotMinute) {
+      return { record, context: start, cached: false };
+    }
     const selected = await this.collectDays(sym, [date], start, signal, 'chart');
     const context = current();
     const day = selected.get(date);
@@ -133,7 +136,13 @@ export class IntradayArchive {
       this.minutes.saveDayBars(sym, date, day, context);
     const saved = this.minutes.readDay(sym, date, context);
     if (accepted) {
-      this.#recentCharts.set(key, { until: this.now() + 10000, version: saved.meta.minuteVersion, capturedAt: day.capturedAt });
+      const behind = minuteCoverage(date, saved.bars, context.now).behind;
+      this.#recentCharts.set(key, {
+        until: this.now() + (behind ? 3000 : 10000),
+        version: saved.meta.minuteVersion,
+        capturedAt: day.capturedAt,
+        slotMinute: expectedLastSlot(date, day.capturedAt)
+      });
     }
     return { record: saved, context, cached: !accepted };
   }

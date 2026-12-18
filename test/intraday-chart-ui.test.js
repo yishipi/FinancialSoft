@@ -579,3 +579,199 @@ test('Chrome 旧端隐藏、隐藏页面和离线暂停、拒绝 ST、切页和�
 function requestTimeout(ms) {
   return new Promise((_,reject) => setTimeout(() => reject(new Error('图表请求或取消超时')),ms).unref());
 }
+
+test('午休与跨槽补刷：#recentCharts 跨新分钟槽立刻穿透、同槽 forming 复用不风暴、behind 缩至 3 秒冷却', async t => {
+  const { app, clock, calls } = await fixture(t);
+  const get = await client(app);
+  clock.now = Date.parse(day + 'T11:29:55+08:00');
+  clock.count = 120; // 11:29:55 时 11:30 柱标记为 forming=true
+  const first = await (await get('code=688981')).json();
+  assert.equal(first.bars.at(-1).minute, 690);
+  assert.equal(first.bars.at(-1).forming, true);
+  const c1 = calls.length;
+
+  // 同分钟槽（11:29:57）即使末柱 forming=true 仍复用 10 秒短缓存，禁止 0ms 风暴
+  clock.now = Date.parse(day + 'T11:29:57+08:00');
+  await get('code=688981&refresh=1');
+  assert.equal(calls.length, c1);
+
+  // 跨过 11:30:01（应有末槽 689 -> 690）即使在 10 秒内也立刻穿透拉取已收柱的 11:30
+  clock.now = Date.parse(day + 'T11:30:01+08:00');
+  const settled = await (await get('code=688981&refresh=1')).json();
+  assert.ok(calls.length > c1);
+  assert.equal(settled.bars.at(-1).minute, 690);
+  assert.equal(settled.bars.at(-1).forming, undefined);
+  assert.equal(settled.behind, false);
+
+  // 午休 11:31 落盘滞后（119 根）时启用 3 秒短冷却：+1s 复用防三源风暴，+4s 穿透补齐 120 根
+  clock.now = Date.parse(day + 'T11:31:00+08:00');
+  const other = '600789';
+  clock.count = 119;
+  const lag = await (await get('code=' + other)).json();
+  assert.equal(lag.behind, true);
+  assert.equal(lag.bars.length, 119);
+  const cLag = calls.length;
+
+  clock.now = Date.parse(day + 'T11:31:01+08:00');
+  await get('code=' + other + '&refresh=1');
+  assert.equal(calls.length, cLag);
+
+  clock.now = Date.parse(day + 'T11:31:04+08:00');
+  clock.count = 120;
+  const fixed = await (await get('code=' + other + '&refresh=1')).json();
+  assert.ok(calls.length > cLag);
+  assert.equal(fixed.behind, false);
+  assert.equal(fixed.bars.length, 120);
+});
+
+test('午休质量不降级保护：saveDayBars 拒绝腾讯抽样覆盖非抽样 forming，拒绝新浪同跨度抹掉东财前收', async t => {
+  const { app, clock } = await fixture(t);
+  clock.now = Date.parse(day + 'T11:29:55+08:00');
+  const emForming = parseMinuteDays('eastmoney', sym, JSON.stringify(trends(day, 120)), clock.now).get(day);
+  assert.equal(emForming.bars.at(-1).forming, true);
+  assert.equal(app.intraday.minutes.saveDayBars(sym, day, emForming, app.intraday.context(sym)), true);
+
+  // 11:30:10 腾讯抽样源尝试以同跨度 120 根（forming=false）覆盖东财非抽样 forming -> 必须拒绝
+  clock.now = Date.parse(day + 'T11:30:10+08:00');
+  const qqRows = SLOTS.slice(0, 120).map(m => [
+    day.replace(/-/g, '') + String(Math.floor(m / 60)).padStart(2, '0') + String(m % 60).padStart(2, '0'),
+    '10', '10', '10.1', '9.9', '100'
+  ]);
+  const qqSettled = parseMinuteDays('tencent', sym, JSON.stringify({ code: 0, data: { [code]: { m1: qqRows } } }), clock.now).get(day);
+  assert.equal(qqSettled.bars.length, 120);
+  assert.equal(app.intraday.minutes.saveDayBars(sym, day, qqSettled, app.intraday.context(sym)), false);
+  assert.equal(app.intraday.minutes.readDay(sym, day, app.intraday.context(sym)).meta.source, 'eastmoney');
+
+  // 东财自身 11:30:20 已收柱（含 preClose=10）可正常升级覆盖 forming
+  clock.now = Date.parse(day + 'T11:30:20+08:00');
+  const emSettled = parseMinuteDays('eastmoney', sym, JSON.stringify(trends(day, 120)), clock.now).get(day);
+  assert.equal(emSettled.bars.at(-1).forming, undefined);
+  assert.equal(app.intraday.minutes.saveDayBars(sym, day, emSettled, app.intraday.context(sym)), true);
+
+  // 11:31:05 东财断连降级到新浪（无 preClose，同跨度 120 根）-> 拒绝降级覆写，保住东财昨收与百分比轴
+  clock.now = Date.parse(day + 'T11:31:05+08:00');
+  const sinaRows = SLOTS.slice(0, 120).map(m => ({
+    day: `${day} ${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}:00`,
+    open: 10, high: 10.1, low: 9.9, close: 10, volume: 10000, amount: 100000
+  }));
+  const sinaSame = parseMinuteDays('sina', sym, 'var _x=(' + JSON.stringify(sinaRows) + ');', clock.now).get(day);
+  assert.equal(app.intraday.minutes.saveDayBars(sym, day, sinaSame, app.intraday.context(sym)), false);
+  const kept = app.intraday.minutes.readDay(sym, day, app.intraday.context(sym));
+  assert.equal(kept.meta.source, 'eastmoney');
+  assert.equal(kept.meta.referenceObserved, true);
+  assert.equal(kept.meta.prevClose, 10);
+});
+
+test('东财快速 UND_ERR_SOCKET 断连重试 1 次恢复，HTTP 502 不重试东财', async t => {
+  const { app, clock } = await fixture(t);
+  const get = await client(app);
+  clock.now = at('12:30');
+  clock.count = 120;
+  let emCalls = 0, sinaCalls = 0, mode = 'socket_once';
+  clock.suspend = url => {
+    // clock.suspend 仅收 signal，改用 app.intraday.sources.get 包装更精确，见下方直接验证
+    return Response.json(trends(day, 120));
+  };
+  clock.suspend = null;
+  const origGet = app.intraday.sources.get;
+  app.intraday.sources.get = async (url, opts) => {
+    if (url.includes('trends2')) {
+      emCalls++;
+      if (mode === 'socket_once' && emCalls === 1) {
+        const err = new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+        throw err;
+      }
+      if (mode === 'http_502') return { ok: () => false, status: () => 502, text: async () => '', dispose: async () => {} };
+    }
+    if (url.includes('sina')) sinaCalls++;
+    return origGet(url, opts);
+  };
+  const okRes = await (await get('code=688981&refresh=1')).json();
+  assert.equal(emCalls, 2);
+  assert.equal(sinaCalls, 0);
+  assert.equal(okRes.source, 'eastmoney');
+  assert.equal(okRes.prevClose, 10);
+  assert.equal(okRes.bars.length, 120);
+
+  // HTTP 502 不对东财重试，直接走下一源
+  mode = 'http_502';
+  emCalls = 0;
+  sinaCalls = 0;
+  await get('code=600789&refresh=1');
+  assert.equal(emCalls, 1);
+  assert.equal(sinaCalls, 1);
+});
+
+test('Chrome 午休 11:31 自动收口补刷、有界 2 次退避后停刷，且在途请求不吞阶段切换', chrome, async t => {
+  const { app, clock } = await fixture(t);
+  clock.now = Date.parse(day + 'T11:29:50+08:00');
+  clock.count = 119;
+  const { page, errors } = await openPage(t, app);
+  const requests = [];
+  let holdFirst;
+  let blockOnce = false;
+  await page.route('**/api/intraday/chart?*', async route => {
+    requests.push(clock.now);
+    if (blockOnce) {
+      blockOnce = false;
+      await new Promise(resolve => { holdFirst = resolve; });
+    }
+    await route.continue();
+  });
+  await page.goto(app.launchUrl);
+  await page.locator('[data-news-chart="sh688981"]').click();
+  const panel = page.locator('[data-market-panel]');
+  const summary = panel.locator('[data-market-summary]');
+  await summary.filter({ hasText: '未定稿' }).waitFor();
+  assert.equal(requests.length, 1);
+
+  const tick = async ms => {
+    const health = page.waitForResponse(r => r.url().includes('/api/state?health=1'));
+    await page.clock.fastForward(ms);
+    await (await health).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  };
+
+  // 11:30:55 发起在途请求，期间 11:31:05 进入 midday_break -> 不可吞掉 midday_close 收口补刷
+  blockOnce = true;
+  clock.now = Date.parse(day + 'T11:30:55+08:00');
+  const inflightClick = panel.locator('[data-market-refresh]').click();
+  await page.waitForFunction(() => document.querySelector('[data-market-status]')?.textContent?.includes('正在刷新'));
+  await inflightClick;
+  clock.now = Date.parse(day + 'T11:31:05+08:00');
+  await tick(9000);
+  // 释放旧在途请求（返回 119 根滞后），应自动补发 midday_close 收口复查
+  const afterClose = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+  holdFirst();
+  await (await afterClose).finished();
+  await panel.locator('[data-market-status]').filter({ hasText: '正在刷新' }).waitFor({ state: 'hidden' });
+  assert.equal(requests.length, 3); // 初始1 + 手动在途1 + midday_close 收口补刷1
+
+  // 仍返回 119 根滞后：有界重试 2 次（+15s、+30s），之后彻底停止（再过 60s 零请求）
+  const r1 = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+  clock.now += 16000;
+  await page.clock.fastForward(16000);
+  await (await r1).finished();
+  assert.equal(requests.length, 4);
+
+  const r2 = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+  clock.now += 31000;
+  await page.clock.fastForward(31000);
+  await (await r2).finished();
+  assert.equal(requests.length, 5);
+
+  clock.now += 65000;
+  await page.clock.fastForward(65000);
+  assert.equal(requests.length, 5, '午休有界重试耗尽后应停止轮询');
+
+  // 模拟补齐 120 根：点刷新重置计数后，拿到 11:30（behind=false）不再触发重试
+  clock.count = 120;
+  const manual = page.waitForResponse(r => r.url().includes('/api/intraday/chart?'));
+  await panel.locator('[data-market-refresh]').click();
+  await (await manual).finished();
+  await panel.locator('.kline-readout').filter({ hasText: '11:30' }).waitFor();
+  clock.now += 40000;
+  await page.clock.fastForward(40000);
+  assert.equal(requests.length, 6);
+  assert.deepEqual(errors, []);
+});

@@ -121,8 +121,9 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const periods = panel.querySelectorAll('[data-period]');
     const message = find('status'), join = find('join'), dates = find('dates');
     const coverageBox = find('coverage'), expiredBox = find('expired');
+    const CLOSE_RETRY_DELAYS = [15000, 30000];
     let selected = initial, timeframe = 'timeline', date = '', timer, controller, expiredController, chart, payload, mountedKey;
-    let failed = false, laggingWindows = 0, lastArchivedDates = [];
+    let failed = false, laggingWindows = 0, closeRetries = 0, pendingPhaseRefresh = false, lastArchivedDates = [];
     const visible = () => detail === view && selected && editor.open && !document.hidden && !state.offline &&
       !view.blocked && (view.health ?? state.data)?.capabilities?.intradayCharts;
 
@@ -145,6 +146,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     function stop(keepStats = false) {
       failed = false;
       laggingWindows = 0;
+      closeRetries = 0;
+      pendingPhaseRefresh = false;
       replay.cancel(keepStats);
       clearTimeout(timer);
       timer = null;
@@ -192,6 +195,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         mountedKey = key;
       }
       payload = data;
+      if (!needsCloseRetry(data)) closeRetries = 0;
       if (view.mode === 'lookup') {
         editorTitle.textContent = data.name === data.symbol ? data.symbol : data.name + ' · ' + data.symbol;
         join.hidden = data.kind === 'index' || view.health?.watchlist.some(w => w.tencentCode === data.symbol);
@@ -243,11 +247,12 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       replay.update(chart, data, (view.health ?? state.data)?.capabilities?.intradayReplay, Boolean(date));
     }
 
-    // 15:00、日线定稿及补档启动各复查一次，盘后不持续请求。只读窗口也可能含当日行情。
+    // 11:30 午休收口、15:00 收盘、日线定稿及补档启动各复查一次，休市与盘后不持续轮询。
     function refreshPhase() {
       const { phase, time } = (view.health ?? state.data)?.scanner?.session ?? {};
       const minute = time?.minutesOfDay;
       if (phase === 'morning' || (phase === 'afternoon' && minute < 900)) return phase;
+      if (phase === 'midday_break') return 'midday_close';
       if ((phase === 'afternoon' || phase === 'closed') && minute >= 900 && minute <= 912) {
         if (minute < 905) return 'closing';
         return minute < 912 ? 'settling' : 'archive';
@@ -259,6 +264,11 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       return !date && ['15m','30m','60m'].includes(timeframe) && data.historicalUpstreamOnly &&
         data.date < (view.health ?? state.data)?.serverDate;
     }
+    function needsCloseRetry(data = payload) {
+      const today = (view.health ?? state.data)?.serverDate;
+      return Boolean(data && data.date === today && !data.finalized && !data.historicalUpstreamOnly &&
+        (data.behind || data.bars?.at(-1)?.forming));
+    }
     function canRefresh() {
       const today = (view.health ?? state.data)?.serverDate;
       return visible() && timeframe !== '1d' && (!date || date === today) &&
@@ -266,14 +276,28 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     }
     function schedule() {
       const phase = refreshPhase();
-      if (!canRefresh() || (phase !== 'morning' && phase !== 'afternoon')) {
-        clearTimeout(timer);
-        timer = null;
-      } else if (!timer && !controller) {
-        // 缺当日柱时按 20、40、80、120 秒退避；出现当日柱后恢复常规频率。
-        const delay = Math.min(120000, 20000 * 2 ** Math.max(0, laggingWindows - 1));
-        timer = setTimeout(() => load(true), delay);
+      if (canRefresh() && (phase === 'morning' || phase === 'afternoon')) {
+        if (!timer && !controller) {
+          // 缺当日柱时按 20、40、80、120 秒退避；出现当日柱后恢复常规频率。
+          const delay = Math.min(120000, 20000 * 2 ** Math.max(0, laggingWindows - 1));
+          timer = setTimeout(() => { timer = null; void load(true); }, delay);
+        }
+        return;
       }
+      if (canRefresh() && (phase === 'midday_close' || phase === 'closing') &&
+          needsCloseRetry(payload) && closeRetries < CLOSE_RETRY_DELAYS.length) {
+        if (!timer && !controller) {
+          const delay = CLOSE_RETRY_DELAYS[closeRetries];
+          timer = setTimeout(() => {
+            timer = null;
+            closeRetries++;
+            void load(true);
+          }, delay);
+        }
+        return;
+      }
+      clearTimeout(timer);
+      timer = null;
     }
     async function load(refresh = false, allowReselect = true) {
       if (!visible()) return;
@@ -336,7 +360,16 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       } finally {
         if (controller === request) {
           controller = null;
-          schedule();
+          const retryPhase = pendingPhaseRefresh;
+          pendingPhaseRefresh = false;
+          const phase = refreshPhase();
+          if (retryPhase && visible() && payload && timeframe !== '1d' &&
+              (canRefresh() || (!date && ['morning', 'afternoon', 'midday_close', 'closing'].includes(phase) &&
+                payload.date !== (view.health ?? state.data)?.serverDate))) {
+            void load(true);
+          } else {
+            schedule();
+          }
         }
       }
     }
@@ -353,18 +386,26 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     function sync() {
       const health = view.health ?? state.data;
       const phase = refreshPhase();
-      const entered = phase && phase !== lastPhase;
+      const phaseChanged = phase !== lastPhase;
+      const entered = phase && phaseChanged;
+      if (phaseChanged) closeRetries = 0;
       lastPhase = phase;
       const nextKey = JSON.stringify([health?.serverDate, health?.dataEngine, health?.marketGateway?.mode,
         health?.capabilities?.intradayReplay]);
       if (contextKey && nextKey !== contextKey) stop();
       contextKey = nextKey;
+      const wantsPhaseRefresh = Boolean(payload && entered && timeframe !== '1d' &&
+        (canRefresh() || (!date && ['morning', 'afternoon', 'midday_close', 'closing'].includes(phase) &&
+          payload.date !== health.serverDate)));
       if (!visible()) {
         stop();
         message.textContent = state.offline ? '服务离线，行情图表已暂停' : '行情已暂停，请重新核验';
-      } else if (payload && !controller && entered && timeframe !== '1d' &&
-          (canRefresh() || (!date && (phase === 'morning' || phase === 'afternoon') && payload.date !== health.serverDate))) {
-        void load(true);
+      } else if (wantsPhaseRefresh) {
+        if (controller) pendingPhaseRefresh = true;
+        else {
+          pendingPhaseRefresh = false;
+          void load(true);
+        }
       } else if (payload) {
         layers();
         schedule();
@@ -391,7 +432,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       find('wide').setAttribute('aria-pressed', String(wide));
       find('wide').textContent = wide ? '恢复宽度' : '宽屏看图';
     };
-    find('refresh').onclick = () => { replay.cancel(false); void load(true); };
+    find('refresh').onclick = () => { closeRetries = 0; pendingPhaseRefresh = false; replay.cancel(false); void load(true); };
     find('layers').onchange = layers;
     join.onclick = async () => {
       if (!visible() || !payload || payload.kind === 'index') return;
