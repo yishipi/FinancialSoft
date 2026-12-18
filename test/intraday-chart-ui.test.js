@@ -50,6 +50,10 @@ async function fixture(t) {
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const old = parseMinuteDays('eastmoney',sym,JSON.stringify(trends(prior,240)),clock.now).get(prior);
   app.intraday.minutes.saveDayBars(sym,prior,old,app.intraday.context(sym));
+  app.intel.store.sync('flash', 'all', [{
+    vendorId: 'chart-seed', source: 'hithink', publishedAt: at('09:00'), effectiveTradeDate: day,
+    title: '行情图联调测试快讯', summary: '', symbols: ['000001.SH', '688981.SH', '600789.SH']
+  }], at('09:00'));
   return { app, clock, calls };
 }
 
@@ -300,8 +304,7 @@ test('Chrome 指数分时忽略旧接口中量纲错误的均价与估算标记'
     await r.fulfill({response,json:{...json,vwapEstimated:true}});
   });
   await page.goto(app.launchUrl);
-  await page.fill('#quick-chart input','sh000001');
-  await page.press('#quick-chart input','Enter');
+  await page.locator('[data-news-chart="sh000001"]').click();
   const read = page.locator('[data-market-panel] .kline-readout');
   await read.filter({hasText:'3616.00'}).waitFor();
   assert.doesNotMatch(await read.innerText(),/均|15\.99/);
@@ -315,8 +318,7 @@ test('Chrome 最新长周期首柱延迟时退避重查，恢复后回到正常�
   let attempts = 0;
   const windowDays = [prior,prior,day,day];
   await page.goto(app.launchUrl);
-  await page.fill('#quick-chart input','688981');
-  await page.press('#quick-chart input','Enter');
+  await page.locator('[data-news-chart="sh688981"]').click();
   const panel = page.locator('[data-market-panel]');
   const summary = panel.locator('[data-market-summary]');
   await summary.filter({hasText:day}).waitFor();
@@ -369,8 +371,7 @@ test('Chrome 开盘跨界 409 自动重选最新日期，连续跨界只重试�
   const statuses = [];
   page.on('response',r=>{ if (r.url().includes('/api/intraday/chart?')) statuses.push(r.status()); });
   await page.goto(app.launchUrl);
-  await page.fill('#quick-chart input','600789');
-  await page.press('#quick-chart input','Enter');
+  await page.locator('[data-news-chart="sh600789"]').click();
   const panel = page.locator('[data-market-panel]');
   await panel.locator('[data-market-summary]').filter({hasText:day}).waitFor();
   assert.deepEqual(statuses,[409,200]);
@@ -396,8 +397,7 @@ test('Chrome 最新图表定稿、加载失败及盘后停止请求，午后恢�
     await route.fulfill({response,json:{...json,finalized:json.timeframe === 'timeline'}});
   });
   await page.goto(app.launchUrl);
-  await page.fill('#quick-chart input','688981');
-  await page.press('#quick-chart input','Enter');
+  await page.locator('[data-news-chart="sh688981"]').click();
   const panel = page.locator('[data-market-panel]');
   const summary = panel.locator('[data-market-summary]');
   await summary.filter({hasText:'已核验'}).waitFor();
@@ -449,9 +449,7 @@ test('Chrome 快查、定时更新、上海时标、日 K 钻取和历史快翻�
   const {app,clock,calls} = await fixture(t);
   const {page,errors} = await openPage(t,app);
   await page.goto(app.launchUrl);
-  const search = page.locator('#quick-chart input');
-  await search.fill('688981');
-  await search.press('Enter');
+  await page.locator('[data-news-chart="sh688981"]').click();
   const panel = page.locator('[data-market-panel]');
   const canvas = panel.locator('canvas').first();
   const read = panel.locator('.kline-readout');
@@ -522,14 +520,12 @@ test('Chrome 旧端隐藏、隐藏页面和离线暂停、拒绝 ST、切页和�
     await route.fulfill({ response, json:data });
   });
   await page.goto(app.launchUrl);
-  await page.locator('#dashboard-todos').waitFor();
-  assert.equal(await page.locator('#quick-chart').isVisible(),false);
+  await page.locator('#btn-scan-now').waitFor();
+  assert.equal(await page.locator('[data-news-chart]').count(),0);
   assert.equal(calls.length,0);
   await page.unroute(stateUrl);
   await page.reload();
-  const search = page.locator('#quick-chart input');
-  await search.fill('sh688981');
-  await search.press('Enter');
+  await page.locator('[data-news-chart="sh688981"]').click();
   const panel = page.locator('[data-market-panel]');
   const canvas = panel.locator('canvas').first();
   await canvas.waitFor();

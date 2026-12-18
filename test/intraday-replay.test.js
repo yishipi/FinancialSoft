@@ -514,6 +514,10 @@ test('实盘归档 · 异步回执、重启接续去重、撤回再触发及删�
 test('Chrome · 历史标点、实盘对照、样本提示与逐笔跳转', { skip:process.env.FINSOFT_BROWSER_TESTS !== '1' }, async t => {
   const { app } = await server(t);
   seed(app.intraday);
+  app.intel.store.sync('flash', 'all', [{
+    vendorId: 'replay-seed', source: 'hithink', publishedAt: at('09:30'), effectiveTradeDate: date,
+    title: '历史做T联调测试快讯', summary: '', symbols: ['600789.SH']
+  }], at('09:30'));
   for (const time of ['09:30','10:05','13:00']) app.intraday.minutes.observeEvent(
     { ...stock,id:'test'+time,positionOpenedAt:date,decisionRevision:1 },
     { price:10,levels:{quoteDate:date,quoteObservedAt:at(time)} },
@@ -530,9 +534,7 @@ test('Chrome · 历史标点、实盘对照、样本提示与逐笔跳转', { sk
       document.addEventListener('securitypolicyviolation',e => window.violations.push(e.violatedDirective));
     });
     await page.goto(app.launchUrl);
-    const input = page.locator('#quick-chart input');
-    await input.fill(stock.code);
-    await input.press('Enter');
+    await page.locator('[data-news-chart="sh600789"]').click();
     await page.click('[data-replay-run]');
     const stats = page.locator('[data-replay-stats]');
     const row = stats.locator('[data-replay-day]');

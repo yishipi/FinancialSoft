@@ -430,15 +430,6 @@ const views = {
   settings: renderSettings
 };
 const dialogs = createDialogs({ refreshDialogHealth, editor, editorForm, editorTitle, editorFields, editorError, state, api, notify, strategyLabel, openBacktest, runAction, locateWatchItem, refresh });
-const quickChart = document.getElementById('quick-chart');
-quickChart.onsubmit = event => {
-  event.preventDefault();
-  if (!state.data?.capabilities?.intradayCharts || state.sessionExpired) return;
-  const code = quickChart.elements.code.value.trim().toLowerCase();
-  if (!/^(sh|sz|bj)?\d{6}$/.test(code)) return notify('请输入 6 位代码或带市场前缀的代码，如 sh000001', true);
-  const item = state.data.watchlist.find(w => w.tencentCode === code || w.code === code);
-  dialogs.openDetail(item ?? { code, name: '行情快查' }, null, true);
-};
 function openSectorInScreener({ source, boardType = 'industry', code, name } = {}) {
   if (!code || !source || state.data?.marketGateway?.mode === 'native') return;
   state.screenerTab = 'sectors';
@@ -545,7 +536,6 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     if (sequence !== refreshSequence || state.sessionExpired || pollSignal?.aborted) return;
     const wasOffline = state.offline;
     state.data = data;
-    quickChart.hidden = !data.capabilities?.intradayCharts;
     state.checkScreenerContext?.(data);
     if (state.view === 'sandboxes' && data.dataEngine !== 'legacy') state.view = 'settings';
     document.querySelector('nav [data-view="screener"]').hidden = data.marketGateway?.mode === 'native';

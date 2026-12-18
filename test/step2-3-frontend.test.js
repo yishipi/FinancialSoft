@@ -147,7 +147,7 @@ test('Step 2–3 Chrome E2E：选股多源/PT下钻/分通道诊断、365天保�
   });
 
   await page.goto(app.launchUrl);
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
 
   // 侧栏分钟归档状态提示（初始未确认开启）
   await page.locator('#archive-pulse').waitFor({ state: 'visible' });
@@ -394,7 +394,7 @@ test('Step 2–3 Chrome E2E：选股多源/PT下钻/分通道诊断、365天保�
     });
   });
   await page.reload();
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
   assert.equal(await page.locator('#archive-pulse').isVisible(), false);
   await page.locator('nav [data-view="screener"]').click();
   await page.locator('#screen-results').getByText('半导体设备').waitFor();

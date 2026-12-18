@@ -215,7 +215,7 @@ export function renderDashboard({
   const breadthStatus = breadth?.coverage?.sh ? '仅收到沪市家数' : breadth?.coverage?.sz ? '仅收到深市家数' : '等待沪深两市数据';
   const amountYi = payload?.totalAmount ? (payload.totalAmount / 1e8).toFixed(0) : '--';
   const rowOptions = { strategyLabel, offline: state.offline, positionTrades: Boolean(caps.positionTrades) };
-  const { rows: targetSignals, todos, intradayT0, counts, total, status } = buildDashboardTodos(watchlist, latestSignals,
+  const { rows: targetSignals, intradayT0, counts } = buildDashboardTodos(watchlist, latestSignals,
     { scanner, offline: state.offline, marketPause });
   const quotesById = new Map(targetSignals.map(({ item, quote }) => [item.id, quote]));
   const portfolio = summarizePortfolio(watchlist, item => quotesById.get(item.id));
@@ -306,22 +306,6 @@ export function renderDashboard({
     </div>
 
     ${marketPause || scanner.lastError ? `<div class="section alert-banner"><div class="section-body"><strong class="up">行情与扫描状态</strong> ${esc(marketPause || scanner.lastError)}</div></div>` : ''}
-
-    <section class="section alert-strip ${total ? 'alert-strip-warn' : 'alert-strip-ok'}" id="dashboard-todos">
-      <div class="section-header">
-        <div>
-          <h2>${total ? `待处理预警 · ${total}` : '持仓与自选预警 · 0'}</h2>
-          <p>${total
-            ? `持仓卖点 ${counts.P1} · 持仓异常 ${counts.P2} · 观察买点 ${counts.P3} · 观察异常 ${counts.P4}${intradayT0.length ? ` · 日内做 T 观察 ${intradayT0.length}` : ''}`
-            : esc(status || '持仓防线正常，当前无待处理告警')}</p>
-        </div>
-        <div class="actions">
-          <button class="small" id="btn-go-positions">持仓管理</button>
-          <button class="small" id="btn-go-watch">自选股</button>
-        </div>
-      </div>
-      ${todos.map(row => dashboardRow(row, rowOptions, true)).join('')}
-    </section>
 
     ${intradayT0.length || (!state.offline && state.data.intradayT0Events?.length) ? `<details class="section section-body" data-detail-id="intraday">
       <summary>日内做 T 参考 · 当前 ${intradayT0.length} 只 · 本次运行内记录</summary>
@@ -823,25 +807,6 @@ export function renderDashboard({
       navigate('screener');
     }
   };
-  document.getElementById('btn-go-positions').onclick = () => navigate('positions');
-  document.getElementById('btn-go-watch').onclick = () => navigate('watchlist');
-  workspace.querySelectorAll('[data-dash-trade]').forEach(btn => {
-    btn.onclick = () => {
-      const row = targetSignals.find(r => r.item.id === btn.dataset.dashTrade);
-      if (!row) return;
-      const quote = marketPause ? null : row.sig;
-      if (btn.dataset.dashPriority === 'P1') {
-        if (caps.positionTrades) {
-          const defaultOperation = row.sig?.levels?.decisionBasis === 'chandelier_exit' || row.sig?.action === 'strong_sell' ? 'close' : 'reduce';
-          openPositionDialog(row.item, 'holding', quote, { defaultOperation });
-        } else {
-          openPositionDialog(row.item, 'sold_watch', quote);
-        }
-        return;
-      }
-      openPositionDialog(row.item, 'holding', quote);
-    };
-  });
   workspace.querySelectorAll('[data-dash-bt]').forEach(btn => {
     btn.onclick = () => {
       const item = watchlist.find(w => w.id === btn.dataset.dashBt);

@@ -250,6 +250,7 @@ test('Chrome 在看板和持仓提供策略迁移确认，流水保留原策略�
     browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
     const page = await browser.newPage();
     await page.goto(app.launchUrl);
+    await page.locator('nav [data-view=positions]').click();
     await page.getByText(/原策略 RSRS.*已下线/).waitFor();
     await page.getByRole('button', { name: '去回测改绑' }).click();
     assert.equal(await page.locator('#bt-form [name=code]').inputValue(), 'SH600301');

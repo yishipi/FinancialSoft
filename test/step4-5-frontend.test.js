@@ -233,7 +233,9 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
   });
 
   await page.goto(app.launchUrl);
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
+  assert.equal(await page.locator('#quick-chart').count(), 0, '侧栏代码快查已移除');
+  assert.equal(await page.locator('#dashboard-todos').count(), 0, '首页待处理预警已移除');
   assert.equal(await page.locator('nav [data-view="dashboard"] .nav-label').innerText(), '市场研判');
   assert.equal(await page.locator('#workspace h1').innerText(), '市场研判');
 
@@ -509,7 +511,7 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
     });
   });
   await page.reload();
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
   assert.equal(await page.locator('#dashboard-sector-trends').count(), 0);
   assert.equal(await page.locator('#dashboard-ai-brief').count(), 0);
   assert.equal(await page.locator('#dashboard-news').count(), 0);

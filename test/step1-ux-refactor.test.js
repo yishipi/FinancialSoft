@@ -193,7 +193,7 @@ test('Step 1 浏览器 E2E：自选全池与重复定位、回测扁平 4 标签
   page.on('pageerror', e => errors.push(e.message));
 
   await page.goto(app.launchUrl);
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
 
   // 状态灯：首次尚未扫盘时为 idle（灰灯，非绿灯）；模拟部分异常为 degraded（琥珀灯）
   assert.equal(await page.locator('.connection').getAttribute('data-health-state'), 'idle');
@@ -369,7 +369,7 @@ test('Step 1 浏览器 E2E：自选全池与重复定位、回测扁平 4 标签
     await route.fulfill({ response, json: { ...json, capabilities: undefined, marketGateway: { mode: 'native' } } });
   });
   await page.reload();
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
   assert.equal(await page.locator('nav [data-view="screener"]').isVisible(), false);
   await page.locator('nav [data-view="backtest"]').click();
   await page.locator('[data-subview="rotation"]').click();

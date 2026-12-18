@@ -328,27 +328,15 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   });
 
   await page.goto(app.launchUrl);
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
 
-  // 1. 驾驶舱精简、侧栏脉冲与 P1/P3 快捷按钮
+  // 1. 首页精简（无冗余选股按钮、无代码快查、无待处理预警）、侧栏脉冲与宽基指数卡
   assert.equal(await page.locator('#btn-go-screener').count(), 0, '冗余选股中心按钮已移除');
+  assert.equal(await page.locator('#quick-chart').count(), 0, '代码快查已移除');
+  assert.equal(await page.locator('#dashboard-todos').count(), 0, '待处理预警已移除');
   await page.locator('#scan-pulse').waitFor({ state: 'visible' });
   assert.match(await page.locator('#scan-pulse').innerText(), /就绪|扫盘/);
   assert.ok(await page.locator('.index-grid.index-ticker .index-card').count() >= 2);
-  const p1Trade = page.locator(`[data-dash-trade="${holdSell.id}"]`);
-  const p3Trade = page.locator(`[data-dash-trade="${watchBuy.id}"]`);
-  assert.equal(await p1Trade.innerText(), '记一笔');
-  assert.equal(await p3Trade.innerText(), '我买了');
-
-  // 点击 P1 快捷记一笔 -> 打开普通表单模态框（非抽屉），默认预选「部分减仓」而非加仓买入
-  await p1Trade.click();
-  await page.locator('#editor').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('#editor.stock-drawer').count(), 0);
-  assert.match(await page.locator('#editor-title').innerText(), /记一笔 · 贵州茅台/);
-  assert.equal(await page.locator('#editor select[name="operation"]').inputValue(), 'reduce');
-  await page.locator('#editor [data-reduce]').waitFor({ state: 'visible' });
-  await page.locator('#editor .cancel').click();
-  await page.locator('#editor').waitFor({ state: 'hidden' });
 
   const cursors = await page.evaluate(() => {
     const a = document.createElement('button');
@@ -422,7 +410,7 @@ test('Chrome 7 项前端易用性与深色终端体验验收（抽屉标尺/搜�
   assert.equal(await page.evaluate(() => localStorage.getItem('finsoft.theme')), 'dark');
   assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(11, 17, 32)');
   await page.reload();
-  await page.locator('#dashboard-todos').waitFor();
+  await page.locator('#btn-scan-now').waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
   // 验证深色模式下语义徽章、HMM 状态框和子页签 hover 变量未被高权重规则覆盖成平灰/白底白字
   const darkPalette = await page.evaluate(() => {
