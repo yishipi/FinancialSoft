@@ -406,7 +406,7 @@ function buildChartPayload(preparedMarket, inSampleEnd, tick) {
 }
 
 /** 模拟从空仓开始，指标只使用截至信号日的时点口径日 K，并按核验除权事件复原分红送转。 */
-function prepareDailyMarket(bars, rawBars, evidence, kind) {
+export function prepareDailyMarket(bars, rawBars, evidence, kind) {
   const original = rawBars ?? bars;
   const replay = prepareDailyReplay({ ...evidence, rawBars: original, adjustedBars: rawBars ? bars : original, kind, allowCorporateActions: true });
   const series = selectReplaySegment(original, replay, segment => segment.length >= MIN_BACKTEST_BARS);

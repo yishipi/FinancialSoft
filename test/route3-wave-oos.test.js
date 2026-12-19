@@ -9,7 +9,8 @@ import { expectedTradingDates } from '../src/tradingClock.js';
 import { marketHistoryVersion } from '../src/market/history.js';
 import { finalizedTestHistory } from './fixtures/published-daily.mjs';
 import { computePerformanceStats, classifyOosStatus } from '../src/backtestMetrics.js';
-import { compareAllStrategies, selectInSampleWinner } from '../src/backtester.js';
+import { POOL, variantMarket, riskBreakdown, evaluateWindow, evaluateStep3Gate, isolatedPath } from '../scripts/eval-wave-strategies.mjs';
+import { prepareDailyMarket, runBacktest, compareAllStrategies, selectInSampleWinner } from '../src/backtester.js';
 import { FinancialStore } from '../src/store.js';
 import { summarizeScorecard } from '../src/scorecard.js';
 import { invalidateAtrBacktest } from '../public/views/backtest.js';
@@ -271,4 +272,101 @@ test('T5a Chrome 新建与旧绑定、双栏和旧端降级、归因与原始口
   await page.locator('#btn-eval-scorecard').waitFor();
   assert.doesNotMatch(await page.locator('#workspace').innerText(), /估算净胜率/);
   assert.deepEqual(errors, []);
+});
+
+const sampleClock = Date.parse(D + 'T16:00:00+08:00');
+const sample = raw => ({ rawBars: raw, bars: raw, styleBenchmark: { available: true, requestedCode: 'sh000688',
+  effectiveCode: 'sh000852', fallbackUsed: true }, historyEvidence: { marketDailyBars: raw, styleMarketDailyBars: raw } });
+
+test('T7a 固定池、独立窗口、基准回退、未来数据隔离与生产路径拒绝', () => {
+  assert.equal(new Set(POOL).size, 24);
+  assert.equal(POOL.filter(code => normalizeSymbol(code).kind === 'etf').length, 8);
+  const raw = series(560);
+  const result = evaluateWindow(stock, sample(raw), sampleClock, []);
+  assert.deepEqual([result.isTradingDays, result.oosTradingDays, result.oosStart, result.effectiveStyle, result.fallbackUsed],
+    [350, 150, raw[410].date, 'sh000852', true]);
+  assert.ok(result.pair && result.migration.complete);
+  assert.equal(evaluateWindow(stock, sample(raw.slice(1)), sampleClock, []).status, 'insufficient_days');
+  const changed = raw.with(-1, { ...raw.at(-1), close: raw.at(-1).high });
+  const priorDecisions = bars => {
+    const prepared = prepareDailyMarket(bars, bars, sample(bars).historyEvidence, stock.kind);
+    return variantMarket(prepared, 'B').factors.slice(60, -1).map(f => [f.marketGate.state, f.bollV2.buy1, f.bollV2.buy2]);
+  };
+  assert.deepEqual(priorDecisions(raw), priorDecisions(changed));
+  const noGate = sample(raw);
+  noGate.historyEvidence.marketDailyBars = raw.filter((_, i) => i !== 440);
+  const excluded = evaluateWindow(stock, noGate, sampleClock, []);
+  assert.ok(excluded.missingGateDays > 0 && !excluded.pair);
+  assert.equal(excluded.migration.complete, false);
+  const local = join(tmpdir(), 'mock-local');
+  for (const name of ['FinancialSoft', 'financialsoft/output.json', 'a/../FinancialSoft/archive']) {
+    assert.throws(() => isolatedPath(join(local, name), local), /生产目录/);
+  }
+});
+
+test('T7b 同日双买仅屏蔽 BUY1，SELL1/2 和止损顺延同源，完整跟踪超过 40 次退出', () => {
+  const raw = series(560).map(({ date }, i) => {
+    // 买入当日收盘跌 7%，次日跌停阻塞，再次日恢复。每十天重复一次。
+    const phase = i % 10;
+    const open = phase === 2 ? 8.37 : phase === 3 ? 9 : 10;
+    const close = phase === 1 ? 9.3 : phase === 2 ? 8.37 : phase === 3 ? 9.1 : 10;
+    return { date, open, close, high: Math.max(open, close), low: Math.min(open, close), volume: 10000 };
+  });
+  const prepared = prepareDailyMarket(raw, raw, sample(raw).historyEvidence, stock.kind);
+  for (const [i, f] of prepared.factors.entries()) {
+    if (!f) continue;
+    f.ma60 = 11;
+    f.marketGate = { available: true, state: 'range_shrink' };
+    f.bollV2 = { ready: true, obvReady: true, buy1: i % 10 === 0, buy2: i % 10 === 0, sell1: i % 10 === 4, sell2: i % 10 === 5 };
+    Object.freeze(f.bollV2);
+  }
+  const run = preparedMarket => runBacktest({ symbol: stock, strategyId: 'boll_top_bottom_v2', preparedMarket, includeChart: true, includeTrace: true });
+  const production = run(prepared);
+  const base = run(variantMarket(prepared, 'base'));
+  assert.deepEqual(base, production);
+  assert.equal(base.trades.length, 40);
+  const stops = base.markers.filter(m => m.type === 'stop');
+  assert.ok(stops.length > 40);
+  assert.equal(stops.length, base.trace.executions.filter(e => e.side === 'sell').length);
+  assert.equal(stops[0].time, raw[63].date);
+  const b = variantMarket(prepared, 'B');
+  assert.equal(b.factors[60].bollV2.buy1, false);
+  assert.equal(b.factors[60].bollV2.buy2, true);
+  assert.equal(prepared.factors[60].bollV2.buy1, true);
+  assert.deepEqual(run(b).trace.days, production.trace.days);
+  assert.deepEqual(run(b).markers.filter(m => m.type === 'stop'), stops);
+  for (const sell of ['sell1', 'sell2']) {
+    const trial = variantMarket(prepared, 'base');
+    trial.series = trial.series.map(bar => ({ ...bar, open: 10, close: 10, high: 10, low: 10 }));
+    trial.factors[61].bollV2[sell] = true;
+    for (const arm of ['base', 'A', 'B']) {
+      const exit = run(variantMarket(trial, arm)).markers[1];
+      assert.equal(exit.type, 'sell');
+      assert.equal(exit.time, raw[62].date);
+    }
+  }
+  prepared.factors[60].marketGate.state = 'bear_weak';
+  for (const arm of ['A', 'B']) {
+    const changed = variantMarket(prepared, arm);
+    assert.ok(!changed.factors[60].bollV2.buy1 && !changed.factors[60].bollV2.buy2);
+    assert.ok(changed.factors[64].bollV2.sell1 && changed.factors[65].bollV2.sell2);
+  }
+  const days = [100, 90, 90, 81].map((equity, i) => ({ date: String(i), equity, cash: equity }));
+  const group = riskBreakdown({ trace: { days, executions: [] }, markers: [], isTradingDays: 1 },
+    ['bear_weak', 'range_shrink', 'bear_weak']).groups.bear_weak;
+  assert.equal(group.worstSegmentDrawdownPct, 10);
+  assert.equal(group.lossSumPct, 20);
+});
+
+test('T7c 硬门槛按日期去重，配对差值使用固定精度，三个条件须同时达标', () => {
+  const base = { oosReturnPct: 2, oosMaxDrawdownPct: 8.01, oosTradeCount: 100, oosHoldingDays: 50, stops: 3, cashPct: 66 };
+  const check = (change, count = 18, active = count, bear = 15) => evaluateStep3Gate(Array.from({ length: count }, (_, i) => ({
+    base: { ...base, oosTradeCount: i < active ? 100 : 0 }, bearDates: Array.from({ length: bear }, (_, j) => j),
+    A: { ...base, oosMaxDrawdownPct: 5.01, oosTradeCount: 50, ...change }
+  })), 'A').status;
+  assert.equal(check({}), 'pass');
+  for (const args of [[17], [18, 0], [18, 9], [18, 18, 0], [18, 18, 14]]) assert.equal(check({}, ...args), 'insufficient_evidence');
+  for (const changes of [{ oosReturnPct: 1.99 }, { oosMaxDrawdownPct: 5.02 }, { oosTradeCount: 49 }]) {
+    assert.equal(check(changes), 'fail');
+  }
 });
