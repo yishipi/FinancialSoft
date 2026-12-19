@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-19（路线 3 已结项。选股效果追踪已吸收交叉评审，五日 Stage 0 验收副本已部署，尚未批准生产开发）
+> **最后更新**：2026-12-19（路线 3 已结项。五日 Stage 0 已部署 runtime-v4，额外保存独立探索样本，尚未批准生产开发）
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
@@ -331,9 +331,13 @@ type IntradayT0ReplaySummary = {
 
 **2026-12-19 晚追加授权，仅限五日 Stage 0 自动验收。** 已注册 Windows 任务 `FinancialSoft-Screener-Stage0-20261221-25`。12 月 21–25 日每日 4 个 EOD 观测和 15:22 同花顺开关 × K=5/10 对照，上海时间 25 日 15:30 截止，设置过期 1 小时后删除任务，保留结果。独立冻结运行副本，不修改软件设置，开启组仅读已有官方绑定 Key。脚本单独启动不等于收到授权重建任务。结束后先查漏采、限流与来源，汇报后再决定是否开发。
 
-**复核后部署**。运行根目录为 `artifacts/FinancialSoft-Stage0-20261221-25/`，任务指向 `runtime-v2`，由 `runtime-v2-manifest.json` 核对 33 个文件，旧版 `runtime` 未启用。结果在 `results/YYYY-MM-DD/`。脚本只认上海时间 12 月 21–25 日的 15:05、15:10、15:15、15:20 四个分钟及 15:22 至 15:27 前的对照。任务要求登录，不唤醒、不补跑。同花顺请求出队后再读配置，首次发现撤权或限流即中止当次对照，不消耗额外重试。已发出的请求无法撤回，供应商额度仍共享。
+**复核后部署**。运行根目录为 `artifacts/FinancialSoft-Stage0-20261221-25/`，任务指向 `runtime-v4`，由 `runtime-v4-manifest.json` 核对 34 个文件，旧版本均未启用。结果在 `results/YYYY-MM-DD/`。脚本只认上海时间 12 月 21–25 日的 15:05、15:10、15:15、15:20 四个分钟及 15:22 至 15:27 前的对照。任务要求登录，不唤醒、不补跑。同花顺请求出队后再读配置，首次发现撤权或限流即中止当次对照，不消耗额外重试。已发出的请求无法撤回，供应商额度仍共享。
 
 **对照口径**。`compare.json` 中 `complete` 仅表示执行完四组。另查各组 `withinBudget`、`full`、`originalTop` 和缺源记录。`overlaps.offVsOn5/offVsOn10` 左关右开，`offTop5/onTop5` 左 K=5 右 K=10 的前五。仅用时限内已核验的非空名单，输出 `comparable/leftCount/rightCount/intersection`，人数不足按实际数，缺组、超时、限流或空榜不可比，交集为 null。真实无交集为 0。定时文件不存候选代码，无法事后恢复逐股名单。
+
+**新增授权仅限五日独立探索留样**。上段不存名单的约束适用于正式 `results`。另在 `exploration/YYYY-MM-DD/{on-5,on-10,off-5,off-10}.json` 分组首次写入，标记 `purpose=exploration_only`。时间和分组见 `day/capturedAt/selectedAt/enabled/limit`，组质量见 `withinBudget/full/verifiedCount/evidenceMissing`。每条 `items[]` 保存 `secid/code/rank/price/quoteObservedAt/quoteSource/candidateSources/rawSources`。排名从已核验区 1 开始，价格是当日入选报价。候选渠道和报价渠道不计定稿票。仅复用该组已取得的原价证据，至少两家同日成交且四价符合，缺证跳过并保留原名次。无新实网请求。各组独立，四组交叠不得当成四组独立收益。短榜或超时组保留标记，不得倒填正式分母、补历史日或事后挑组。探索写入失败不重跑，缺文件按缺测处理，空名单另记。此处没有跟踪未来收益或启动生产任务。
+
+**探索样本时序与证据（runtime-v4）**。同花顺原价批次在普通缓存与临时证据分流前按组暂存。正式对照结束后，先落盘正式统计与 `finishedAt`，再离线复用正式批量解析和整窗核验。历史日缺量不抹去目标日有效成交票，目标日缺量不可计票。正常限流、撤权或过窗返回时，保留此前合法组。进程被强制终止时，尚未写出的探索样本可能缺失，不补跑。
 
 #### 以后接手时先分清三类问题
 
@@ -370,7 +374,8 @@ type IntradayT0ReplaySummary = {
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-19 | 本提交（`fix(research): guard Stage 0 requests and retain anonymous ranking overlap`） | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
+| 2026-12-19 | 本提交（`fix(research): preserve Stage 0 evidence and defer exploration until acceptance is saved`） | 五日独立探索留样，修复临时证据漏票和探索处理挤占正式窗口，部署 runtime-v4。正式验收、生产逻辑、到期时间均不变。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`scripts/screener-stage0-samples.mjs`、`test/screener-stage0-samples.test.js`、`docs/project-memory.md` | 新增隔离研究 JSON，SQLite、配置、HTTP API、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
+| 2026-12-19 | `39251c0` | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `2a4642c` | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |
 | 2026-12-19 | `a959201` | 路线 3 Step 2。按固定 24 只、60 日预热、350/150 日切分，比较四策略样本内冠军与等权分账户，并单独比较布林原版及两种入场过滤。按上一收盘状态计算分段风险，分母、证据门槛与三项通过条件固定。仅离线按需执行，默认临时目录，保留最新定稿双源信息及输入指纹。 | `src/backtester.js`（仅导出 `prepareDailyMarket`）、`scripts/eval-wave-strategies.mjs`、`test/route3-wave-oos.test.js` | SQLite 结构、配置、HTTP、生产信号、权重、黄金夹具均不变，无常驻任务。 | ✅ 无需迁 Rust（离线研究） |
 | 2026-12-19 | `d014c34` | 路线 3 Step 1。自动体检与手动回测统一样本内选优，样本外诊断、绑定各自核验。新增自选与无偏好选股默认跟随全局，保留旧绑定。信号按归档窗口最早同日同向同策略事件计算分期限毛净表现。 | `src/{autoBacktest,backtestMetrics,backtester,rotationBacktester,main,store,scorecard}.js`、`public/{dialogs.js,styles.css,views/{backtest,screener,shared,signals,watchlist}.js}`、`test/{route3-wave-oos,screener}.test.js` | SQLite、配置、黄金夹具及轮动指标不变。`/api/state` 及健康态增加 `backtestOosBreakdown`、`scorecardAttribution` 能力位，体检与 `/api/backtest/run` 增加切分日期、天数、后段超额、回撤、卖出及跨界统计、持仓天数和诊断。`scorecard` 追加去重分组、费用假设与排除数，保留旧 500 条统计。 | ⏳ 待迁至 Rust |

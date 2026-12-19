@@ -67,9 +67,10 @@ export class ObservedHithink extends HithinkClient {
   calls = [];
   #stop = new AbortController();
 
-  constructor({ read, fetchImpl = fetch } = {}) {
+  constructor({ read, fetchImpl = fetch, evidence } = {}) {
     super({ fetchImpl });
     this.read = read;
+    this.evidence = evidence;
   }
 
   get signal() { return this.#stop.signal; }
@@ -100,6 +101,9 @@ export class ObservedHithink extends HithinkClient {
     try {
       const signal = options.signal ? AbortSignal.any([options.signal, this.signal]) : this.signal;
       const data = await super.getData(cfg, path, params, { ...options, signal, fetchImpl: this.#send.bind(this) });
+      // 在缓存和临时 priceEvidence 分流前只留原价批次，凭据与请求头均不传入。
+      if (this.evidence && params?.adjust === 'none' && params.interval === '1d' && params.thscodes)
+        this.evidence.hithink.set(params.thscodes, data);
       log.ok = true;
       if (Array.isArray(data?.item)) log.count = data.item.length;
       if (kind === 'snapshot') {
@@ -120,10 +124,11 @@ export class ObservedHithink extends HithinkClient {
 }
 
 /** 每臂使用全新服务。统计真实核验人数，不把榜单截短当作第二次计时。 */
-export async function runArm(limit, snapshot, settings, { read, fetchImpl = fetch } = {}) {
-  const client = settings.hithink ? new ObservedHithink({ read, fetchImpl }) : undefined;
+export async function runArm(limit, snapshot, settings, { read, fetchImpl = fetch, evidence } = {}) {
+  const client = settings.hithink ? new ObservedHithink({ read, fetchImpl, evidence }) : undefined;
   const service = new ScreenerService({ getSettings: () => settings, getBenchmarkHistory: () => snapshot,
-    getSourceDomain: () => 'stage0', isLiveScanBusy: () => false, hithinkClient: client, fetchImpl });
+    getSourceDomain: () => 'stage0', isLiveScanBusy: () => false, hithinkClient: client,
+    fetchImpl: evidence ? evidence.observe(fetchImpl) : fetchImpl });
   const at = getShanghaiTime().label;
   const before = performance.now();
   try {
@@ -131,6 +136,7 @@ export async function runArm(limit, snapshot, settings, { read, fetchImpl = fetc
     const ms = elapsed(before);
     const now = Date.now();
     const picks = r.verifiedItems;
+    if (evidence) Object.assign(evidence, { picks, requiredDate: r.requiredDate, capturedAt: r.capturedAt, now });
     const sameDay = r.requiredDate === target && latestCompletedTradingDate(now, []) === target &&
       picks.every(q => q.verified === true && q.quoteDate === target && eligibleQuote(q, { now, requiredDate: target, holidays: [] }));
     const withinBudget = ms <= 15000 && sameDay && !r.partialBudgetExceeded && !r.candidateBudgetExceeded && !r.pausedForScan;

@@ -7,6 +7,7 @@ import { getShanghaiTime, latestCompletedTradingDate } from '../src/tradingClock
 import { activeHithinkConfig, DEFAULT_HITHINK_BASE_URL } from '../src/market/hithink.js';
 import { STYLE_BENCHMARKS } from '../src/market/styleBenchmark.js';
 import { listOverlap, observe, probe, runArm } from './probe-screener-stage0.mjs';
+import { SampleEvidence, writeSample } from './screener-stage0-samples.mjs';
 
 const rootName = 'FinancialSoft-Stage0-20261221-25';
 const dates = ['2026-12-21','2026-12-22','2026-12-23','2026-12-24','2026-12-25'];
@@ -73,7 +74,8 @@ export async function compare(day, read, save, deps = {}) {
         initial ??= settings.hithink.apiKey;
         if (settings.hithink.apiKey !== initial) return { ...result, reason: 'config_changed' };
       }
-      const arm = await run(limit, snapshot, settings, { read: enabled ? read : undefined, fetchImpl: deps.fetchImpl });
+      const evidence = deps.pendingSamples ? new SampleEvidence() : null;
+      const arm = await run(limit, snapshot, settings, { read: enabled ? read : undefined, fetchImpl: deps.fetchImpl, evidence });
       if (enabled && (arm.error === 'config_changed' || read()?.hithink.apiKey !== initial))
         return { ...result, reason: 'config_changed' };
       if (initial && JSON.stringify(arm).includes(initial)) return { ...result, reason: 'redaction_failed' };
@@ -82,13 +84,19 @@ export async function compare(day, read, save, deps = {}) {
       result.overlaps = compareLists(lists);
       save({ ...result, reason: 'in_progress' });
       if (arm.throttled) return { ...result, reason: 'rate_limited' };
+      // 只挂起已完成、未撤权的组。不得在下一组计时前等待解析或存储。
+      if (evidence && !arm.error) deps.pendingSamples.push(async () => {
+        const sample = await evidence.snapshot(day, enabled, arm);
+        return initial && JSON.stringify(sample).includes(initial) ? null : sample;
+      });
     }
   }
   return { ...result, complete: true };
 }
 
 /** 每个时点只占用一个独立文件。中断保留已测组，禁止重跑挑选好结果。 */
-export async function runScheduled(local, now = Date.now, execute = compare, outputRoot = join(local, rootName)) {
+export async function runScheduled(local, now = Date.now, execute = compare, outputRoot = join(local, rootName),
+  saveSample = sample => writeSample(outputRoot, sample)) {
   const started = now();
   const slot = plannedSlot(started);
   if (!slot) return 'outside_window';
@@ -109,8 +117,18 @@ export async function runScheduled(local, now = Date.now, execute = compare, out
     renameSync(tmp, path);
   }
   const cfgFile = join(local, 'FinancialSoft', 'config.json');
-  const data = slot === 'compare' ? await execute(day, () => readSettings(cfgFile), save) : await probe('--eod');
+  const pendingSamples = [];
+  const data = slot === 'compare' ? await execute(day, () => readSettings(cfgFile), save, { pendingSamples }) : await probe('--eod');
   save({ ...data, finishedAt: getShanghaiTime(now()).label });
+  // 正式结束时间和结果已经落盘。提前返回仍可保留此前合法组，各组失败互不影响。
+  for (const prepare of pendingSamples) {
+    try {
+      const sample = await prepare();
+      if (sample) await saveSample(sample);
+    } catch {
+      console.warn('Stage 0 探索样本未保存，正式验收结果已保留');
+    }
+  }
   return data.reason || 'done';
 }
 
