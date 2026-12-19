@@ -16,7 +16,7 @@ export function decisionCoverage(timeline, canEvaluate) {
 }
 
 /** 按交易日收盘切分样本与计算日收益，回撤使用原始净值频率。 */
-export function computePerformanceStats(curve, trades, initialCapital) {
+export function computePerformanceStats(curve, trades, initialCapital, { includeOosBreakdown = true } = {}) {
   if (!curve.length || !Number.isFinite(initialCapital) || initialCapital <= 0) {
     throw new AppError('绩效统计需要有效的初始资金和净值记录');
   }
@@ -48,6 +48,17 @@ export function computePerformanceStats(curve, trades, initialCapital) {
     previous = equity;
     return value;
   });
+  const oos = daily.slice(inSampleDays);
+  const sales = trades.filter(t => t.exitDate > inSampleEnd);
+  const oosRet = returnPct(end.equity, split.equity);
+  const oosBench = validBench(end.benchmark) && validBench(split.benchmark)
+    ? returnPct(end.benchmark, split.benchmark) : null;
+  let oosPeak = split.equity, oosDrawdown = 0;
+  for (const point of curve) {
+    if ((point.day ?? point.date) <= inSampleEnd || oosPeak <= 0) continue;
+    oosPeak = Math.max(oosPeak, point.equity);
+    oosDrawdown = Math.max(oosDrawdown, (oosPeak - point.equity) / oosPeak);
+  }
   const wins = trades.filter(trade => trade.netPnl > 0);
   const losses = trades.filter(trade => trade.netPnl < 0);
   const avgWin = wins.length ? mean(wins.map(trade => trade.returnPct)) : 0;
@@ -64,15 +75,38 @@ export function computePerformanceStats(curve, trades, initialCapital) {
     isExcessReturnPct: isBenchmarkPct == null ? null : +(isReturnPct - isBenchmarkPct).toFixed(2),
     isMaxDrawdownPct: +(isMaxDrawdown * 100).toFixed(2),
     isSharpe: annualSharpe(dailyReturns.slice(0, inSampleDays)),
-    oosReturnPct: +returnPct(end.equity, split.equity).toFixed(2),
-    oosBenchmarkPct: validBench(end.benchmark) && validBench(split.benchmark)
-      ? +returnPct(end.benchmark, split.benchmark).toFixed(2) : null,
+    oosReturnPct: +oosRet.toFixed(2),
+    oosBenchmarkPct: oosBench == null ? null : +oosBench.toFixed(2),
+    ...(includeOosBreakdown && {
+      isTradingDays: inSampleDays, oosTradingDays: oos.length,
+      oosStart: oos[0]?.day ?? oos[0]?.date ?? null,
+      oosExcessReturnPct: oosBench == null ? null : +(oosRet - oosBench).toFixed(2),
+      oosMaxDrawdownPct: +(oosDrawdown * 100).toFixed(2),
+      oosTradeCount: sales.length,
+      oosCrossBoundaryTradeCount: sales.filter(t => t.entryDate <= inSampleEnd).length,
+      oosWinRatePct: sales.length ? +(100 * sales.filter(t => t.netPnl > 0).length / sales.length).toFixed(1) : null,
+      oosHoldingDays: oos.length && oos.every(p => typeof p.holding === 'boolean')
+        ? oos.filter(p => p.holding).length : null,
+    }),
     maxDrawdownPct: +(maxDrawdown * 100).toFixed(2),
     sharpe: annualSharpe(dailyReturns),
     tradeCount: trades.length,
     winRatePct: trades.length ? +(100 * wins.length / trades.length).toFixed(1) : 0,
     profitLossRatio: avgLoss > 0 ? +(avgWin / avgLoss).toFixed(2) : null
   };
+}
+
+/** 只描述后段表现。诊断阈值不参与评分或绑定许可。 */
+export function classifyOosStatus(s, { isBest = false } = {}) {
+  const { oosReturnPct: ret, oosExcessReturnPct: excess, oosMaxDrawdownPct: drawdown } = s;
+  if (s.comparisonUnavailableReason || !Number.isInteger(s.oosTradingDays) ||
+      s.oosTradingDays <= 0 || !Number.isFinite(ret)) return null;
+  if (s.oosTradeCount === 0 && s.oosHoldingDays === 0) return 'inactive';
+  if ((ret < 0 && (excess == null || excess <= -3)) || (Number.isFinite(drawdown) && drawdown >= 12)) return 'weak';
+  if (s.oosTradeCount === 0 && Number.isInteger(s.oosHoldingDays) && s.oosHoldingDays > 0) return 'open_only';
+  if (isBest && ret > 0 && Number.isFinite(excess) && excess >= 0 &&
+      Number.isFinite(drawdown) && drawdown < 12) return 'consistent';
+  return 'neutral';
 }
 
 function annualizedReturn(equity, initialCapital, tradingDays) {

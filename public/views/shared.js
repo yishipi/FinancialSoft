@@ -1,5 +1,34 @@
 import { esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
 
+export const bollRiskHint = '布林顶底 2.0 开仓不设大盘弱势过滤，保留布林离场及成本下方 6.5% 固定止损（成交价可能偏离止损线），弱势下跌趋势慎用。';
+
+/** 旧后端已有样本外收益，只有新增字段或能力位能启用拆分展示。 */
+export function hasOosBreakdown(state, rows) {
+  return Boolean(state.data?.capabilities?.backtestOosBreakdown) ||
+    rows.some(s => s.oosMaxDrawdownPct !== undefined || s.oosStatus !== undefined);
+}
+
+export function oosBadge(s, bestId) {
+  if (s.comparisonUnavailableReason) return s.strategyId === bestId
+    ? '<span class="badge warn oos-badge">样本外资料不足</span>' : '';
+  const badge = { inactive: ['', '空仓'], weak: ['warn', '转弱'], open_only: ['', '持仓未平'], consistent: ['ok', '延续'] }[s.oosStatus];
+  return Array.isArray(badge) ? `<span class="badge ${badge[0]} oos-badge">样本外${badge[1]}</span>` : '';
+}
+
+/** 样本外收益按切分日净值，卖出胜率含跨界仓位的整笔损益。 */
+export function oosDetails(s) {
+  if (s.comparisonUnavailableReason) return '';
+  const parts = [];
+  if (Number.isFinite(s.oosMaxDrawdownPct)) parts.push(`回撤 -${s.oosMaxDrawdownPct}%`);
+  if (s.oosTradeCount > 0) {
+    parts.push(`后段卖出 ${s.oosTradeCount} 笔` + (s.oosCrossBoundaryTradeCount ? `（含跨界 ${s.oosCrossBoundaryTradeCount}）` : ''));
+    if (Number.isFinite(s.oosWinRatePct)) parts.push(`后段卖出整笔胜率 ${s.oosWinRatePct}%`);
+  } else if (s.oosTradeCount === 0 && Number.isInteger(s.oosHoldingDays)) {
+    parts.push(s.oosHoldingDays ? '持仓未平' : '空仓');
+  }
+  return parts.length ? `<div class="hint oos-detail">${esc(parts.join(' · '))}</div>` : '';
+}
+
 /** 自选、看板和持仓弹窗只显示服务端已核验的吊灯保护价。 */
 export function renderChandelierRisk(item, signal, { offline = false } = {}) {
   if (item?.positionStatus !== 'holding' || item.preferredStrategy !== 'atr_vol_trend') return '';
@@ -209,7 +238,7 @@ export const GLOSSARY = {
   'strat:vp_mean_reversion': '量价确认均值回归：大盘未放量破位时，专等个股超跌后出现「缩量地量企稳」「放量长下影探底」或「资金 OBV 底背离」才低吸，并配 7 天时间止损防接飞刀。',
   'strat:asymmetric_reentry': '宽卖严买 + 卖后回接 V3：针对 A 股高波动设计——买点严格筛选，涨多了果断先卖一半落袋防坐过山车；卖出后自动盯着低位折价接回或突破纠错买回。',
   'strat:atr_vol_trend': 'ATR 波动率定仓 + 吊灯止盈：按标的板块自动匹配风格基准大盘闸门（叠加沪指暴跌兜底），用 20 日实现波动率动态控制仓位，入场后以精准含费成本保护线与单调吊灯追踪止盈护航。',
-  'strat:boll_top_bottom_v2': '布林顶底 2.0（通达信口径）：20日样本标准差布林 %B 上穿下轨(0)配 MACD 走强（BUY1）或突破中轨(0.5)配 OBV 站上30日均线与 MACD 走强（BUY2）入场；回落跌破上轨(1)止盈或跌破中轨(0.5)离场，叠加 -6.5% 兜底硬止损，支持盘中实时触发。',
+  'strat:boll_top_bottom_v2': '布林顶底 2.0（通达信口径）：20日样本标准差布林 %B 上穿下轨(0)配 MACD 走强（BUY1）或突破中轨(0.5)配 OBV 站上30日均线与 MACD 走强（BUY2）入场；回落跌破上轨（SELL1）或中轨（SELL2）离场，支持盘中实时触发。' + bollRiskHint,
   minCommission: '最低佣金（元）：券商单笔成交佣金下限，A股出厂默认 5 元；若您的账户开通了「免五」可设为 0 元。小资金交易时，最低佣金会显著抬高保本线。',
   volTargeting: '波动率目标定仓（Volatility Targeting）：近 20 日年化波动率越高、单笔建仓比例越低，反过来低波标的仓位更高，防止高波动品种单次大幅回撤。',
   breakevenStop: '成本保护线：按当前实际持仓股数、含买费总成本及双边佣金/最低佣金/印花税反推的保本卖出价（向上取整到分），浮盈脱离成本区后自动激活。',

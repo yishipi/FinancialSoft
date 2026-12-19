@@ -1,3 +1,13 @@
+.oos-badge { margin: 2px 0 2px 4px; white-space: nowrap; }
+.oos-caution { padding: 9px 12px; border: 1px solid var(--warn-border); border-radius: 8px; background: var(--warn-bg); color: var(--warn); line-height: 1.6; }
+.oos-detail { white-space: normal; min-width: 132px; line-height: 1.5; }
+.study-comparison th { white-space: nowrap; }
+.study-comparison td { vertical-align: top; }
+@media (max-width: 700px) {
+  .study-comparison th, .study-comparison td { padding: 7px; }
+  .study-comparison th { white-space: normal; min-width: 88px; }
+}
+
 :root {
   color-scheme: light;
   font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;

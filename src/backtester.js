@@ -1,4 +1,4 @@
-import { buyAndHoldSeries, computePerformanceStats, decisionCoverage, downsampleCurve } from './backtestMetrics.js';
+import { classifyOosStatus, buyAndHoldSeries, computePerformanceStats, decisionCoverage, downsampleCurve } from './backtestMetrics.js';
 import { buildDisplayScale, distributeWholeShares, pointInTimeAdjustedWindow, prepareDailyReplay, selectReplaySegment } from './market/replay.js';
 import { openingFillPrice } from './market/exchangeRules.js';
 import { calcBollinger, calcRSI, sma } from './indicators.js';
@@ -445,6 +445,26 @@ function requireDailyHistory(bars) {
   }
 }
 
+/** 只有样本内资格影响排名，样本外缺证仅撤销诊断与绑定。 */
+export function selectInSampleWinner(strategies, canCompare) {
+  const valid = strategies.filter(s => !s.inSampleUnavailableReason && Number.isFinite(s.inSampleRankScore))
+    .sort((a, b) => b.inSampleRankScore - a.inSampleRankScore);
+  const winner = canCompare && valid.length >= 2 && valid[0].inSampleRankScore > valid[1].inSampleRankScore;
+  return { comparableCount: valid.length, bestStrategyId: winner ? valid[0].strategyId : null };
+}
+
+/** 每次交付或撤证后重新计算徽标，不改动体检缓存。 */
+export function summarizeStrategies(rows, canCompare) {
+  const result = selectInSampleWinner(rows, canCompare);
+  const strategies = rows.map(s => ({ ...s,
+    oosStatus: classifyOosStatus(s, { isBest: s.strategyId === result.bestStrategyId })
+  }));
+  return { ...result, strategies };
+}
+
+/** 统一样本内评分，离线对照与产品排名共用权重和取整规则。 */
+export const rankScore = r => Math.round((r.isSharpe * 25 + r.isExcessReturnPct * 0.6 - r.isMaxDrawdownPct * 0.4) * 1000);
+
 /** 对比日线策略，共享截至各信号日的指标，按样本内结果排序。 */
 export function compareAllStrategies({ bars, rawBars = null, historyEvidence = {}, symbol,
   name, initialCapital = 100_000, commissionRate = DEFAULT_COMMISSION_RATE, minCommission = DEFAULT_MIN_COMMISSION,
@@ -457,13 +477,15 @@ export function compareAllStrategies({ bars, rawBars = null, historyEvidence = {
   }));
 
   // 严格只用前 70% 样本内指标（isSharpe / isExcessReturnPct / isMaxDrawdownPct）评出最优，绝不泄露后 30% 样本外
-  const rankScore = r => Math.round((r.isSharpe * 25 + r.isExcessReturnPct * 0.6 - r.isMaxDrawdownPct * 0.4) * 1000);
   const comparable = results.filter(result => !result.inSampleUnavailableReason);
   const ranked = coverage.canRank ? comparable.sort((a, b) => rankScore(b) - rankScore(a)) : comparable;
 
   const best = ranked[0] ?? results[0];
   const tied = ranked.filter(r => rankScore(r) === rankScore(best));
-  const uniqueBest = coverage.canRank && ranked.length >= 2 && tied.length === 1;
+  const ordered = ranked.concat(results.filter(r => r.inSampleUnavailableReason))
+    .map(r => ({ ...r, inSampleRankScore: r.inSampleUnavailableReason ? null : rankScore(r) }));
+  const summary = summarizeStrategies(ordered, coverage.canRank);
+  const uniqueBest = summary.bestStrategyId !== null;
   let diagnosis = '';
   if (!coverage.canRank) {
     diagnosis = '样本内缺少已完成指标预热且可核验的决策日，策略暂无法比较。';
@@ -502,10 +524,9 @@ export function compareAllStrategies({ bars, rawBars = null, historyEvidence = {
     sizingNote: best.sizingNote,
     accountingWarning: best.accountingWarning,
     historyCoverage: { selectedBars: series.length, availableBars: availableDays, ...coverage, canCompare: coverage.canRank, canRank: uniqueBest },
-    bestStrategyId: uniqueBest ? best.strategyId : null,
+    bestStrategyId: summary.bestStrategyId,
     diagnosis,
-    results: ranked.concat(results.filter(result => result.inSampleUnavailableReason))
-      .map(result => ({ ...result, inSampleRankScore: result.inSampleUnavailableReason ? null : rankScore(result) })),
+    results: summary.strategies,
     ...(includeChart ? { chart: buildChartPayload(preparedMarket, best?.inSampleEnd, priceTick(symbol.kind)) } : {})
   };
 }

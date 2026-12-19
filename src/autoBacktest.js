@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BACKTEST_WARMUP, compareAllStrategies } from './backtester.js';
+import { BACKTEST_WARMUP, compareAllStrategies, summarizeStrategies } from './backtester.js';
 import { isTradableSymbol, hasValidOhlc } from './input.js';
 import { coversBacktestDates, prepareDailyReplay } from './market/replay.js';
 import { marketHistoryVersion, historyCalendarKey, backtestInputVersion } from './market/history.js';
@@ -38,22 +38,22 @@ export function computeStudy(item, history, benchmark, style, holidays, costs, d
     bars: history.adjusted.slice(-rawBars.length), rawBars,
     historyEvidence: { holidays, marketDailyBars: benchmark.raw, styleMarketDailyBars: readyStyle ? style.raw : null } });
   if (result.period.endDate !== day || result.period.tradingDays < 90) return pending('最新连续样本不足');
-  const strategies = result.results.map(({ strategyId, strategyName, totalReturnPct, excessReturnPct, winRatePct,
-    maxDrawdownPct, tradeCount, comparisonUnavailableReason, inSampleUnavailableReason, inSampleRankScore }) => ({
-    strategyId, strategyName, totalReturnPct, excessReturnPct, winRatePct, maxDrawdownPct, tradeCount,
-    comparisonUnavailableReason, inSampleUnavailableReason, inSampleRankScore
-  }));
+  const fields = ['strategyId', 'strategyName', 'totalReturnPct', 'excessReturnPct', 'winRatePct', 'maxDrawdownPct',
+    'tradeCount', 'comparisonUnavailableReason', 'inSampleUnavailableReason', 'inSampleRankScore',
+    'inSampleEnd', 'oosStart', 'isTradingDays', 'isReturnPct', 'isExcessReturnPct', 'isMaxDrawdownPct',
+    'oosTradingDays', 'oosReturnPct', 'oosBenchmarkPct', 'oosExcessReturnPct', 'oosMaxDrawdownPct',
+    'oosTradeCount', 'oosCrossBoundaryTradeCount', 'oosWinRatePct', 'oosHoldingDays'];
+  const strategies = result.results.map(row => Object.fromEntries(fields.map(k => [k, row[k]])));
   return summarizeStudy({ period: result.period, costs: result.costs, strategies, canCompare: result.historyCoverage.canCompare }, !readyStyle);
 }
 
 function summarizeStudy(result, omitAtr) {
-  const strategies = result.strategies.map(s => omitAtr && s.strategyId === 'atr_vol_trend'
-    ? { strategyId: s.strategyId, strategyName: s.strategyName, comparisonUnavailableReason: '风格基准未就绪' } : s);
-  const valid = strategies.filter(s => !s.comparisonUnavailableReason && !s.inSampleUnavailableReason && Number.isFinite(s.inSampleRankScore))
-    .sort((a,b) => b.inSampleRankScore - a.inSampleRankScore);
-  const winner = result.canCompare && valid.length > 1 && valid[0].inSampleRankScore > valid[1].inSampleRankScore;
-  return { ...result, strategies, status: valid.length === strategies.length ? 'ready' : 'partial',
-    comparableCount: valid.length, bestStrategyId: winner ? valid[0].strategyId : null };
+  const reason = '风格基准未就绪';
+  const rows = result.strategies.map(s => omitAtr && s.strategyId === 'atr_vol_trend'
+    ? { strategyId: s.strategyId, strategyName: s.strategyName, comparisonUnavailableReason: reason,
+        inSampleUnavailableReason: reason, inSampleRankScore: null } : s);
+  const status = rows.some(s => s.comparisonUnavailableReason || s.inSampleUnavailableReason) ? 'partial' : 'ready';
+  return { ...result, ...summarizeStrategies(rows, result.canCompare), status };
 }
 
 /** 一次交付内共享上证与行业基准检查。每次重读当前资格，覆盖尚未落库的价格争议。 */

@@ -1,6 +1,34 @@
 import { channelLabel, esc, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
 import { infoTip } from './shared.js';
 
+/** 同日首条信号的去重统计，每个期限仅纳入该期限已核验的记录。 */
+function attributionPanel(sc, strategyLabel) {
+  const { dedupedBuyStats: { d3: buy }, dedupedSellStats: { d3: sell }, feeAssumption: fees } = sc;
+  const rate = n => Number.isFinite(n) ? n + '%' : '--';
+  return `
+    <p>最近归档（上限 1500 条）可交易标的同日去重事件 ${sc.dedupedEventTotal} 次。每个标的、方向和策略取当日最早触发，已排除大盘/指数 ${sc.excludedNonTradableCount} 条、待核验日期 ${sc.unattributedCount} 条。下方原始 500 条汇总与标的榜维持原口径。</p>
+    <dl class="stats">
+      <div class="stat"><dt>买入信号后 T+3 估算净胜率</dt><dd>${rate(buy.netWinRate)}</dd><small>毛胜率 ${rate(buy.winRate)} · n=${buy.count}</small></div>
+      <div class="stat"><dt>买入信号后 T+3 估算净涨跌幅</dt><dd>${fmtPct(buy.netAvgReturn)}</dd><small>毛涨跌幅 ${fmtPct(buy.avgReturn)} · n=${buy.count}</small></div>
+      <div class="stat"><dt>卖出后 T+3 避跌命中率</dt><dd>${rate(sell.winRate)}</dd><small>下跌计命中 · n=${sell.count}</small></div>
+      <div class="stat"><dt>卖出后 T+3 涨跌幅</dt><dd>${fmtPct(sell.avgReturn)}</dd><small>未扣费 · n=${sell.count}</small></div>
+    </dl>
+    <p class="hint">买入往返参考费率 · 股票 ${rate(fees.stockRoundTripPct)} / ETF ${rate(fees.etfRoundTripPct)}。${esc(fees.note)}</p>
+    <h3>按触发时启用策略分组的信号表现（同日去重 · 仅个股/ETF）</h3>
+    <p class="hint">基于信号价至 T+3 收盘价估算，不含次日实际成交价、路径最大回撤与手设止损干预。</p>
+    <div class="table-scroll"><table>
+      <thead><tr><th>策略</th><th>事件数</th><th>买入有效 n</th><th>T+3 估算净胜率</th><th>T+3 估算净涨跌</th><th>卖出有效 n</th><th>T+3 避跌命中率</th><th>卖出后 T+3 涨跌</th></tr></thead>
+      <tbody>${sc.byStrategy.map(r => `<tr>
+        <td>${r.strategyId === 'unknown' ? '未记录策略' : '触发时 · ' + esc(strategyLabel(r.strategyId))}</td>
+        <td>${r.eventCount}</td><td>${r.buyD3Count}</td>
+        <td>${rate(r.buyD3NetWinRate)}<div class="hint">毛 ${rate(r.buyD3WinRate)}</div></td>
+        <td>${fmtPct(r.buyD3NetAvgReturn)}<div class="hint">毛 ${fmtPct(r.buyD3AvgReturn)}</div></td>
+        <td>${r.sellD3Count}</td><td>${rate(r.sellD3WinRate)}</td><td>${fmtPct(r.sellD3AvgReturn)}</td>
+      </tr>`).join('') || '<tr><td colspan="8">暂无可归属事件</td></tr>'}</tbody>
+    </table></div>
+    <h3>原始记录汇总</h3>`;
+}
+
 /** 渲染信号记录、历史胜率和定时简报。 */
 export function renderSignals({ workspace, state, render, openPlanDialog, runAction, strategyLabel }) {
   const { recentSignals, plans, emailLogs, scorecard, settings, enabledChannels } = state.data;
@@ -16,13 +44,15 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
   const run = state.data.scorecardRun;
   const runStatus = { empty: '无待验样本', partial: '部分失败', success: '成功', failed: '失败' };
   const sc = scorecard || { evaluatedTotal: 0, buyStats: { total: 0, d1: {}, d3: {}, d5: {} }, sellStats: { total: 0, d1: {}, d3: {}, d5: {} }, perTarget: [] };
+  const attribution = state.data.capabilities?.scorecardAttribution && sc.dedupedBuyStats &&
+    sc.dedupedSellStats && sc.feeAssumption && Array.isArray(sc.byStrategy);
   const fmtSc = (st, label) => st?.count ? `${label} 胜率 ${st.winRate}% (均 ${fmtPct(st.avgReturn)}, n=${st.count})` : `${label} 暂无满期样本`;
 
   workspace.innerHTML = `
     <div class="page-heading">
       <div>
         <h1>买卖信号、胜率复盘与推送日志</h1>
-        <p>自动对照历史真实日K回填 T+1/T+3/T+5 实盘胜率，管理定时汇总简报与全通道推送记录</p>
+        <p>自动对照历史真实日K回填 T+1/T+3/T+5 信号表现，管理定时汇总简报与全通道推送记录</p>
       </div>
       <div class="filters">
         <button class="small primary" id="btn-eval-scorecard">刷新胜率验准</button>
@@ -41,6 +71,7 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
         </div>
       </div>
       <div class="section-body">
+        ${attribution ? attributionPanel(sc, strategyLabel) : ''}
         <dl class="stats">
           <div class="stat">
             <dt>买入信号 T+3 胜率</dt>
@@ -58,12 +89,13 @@ export function renderSignals({ workspace, state, render, openPlanDialog, runAct
             <small>${fmtSc(sc.sellStats.d1, 'T+1')} · ${fmtSc(sc.sellStats.d5, 'T+5')}</small>
           </div>
           <div class="stat">
-            <dt>卖出后 T+3 平均回撤</dt>
+            <dt>卖出后 T+3 平均涨跌幅</dt>
             <dd class="${pctClass(sc.sellStats.d3?.avgReturn)}">${sc.sellStats.d3?.avgReturn != null ? fmtPct(sc.sellStats.d3.avgReturn) : '--'}</dd>
             <small>累计验准卖出样本 ${sc.sellStats.total} 条</small>
           </div>
         </dl>
         ${sc.perTarget?.length ? `
+          ${attribution ? '<h3>原始标的榜 <small class="hint">按最近 500 条原始记录、优先 T+3 缺失取 T+1</small></h3>' : ''}
           <div class="table-scroll">
             <table>
               <thead><tr><th>标的</th><th>已验准信号数</th><th>胜率</th><th>平均正向有效幅度 ${infoTip('avgEdge', '平均正向有效幅度')}</th></tr></thead>

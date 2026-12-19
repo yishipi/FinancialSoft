@@ -431,6 +431,7 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
       }
       await route.continue();
     });
+    await page.evaluate(() => localStorage.setItem('finsoft.screener.strategy', 'retired'));
     const arriving = page.waitForRequest('**/api/screener/sectors?*');
     await nav('screener');
     await arriving;
@@ -445,7 +446,7 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     } finally { releaseBoard.resolve(); }
     await page.locator('[data-board=BK1234]').click();
     assert.deepEqual(boardRequests, ['auto', 'eastmoney']);
-    assert.equal(await page.locator('#pick-strategy').inputValue(), 'boll_top_bottom_v2');
+    assert.equal(await page.locator('#pick-strategy').inputValue(), 'auto');
     await page.locator('#pick-strategy').selectOption('atr_vol_trend');
     await page.locator('[data-preview="600100"]').click();
     await page.locator('[data-join]').waitFor();

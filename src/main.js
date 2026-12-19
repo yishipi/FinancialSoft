@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_BARS, compareAllStrategies } from './backtester.js';
+import { BACKTEST_BOUND_IDS, BACKTEST_STRATEGIES, BACKTEST_WARMUP, MIN_BACKTEST_BARS, compareAllStrategies, summarizeStrategies } from './backtester.js';
 import { nextCronTime, parseCron, previewCron } from './cron.js';
 import { AppError, busyError, decimal, integer, isBarDate, isTradableSymbol, MARKET_VERIFICATION_REQUIRED, normalizeTradableSymbol, record, requireListedSymbolName, requireTradableSymbol, text } from './input.js';
 import { MailService } from './mailer.js';
@@ -519,7 +519,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
             aiMarketBrief:true, aiNoticeAudit:true, aiScreenerComment:true, reviewResearchSummary:true,
             intradayRetentionDays: Boolean(runtime.intraday),
             screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
-            positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true },
+            positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true,
+            backtestOosBreakdown: true, scorecardAttribution: true },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -1104,6 +1105,33 @@ function createApiRoutes({ store, intraday, insights, sandbox, collector, mail, 
         [...new Set(holidays)].sort(), [initialCapital, commissionRate, minCommission, slippageRate]
       ])).digest('base64url');
       const bindingRunId = canBind ? randomBytes(16).toString('base64url') : null;
+      const finalResults = result.results.map(strategy => {
+        const isAtr = ATR_STYLE_STRATEGIES.has(strategy.strategyId);
+        if (isAtr) {
+          if (canBind && styleHistoryVersion && !strategy.comparisonUnavailableReason) {
+            return {
+              ...strategy,
+              styleHistoryVersion,
+              bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId, identity)
+            };
+          }
+          if (styleDataChanged) {
+            const reason = '风格基准日 K 已更新，第 9 套需重新回测';
+            return { ...strategy, styleHistoryVersion: null, inSampleRankScore: null, inSampleUnavailableReason: reason, comparisonUnavailableReason: reason };
+          }
+          return {
+            ...strategy,
+            styleHistoryVersion: null,
+            comparisonUnavailableReason: styleBench?.archiveLimited
+              ? '风格基准日 K 未覆盖本次回测区间，第 9 套暂不可绑定'
+              : strategy.comparisonUnavailableReason || (canBind && !styleBenchStable ? '风格基准日 K 未就绪或已更新，第 9 套暂不可绑定' : '')
+          };
+        }
+        return canBind && !strategy.comparisonUnavailableReason
+          ? { ...strategy, bindingToken: backtestBindingToken(sym, historyVersion, bindingRunId, strategy.strategyId, identity) }
+          : strategy;
+      });
+      const final = summarizeStrategies(finalResults, result.historyCoverage.canCompare);
       return {
         timeframe: 'day',
         timeframeLabel: '日K（长期宏观）',
@@ -1115,32 +1143,10 @@ function createApiRoutes({ store, intraday, insights, sandbox, collector, mail, 
         canBind,
         verificationRequired: hist.verificationRequired === true,
         bindingRunId,
-        results: result.results.map(strategy => {
-          const isAtr = ATR_STYLE_STRATEGIES.has(strategy.strategyId);
-          if (isAtr) {
-            if (canBind && styleHistoryVersion && !strategy.comparisonUnavailableReason) {
-              return {
-                ...strategy,
-                styleHistoryVersion,
-                bindingToken: backtestBindingToken(sym, styleHistoryVersion, bindingRunId, strategy.strategyId, identity)
-              };
-            }
-            if (styleDataChanged) {
-              const reason = '风格基准日 K 已更新，第 9 套需重新回测';
-              return { ...strategy, styleHistoryVersion: null, inSampleUnavailableReason: reason, comparisonUnavailableReason: reason };
-            }
-            return {
-              ...strategy,
-              styleHistoryVersion: null,
-              comparisonUnavailableReason: styleBench?.archiveLimited
-                ? '风格基准日 K 未覆盖本次回测区间，第 9 套暂不可绑定'
-                : strategy.comparisonUnavailableReason || (canBind && !styleBenchStable ? '风格基准日 K 未就绪或已更新，第 9 套暂不可绑定' : '')
-            };
-          }
-          return canBind && !strategy.comparisonUnavailableReason
-            ? { ...strategy, bindingToken: backtestBindingToken(sym, historyVersion, bindingRunId, strategy.strategyId, identity) }
-            : strategy;
-        })
+        bestStrategyId: final.bestStrategyId,
+        historyCoverage: { ...result.historyCoverage, canRank: final.bestStrategyId !== null },
+        diagnosis: final.bestStrategyId === result.bestStrategyId ? result.diagnosis : '风格基准已更新，样本内排名已重新核验。',
+        results: final.strategies
       };
     })],
     ['/api/settings/save', async input => {

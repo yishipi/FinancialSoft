@@ -1,7 +1,7 @@
 import { mountBacktestKlineChart, mountIntradayTimelineChart } from './components/klineChart.js';
 import { suitabilityBadge } from './views/watchlist.js';
-import { esc, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
-import { activeStopPrice, canOpenInitialPosition, currentWatchSignal, formatFinancialStatus, formatIntelError, formatNewsMissingReason, matchExistingWatchItem, renderAiObservations, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
+import { esc, pctClass, fmtPrice, fmtTime, weightedTradeCost, fmtPct, fmtSignedYuan } from './format.js';
+import { bollRiskHint, hasOosBreakdown, oosBadge, oosDetails, activeStopPrice, canOpenInitialPosition, currentWatchSignal, formatFinancialStatus, formatIntelError, formatNewsMissingReason, matchExistingWatchItem, renderAiObservations, renderIntradayObservation, renderChandelierRisk, renderHoldingDefense, renderPriceSafetyRuler, renderShortTermFactors, watchSignalPauseReason } from './views/shared.js';
 
 /** 显示当次健康快照的试算依据，不读旧信号或覆盖用户表单。 */
 function suitabilityCard(item) {
@@ -877,15 +877,29 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   function studyTable(data, bind = false) {
     const rows = data.strategies || data.results;
     if (!rows) return `<p class="hint">${esc(data.reason || '等待已核验日线')}</p>`;
+    const expanded = hasOosBreakdown(state, rows);
+    const split = expanded && rows.find(s => s.inSampleEnd && s.oosStart);
+    const best = expanded && rows.find(s => s.strategyId === data.bestStrategyId);
+    const caution = ['weak', 'inactive'].includes(best?.oosStatus)
+      ? `<p class="oos-caution">样本内领先策略「${esc(best.strategyName)}」样本外${best.oosStatus === 'weak' ? '转弱' : '全程空仓'}。不改变样本内排名，绑定前请重点核对买卖点与净值曲线。</p>` : '';
     return `<p class="hint">${esc(data.period.startDate)} 至 ${esc(data.period.endDate)} · ${data.period.tradingDays} 个交易日
       · 资金 ¥${data.costs.initialCapital} · 佣金万${+(data.costs.commissionRate * 10000).toFixed(4)}
       · 最低 ¥${data.costs.minCommission} · 滑点 ${fmtPct(data.costs.slippageRate * 100)}
       ${data.comparableCount != null ? ' · ' + data.comparableCount + ' 套参评' : ''}</p>
-      <div class="table-scroll"><table><thead><tr><th>策略</th><th>收益 / 相对买入持有</th><th>成交 / 胜率</th><th>最大回撤</th>${bind ? '<th>操作</th>' : ''}</tr></thead>
+      ${split ? `<p class="hint">样本内截至 ${esc(split.inSampleEnd)}（前 70% 排名）· 样本外自 ${esc(split.oosStart)} 起（后 30% 校验）</p>` : ''}
+      ${caution}
+      <div class="table-scroll"><table class="study-comparison"><thead><tr><th>策略</th>
+      ${expanded ? '<th>全区间 / 超额</th><th>前 70% 样本内</th><th>后 30% 样本外</th><th>成交 / 回撤</th>'
+        : '<th>收益 / 相对买入持有</th><th>成交 / 胜率</th><th>最大回撤</th>'}${bind ? '<th>操作</th>' : ''}</tr></thead>
       <tbody>${rows.map(s => `<tr><td>${esc(s.strategyName)} ${data.activeStrategy === s.strategyId ? ' · 当前' : ''}
-        ${data.bestStrategyId === s.strategyId ? '<span class="badge">样本内领先</span>' : ''}</td>
-        ${s.comparisonUnavailableReason ? `<td colspan="3">${esc(s.comparisonUnavailableReason)}</td>` :
-          `<td>${fmtPct(s.totalReturnPct)} / ${fmtPct(s.excessReturnPct)}</td><td>${s.tradeCount ? s.tradeCount + ' / ' + fmtPct(s.winRatePct) : '未成交 / —'}</td><td>${fmtPct(s.maxDrawdownPct)}</td>`}
+        ${data.bestStrategyId === s.strategyId ? '<span class="badge">样本内领先</span>' : ''}
+        ${expanded ? oosBadge(s, data.bestStrategyId) : ''}</td>
+        ${s.comparisonUnavailableReason ? `<td colspan="${expanded ? 4 : 3}">${esc(s.comparisonUnavailableReason)}</td>` :
+          `<td>${fmtPct(s.totalReturnPct)} / ${fmtPct(s.excessReturnPct)}</td>
+           ${expanded ? `<td>${fmtPct(s.isReturnPct)}<div class="hint">超额 ${fmtPct(s.isExcessReturnPct)}</div></td>
+             <td class="${pctClass(s.oosReturnPct)}">${fmtPct(s.oosReturnPct)}<div class="hint">基准 ${fmtPct(s.oosBenchmarkPct)} · 超额 ${fmtPct(s.oosExcessReturnPct)}</div>${oosDetails(s)}</td>
+             <td>${s.tradeCount ? s.tradeCount + ' 笔 · 胜率 ' + fmtPct(s.winRatePct) : '未成交'}<div class="hint">回撤 ${fmtPct(s.maxDrawdownPct)}</div></td>` :
+             `<td>${s.tradeCount ? s.tradeCount + ' / ' + fmtPct(s.winRatePct) : '未成交 / —'}</td><td>${fmtPct(s.maxDrawdownPct)}</td>`}`}
         ${bind ? `<td><button type="button" class="small" data-study-plot="${esc(s.strategyId)}">买卖点</button>
         ${s.bindingToken && data.canBind && data.watchId ? `<button type="button" class="small" data-study-bind="${esc(s.strategyId)}">绑定</button>` : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>`;
   }
@@ -1040,7 +1054,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       (item[k] === null && !k.endsWith('Price')));
     editorTitle.textContent = item ? `编辑标的 · ${item.name}` : '添加自选监控标的';
     editorError.hidden = true;
-    const curStrat = item?.preferredStrategy || (!item && state.data.strategies.target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto');
+    const curStrat = item?.preferredStrategy || 'auto';
     const curBench = item?.benchmarkCode || 'auto';
     const benchCodes = state.data.styleBenchmarks?.codes || ['auto', 'sh000300', 'sz399006', 'sh000688', 'sh000852', 'sh000001'];
     const benchLabels = state.data.styleBenchmarks?.labels || { auto: '自动按板块匹配', sh000300: '沪深300', sz399006: '创业板指', sh000688: '科创50', sh000852: '中证1000', sh000001: '上证指数' };
@@ -1059,6 +1073,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
             ${state.data.strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>${esc(strategyLabel(id))}</option>`).join('')}
           </select>
         </label>
+        <div class="full oos-caution" data-watch-strategy-hint hidden>${esc(bollRiskHint)}</div>
         <label class="full" data-watch-field="benchmark">风格基准指数（用于 ATR 波动率定仓与吊灯止盈）
           <select name="benchmarkCode">
             ${benchCodes.map(code => `<option value="${esc(code)}" ${curBench === code ? 'selected' : ''}>${esc(benchLabels[code] || code)}</option>`).join('')}
@@ -1086,6 +1101,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const syncWatchFieldVisibility = () => {
       const pos = editorForm.elements.positionStatus.value;
       const strat = editorForm.elements.preferredStrategy.value;
+      editorFields.querySelector('[data-watch-strategy-hint]').hidden = strat !== 'boll_top_bottom_v2';
       const visible = { risk: pos !== 'flat', holding: pos === 'holding', sold: pos === 'sold_watch', benchmark: strat === 'atr_vol_trend' };
       editorFields.querySelectorAll('[data-watch-field]').forEach(field => {
         field.hidden = !visible[field.dataset.watchField];

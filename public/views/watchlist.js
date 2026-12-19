@@ -1,6 +1,6 @@
 import { esc, fmtPct, fmtPrice, fmtSignedYuan, kindLabel, pctClass } from '../format.js';
 import {
-  bindStrategyMigrationActions, currentWatchSignal, hasWatchIssue, decisionReason, referenceQuoteForDisplay,
+  hasOosBreakdown, bindStrategyMigrationActions, currentWatchSignal, hasWatchIssue, decisionReason, referenceQuoteForDisplay,
   renderHoldingDefense, renderPositionBadge, renderStrategyMigrationNotice, resolvePauseQuickAction, runPauseQuickAction,
   summarizePortfolio, watchSignalPauseReason
 } from './shared.js';
@@ -97,6 +97,9 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                 : positions ? '标记买入' : '我买了';
               const study = !state.offline && state.data.autoBacktests?.[item.secid];
               const active = study?.strategies?.find(s => s.strategyId === study.activeStrategy);
+              const leading = !active && study?.bestStrategyId && study.strategies?.find(s => s.strategyId === study.bestStrategyId);
+              const oos = active && hasOosBreakdown(state, [active]) && Number.isFinite(active.oosReturnPct)
+                ? ' · 样本外 ' + (active.oosStatus === 'inactive' ? '空仓' : fmtPct(active.oosReturnPct) + (active.oosStatus === 'weak' ? '（转弱）' : '')) : '';
               const curStrat = item.preferredStrategy || 'auto';
               const defStatus = currentPosition?.effectiveDefense?.status;
               const rowTone = item.positionStatus === 'holding' && (defStatus === 'triggered' || currentPosition?.effectiveDefense?.close?.status === 'triggered')
@@ -121,8 +124,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                       <span class="hint">${esc(strategyLabel(curStrat === 'auto' ? settings.strategyMode : curStrat))}</span>
                     </div>
                     ${study ? `<button class="hint study-summary" data-detail-watch="${esc(item.id)}">${esc(study.reason ||
-                      (!active ? '跟随全局组合（无单一对应回测）' : active.comparisonUnavailableReason ||
-                       `近 ${study.period.tradingDays} 日 ${fmtPct(active.totalReturnPct)} · ${active.tradeCount ? '胜率 ' + fmtPct(active.winRatePct) : '未成交 / —'}`))}</button>
+                      (!active ? '跟随全局组合（无单一对应回测）' + (leading ? ' · 样本内领先参考 ' + leading.strategyName : '') : active.comparisonUnavailableReason ||
+                       `近 ${study.period.tradingDays} 日 ${fmtPct(active.totalReturnPct)} · ${active.tradeCount ? '胜率 ' + fmtPct(active.winRatePct) : '未成交 / —'}${oos}`))}</button>
                       ${study.period ? `<small class="muted">截至 ${esc(study.period.endDate)}</small>` : ''}` : ''}
                     ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}

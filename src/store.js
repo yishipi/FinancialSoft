@@ -1619,23 +1619,11 @@ export class FinancialStore {
 
   listSignalsForEvaluation(limit = 500, { forceRecalc = false, dueBefore } = {}) {
     if (forceRecalc) {
-      // 强制重算时取「最新 limit 条可操作信号」与「最新 limit 条已评估信号」的并集，
-      // 保证 summarizeScorecard(limit) 统计展示的每一条历史记录都一定被重算覆盖
+      // 去重统计可能依赖归档窗口最早一行，强制重算须覆盖全部可操作记录。
       return this.db.prepare(`
-        SELECT * FROM signals
-        WHERE id IN (
-          SELECT id FROM signals
-          WHERE ${EVALUABLE_SIGNAL}
-          ORDER BY capturedAt DESC LIMIT ?
-        )
-        OR id IN (
-          SELECT id FROM signals
-          WHERE ${EVALUABLE_SIGNAL}
-            AND ${HAS_EVALUATION}
-          ORDER BY capturedAt DESC LIMIT ?
-        )
-        ORDER BY capturedAt DESC
-      `).all(limit, limit).map(parseSignal);
+        SELECT * FROM signals WHERE ${EVALUABLE_SIGNAL}
+        ORDER BY capturedAt DESC LIMIT ?
+      `).all(SIGNAL_HISTORY_LIMIT).map(parseSignal);
     }
     if (dueBefore) {
       // 历史表有硬上限。扫描成熟窗口内的待评期限，避免新信号或待核验旧信号占满队列。
@@ -1658,11 +1646,31 @@ export class FinancialStore {
     `).all(limit).map(parseSignal);
   }
 
-  listEvaluatedSignals(limit = 500) {
+  #disputedSignalKeys() {
     const disputed = new Set();
     for (const check of this.#priceChecks) {
       if (check.conflicts.length) disputed.add(check.symbol.tencentCode === 'sh000001' ? 'MARKET' : check.symbol.secid);
     }
+    return disputed;
+  }
+
+  /** 只投影归因所需列。保留未验准的首条，不让后续行情替换它。 */
+  listSignalHistoryForAttribution() {
+    const disputed = this.#disputedSignalKeys();
+    return this.db.prepare(`
+      SELECT id, targetKey, targetKind, capturedAt, action, evaluationVersion,
+        evalRet1d, evalRet3d, evalRet5d, evaluationEvidence,
+        json_extract(levels, '$.quoteDate') AS quoteDate,
+        json_extract(levels, '$.activeStrategy') AS activeStrategy
+      FROM signals WHERE ${EVALUABLE_SIGNAL}
+      ORDER BY capturedAt ASC, id ASC
+    `).all().filter(row => !disputed.has(row.targetKey)).map(row => ({
+      ...row, ...signalEvaluation(row), levels: { quoteDate: row.quoteDate, activeStrategy: row.activeStrategy }
+    }));
+  }
+
+  listEvaluatedSignals(limit = 500) {
+    const disputed = this.#disputedSignalKeys();
     return this.db.prepare(`
       SELECT * FROM signals
       WHERE ${EVALUABLE_SIGNAL}
@@ -2095,15 +2103,21 @@ function serializeSignalFields(signal) {
   ];
 }
 
-function parseSignal(row) {
+function signalEvaluation(row) {
   const currentEvaluation = row.evaluationVersion === SIGNAL_EVALUATION_VERSION;
   return {
-    ...row,
     evalRet1d: currentEvaluation ? row.evalRet1d : null,
     evalRet3d: currentEvaluation ? row.evalRet3d : null,
     evalRet5d: currentEvaluation ? row.evalRet5d : null,
     evaluationEvidence: currentEvaluation && row.evaluationEvidence ? JSON.parse(row.evaluationEvidence) : null,
     evaluatedAt: currentEvaluation ? row.evaluatedAt : null,
+  };
+}
+
+function parseSignal(row) {
+  return {
+    ...row,
+    ...signalEvaluation(row),
     emailed: Boolean(row.emailed),
     dimensions: JSON.parse(row.dimensions),
     reasons: JSON.parse(row.reasons),

@@ -686,7 +686,8 @@ export function runRotationBacktest({
     throw new AppError('回测起点当日即触发持仓断层，暂无可核验净值序列', { code: 'insufficient_history', status: 400 });
   }
 
-  const baseMetrics = computePerformanceStats(curve, trades, initialCapital);
+  // 轮动组合没有单标持仓字段，沿用既有跨引擎指标契约。
+  const baseMetrics = computePerformanceStats(curve, trades, initialCapital, { includeOosBreakdown: false });
   const endPoint = curve.at(-1);
   const equalWeightReturnPct = equalWeightAvailable && endPoint.equalWeight > 0
     ? +(((endPoint.equalWeight - initialCapital) / initialCapital) * 100).toFixed(2)

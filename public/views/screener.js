@@ -272,7 +272,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
   let aiCommentAbort = null;
   const tab = state.screenerTab ??= 'sectors';
   const target = state.data.strategies.target;
-  let strategy = target.includes('boll_top_bottom_v2') ? 'boll_top_bottom_v2' : 'auto';
+  let strategy = 'auto';
   try {
     const value = localStorage.getItem(strategyKey);
     if (target.includes(value)) strategy = value;

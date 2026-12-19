@@ -1,6 +1,6 @@
 import { esc, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import { destroyActiveCharts, mountBacktestKlineChart, mountEquityCompareChart } from '../components/klineChart.js';
-import { infoTip, matchExistingWatchItem, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
+import { hasOosBreakdown, oosBadge, oosDetails, infoTip, matchExistingWatchItem, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
 
 let chartBackfillSequence = 0;
 
@@ -18,13 +18,25 @@ export function invalidateAtrBacktest(data) {
   if (atr) {
     atr.styleHistoryVersion = null;
     atr.bindingToken = null;
+    atr.inSampleRankScore = null;
+    atr.oosStatus = null;
     atr.comparisonUnavailableReason = '风格基准配置或日 K 已更新，请重新回测以绑定ATR 波动吊灯策略';
     atr.inSampleUnavailableReason = atr.comparisonUnavailableReason;
     if (data.bestStrategyId === atr.strategyId || !data.bestStrategyId) {
       const [first, second] = data.results.filter(row => !row.inSampleUnavailableReason && Number.isFinite(row.inSampleRankScore))
         .sort((a, b) => b.inSampleRankScore - a.inSampleRankScore);
-      data.bestStrategyId = first && second && first.inSampleRankScore !== second.inSampleRankScore ? first.strategyId : null;
+      data.bestStrategyId = data.historyCoverage?.canCompare !== false && first && second && first.inSampleRankScore !== second.inSampleRankScore ? first.strategyId : null;
       data.diagnosis = 'ATR 波动吊灯风格基准已变更，旧统计仅供查看。';
+    }
+    // 撤销风格基准只改变领先身份，不能把空仓、转弱等独立诊断升级为延续。
+    for (const row of data.results) {
+      if (!['neutral', 'consistent'].includes(row.oosStatus)) continue;
+      const eligible = !row.comparisonUnavailableReason && Number.isInteger(row.oosTradingDays) &&
+        row.oosTradingDays > 0 && Number.isFinite(row.oosReturnPct);
+      const continued = row.strategyId === data.bestStrategyId && row.oosReturnPct > 0 &&
+        Number.isFinite(row.oosExcessReturnPct) && row.oosExcessReturnPct >= 0 &&
+        Number.isFinite(row.oosMaxDrawdownPct) && row.oosMaxDrawdownPct < 12;
+      row.oosStatus = !eligible ? null : continued ? 'consistent' : 'neutral';
     }
   }
 }
@@ -175,7 +187,7 @@ function renderMatrixSection({ watchlist, batch, strategyLabel, offline, running
       <div class="section-header">
         <div>
           <h2>自选标的 × 全算法回测对比矩阵 ${infoTip('inSampleBest', '最优算法评选规则')}</h2>
-          <p>纵向为全部自选标的，横向为 ${algoCols.length} 套日K算法；每个格子展示收益、超额、样本外与回撤，最优算法自动高亮，点击任意格子可立即查看完整净值曲线与逐笔交易</p>
+          <p>纵向为全部自选标的，横向为 ${algoCols.length} 套日K算法；每个格子展示收益、超额、样本外与回撤，默认高亮样本内领先项。「最高样本外」仅用于查看历史表现，不改变样本内排名或绑定。点击格子查看净值曲线与逐笔交易</p>
         </div>
         <div class="matrix-toolbar">
           <div class="seg-group" role="group" aria-label="最优高亮标准">
@@ -263,6 +275,7 @@ function renderMatrixSection({ watchlist, batch, strategyLabel, offline, running
                                 ${r.inSampleUnavailableReason ? '<div class="hint">' + esc(r.inSampleUnavailableReason) + '</div>'
                                   : r.comparisonUnavailableReason ? '<div class="hint">' + esc(r.comparisonUnavailableReason) + ' · 区间指标仅供查看</div>' : ''}
                                 <div>超额 <strong class="${pctClass(r.excessReturnPct)}">${fmtPct(r.excessReturnPct)}</strong> · 样外 <strong class="${pctClass(r.oosReturnPct)}">${fmtPct(r.oosReturnPct)}</strong></div>
+                                ${oosBadge(r, btData.bestStrategyId)}
                                 <div>回撤 <span class="down">-${r.maxDrawdownPct}%</span> · 夏普 ${r.sharpe}</div>
                                 <div>胜率 ${r.winRatePct}% · ${r.tradeCount}笔</div>
                               </div>
@@ -310,6 +323,10 @@ function renderMatrixSection({ watchlist, batch, strategyLabel, offline, running
 }
 
 /** 显示同一组已通过全区间核验的收益均值。 */
+function splitLegend(end, start) {
+  return start ? `样本外起点 ${esc(start)}（样本内截至 ${esc(end)}）` : `样本内截至 ${esc(end)}`;
+}
+
 function renderMatrixAverages({ retSum, alphaSum, oosSum, averageCount }) {
   const avgRet = +(retSum / averageCount).toFixed(2);
   const avgAlpha = +(alphaSum / averageCount).toFixed(2);
@@ -336,6 +353,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
   const bt = state.backtestResult;
   const canCompare = (bt?.historyCoverage?.canCompare ?? bt?.historyCoverage?.canRank) !== false;
   const sortedResults = bt?.results ? sortBacktestResults(bt.results, state.backtestSort) : [];
+  const breakdown = hasOosBreakdown(state, bt?.results || []);
   const chosenStrat = canCompare ? bt?.results?.find(r => r.strategyId === (state.selectedBacktestStrategy || bt.bestStrategyId)) : null;
   const btWatchItem = bt ? watchlist.find(w => w.secid === bt.symbol.secid) : null;
   const canBindResult = (!btWatchItem || btWatchItem.enabled) && bt?.canBind && bt.historyVersion && !state.backtestVersionsUnavailable &&
@@ -461,14 +479,14 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
                   const isBound = btWatchItem?.enabled && btWatchItem.preferredStrategy === r.strategyId;
                   return `
                   <tr class="row-clickable ${chosenStrat?.strategyId === r.strategyId ? 'row-selected' : ''}" data-bt-strat="${esc(r.strategyId)}">
-                    <td><strong>${esc(r.strategyName)}</strong>${strategyTip(r.strategyId, r.strategyName, r.description)}${r.strategyId === bt.bestStrategyId ? ` <span class="badge ok">样本内最优</span>${infoTip('inSampleBest', '样本内最优')}` : ''}<div class="hint">${esc(r.description)}</div>
+                    <td><strong>${esc(r.strategyName)}</strong>${strategyTip(r.strategyId, r.strategyName, r.description)}${breakdown ? oosBadge(r, bt.bestStrategyId) : ''}${r.strategyId === bt.bestStrategyId ? ` <span class="badge ok">样本内最优</span>${infoTip('inSampleBest', '样本内最优')}` : ''}<div class="hint">${esc(r.description)}</div>
                     ${r.inSampleUnavailableReason ? `<div class="hint">${esc(r.inSampleUnavailableReason)}</div>` : ''}
                     ${r.comparisonUnavailableReason && r.comparisonUnavailableReason !== r.inSampleUnavailableReason
                       ? `<div class="hint">${esc(r.comparisonUnavailableReason)}</div>` : ''}</td>
                     <td class="num ${pctClass(r.totalReturnPct)}"><strong>${fmtPct(r.totalReturnPct)}</strong></td>
                     <td class="num ${pctClass(r.benchmarkReturnPct)}">${fmtPct(r.benchmarkReturnPct)}</td>
                     <td class="num ${pctClass(r.excessReturnPct)}">${fmtPct(r.excessReturnPct)}</td>
-                    <td class="num ${pctClass(r.oosReturnPct)}">${fmtPct(r.oosReturnPct)}<div class="hint">基准 ${fmtPct(r.oosBenchmarkPct)}</div></td>
+                    <td class="num ${pctClass(r.oosReturnPct)}">${fmtPct(r.oosReturnPct)}<div class="hint">基准 ${fmtPct(r.oosBenchmarkPct)}</div>${breakdown ? oosDetails(r) : ''}</td>
                     <td class="num down">-${r.maxDrawdownPct}%</td>
                     <td class="num">${r.sharpe}</td>
                     <td class="num">${r.winRatePct}%</td>
@@ -499,7 +517,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
                   <label class="chart-layer"><input type="checkbox" data-chart-layer="vwap" checked>VWAP20</label>
                   <label class="chart-layer"><input type="checkbox" data-chart-layer="boll">布林带</label>
                   <label class="chart-layer"><input type="checkbox" data-chart-layer="stop" checked>止损/保护轨</label>
-                  ${bt.chart?.inSampleEnd ? `<span><i class="legend-dot oos"></i>样本外起点 ${esc(bt.chart.inSampleEnd)}</span>` : ''}
+                  ${bt.chart?.inSampleEnd ? `<span><i class="legend-dot oos"></i>${splitLegend(bt.chart.inSampleEnd, bt.results.find(s => s.oosStart)?.oosStart)}</span>` : ''}
                 </div>
               </div>
               ${bt.chartLoading
@@ -513,7 +531,7 @@ export function renderBacktest({ workspace, state, api, notify, render, refresh,
                 <strong>${esc(chosenStrat.strategyName)} · 净值曲线</strong>
                 <span><i class="legend-dot strat"></i>策略净值（期末 ¥${chosenStrat.finalEquity.toLocaleString()}）</span>
                 <span><i class="legend-dot bench"></i>买入持有基准（${fmtPct(chosenStrat.benchmarkReturnPct)}）</span>
-                ${chosenStrat.inSampleEnd ? `<span><i class="legend-dot oos"></i>虚线右侧为近 30% 样本外（${esc(chosenStrat.inSampleEnd)} 起）</span>` : ''}
+                ${chosenStrat.inSampleEnd ? `<span><i class="legend-dot oos"></i>${splitLegend(chosenStrat.inSampleEnd, chosenStrat.oosStart)}</span>` : ''}
                 ${chosenStrat.openPosition ? `<span class="badge warn">当前持仓中：${chosenStrat.openPosition.entryDate} @ ${chosenStrat.openPosition.entryPrice}</span>` : ''}
               </div>
               ${renderEquitySvg(chosenStrat.equityCurve, chosenStrat.inSampleEnd)}
@@ -1055,7 +1073,7 @@ export function renderRotationBacktest({ workspace, state, api, notify, render, 
           const cov = rot.coverage;
           return `
             <div class="bt-diagnosis">
-              <strong>轮动回测区间：${esc(rot.period.startDate)} ~ ${esc(rot.period.endDate)}</strong>（共 ${rot.period.tradingDays} 交易日 · 样本外起点 ${esc(rot.period.inSampleEnd)} · 可用 ETF ${cov.usableEtfCount}/${cov.poolSize} · 佣金万${+(rot.costs.commissionRate * 10000).toFixed(4)} / 最低 ¥${rot.costs.minCommission}）
+              <strong>轮动回测区间：${esc(rot.period.startDate)} ~ ${esc(rot.period.endDate)}</strong>（共 ${rot.period.tradingDays} 交易日 · ${splitLegend(rot.period.inSampleEnd, m.oosStart)} · 可用 ETF ${cov.usableEtfCount}/${cov.poolSize} · 佣金万${+(rot.costs.commissionRate * 10000).toFixed(4)} / 最低 ¥${rot.costs.minCommission}）
               ${rot.currentSuggestion?.reason ? '<div class="hint mt-4">末日决定 · ' + esc(rot.currentSuggestion.reason) + '</div>' : ''}
               ${rot.terminatedReason ? `<div class="hint mt-4">提示：持仓 ${esc(rot.brokenCode)} 于 ${esc(rot.terminatedAt)} 发生未核验价格断层，正式净值与绩效已严格截止到 ${esc(rot.lastVerifiedDate)}。</div>` : ''}
               <div class="hint mt-4">空仓天数占比 ${m.cashDaysPct}% · 调仓次数 ${m.switchCount} 次 · 停牌/缺柱估值 ${cov.staleValuationDays} 天 · 选优暂停 ${cov.selectionPausedDays} 天 · 等权基准纳入 ${b.equalWeightIncludedCount} 只</div>

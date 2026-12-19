@@ -1,5 +1,6 @@
 import { AppError, isBarDate, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from './input.js';
 import { pairDailyBars } from './priceBasis.js';
+import { resolveTradingCosts, stampDutyRateFor } from './tradingCosts.js';
 import { marketBasisBreaks, marketHistoryVersion, MAX_DAILY_BARS } from './market/history.js';
 import { expectedTradingDates, filterCompletedDailyBars, getShanghaiTime, hasUnobservedWeekday, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
@@ -234,6 +235,75 @@ function evaluatePeriodReturn(bars, signalPrice, kind) {
   return +((bars.at(-1).raw.close / signalPrice - 1) * 100).toFixed(2);
 }
 
+/** 优先使用已验准期限的交易日。盘前与周末不允许退回采集自然日。 */
+export function resolveSignalBaseDate(row) {
+  const dates = new Set(Object.values(row.evaluationEvidence ?? {})
+    .filter(e => e && !e.pending && isBarDate(e.baseDate)).map(e => e.baseDate));
+  if (dates.size > 1) return null;
+  return dates.size ? [...dates][0] : isBarDate(row.levels?.quoteDate) ? row.levels.quoteDate : null;
+}
+
+const units = value => Math.round(value * 10000);
+const pctMean = (value, count) => count ? +(value / count).toFixed(2) : null;
+
+/** 每个期限只统计该事件首条记录中已经到期的结果。 */
+function eventStats(rows, buying) {
+  const stats = { total: rows.length };
+  for (const [days, key] of EVALUATION_HORIZONS) {
+    let count = 0, grossSum = 0, wins = 0, netSum = 0, netWins = 0;
+    for (const { signal, fee } of rows) {
+      if (!Number.isFinite(signal[key]) || signal.evaluationEvidence?.[key]?.pending) continue;
+      const gross = units(signal[key]);
+      count++;
+      grossSum += gross;
+      if (buying ? gross > 0 : gross < 0) wins++;
+      if (buying) {
+        netSum += gross - fee;
+        if (gross > fee) netWins++;
+      }
+    }
+    stats['d' + days] = { count, winRate: pctMean(wins * 100, count), avgReturn: pctMean(grossSum / 10000, count),
+      ...(buying && { netWinRate: pctMean(netWins * 100, count), netAvgReturn: pctMean(netSum / 10000, count) }) };
+  }
+  return stats;
+}
+
+/** 估算信号报价到各期收盘的表现，按触发时启用的策略分组。 */
+function summarizeAttribution(store) {
+  const costs = resolveTradingCosts({}, store.settings?.() ?? {});
+  const fee = kind => +((2 * (costs.commissionRate + costs.slippageRate) + stampDutyRateFor(kind)) * 100).toFixed(4);
+  const fees = { stock: fee('stock'), etf: fee('etf') };
+  const events = new Map();
+  let excludedNonTradableCount = 0, unattributedCount = 0;
+  for (const signal of store.listSignalHistoryForAttribution()) {
+    if (!['stock', 'etf'].includes(signal.targetKind)) { excludedNonTradableCount++; continue; }
+    const day = resolveSignalBaseDate(signal);
+    const time = Date.parse(signal.capturedAt);
+    if (!day || !Number.isFinite(time)) { unattributedCount++; continue; }
+    const strategyId = signal.levels.activeStrategy || 'unknown';
+    const buying = ['buy', 'strong_buy'].includes(signal.action);
+    const key = JSON.stringify([signal.targetKey, day, buying, strategyId]);
+    // 不同时区格式可描述同一时刻，按实际时间及 ID 判定首条。
+    const prior = events.get(key);
+    if (!prior || time < prior.time || (time === prior.time && signal.id < prior.signal.id)) {
+      events.set(key, { signal, time, buying, strategyId, fee: units(fees[signal.targetKind]) });
+    }
+  }
+  const rows = [...events.values()];
+  const sides = list => [eventStats(list.filter(r => r.buying), true), eventStats(list.filter(r => !r.buying), false)];
+  const [dedupedBuyStats, dedupedSellStats] = sides(rows);
+  const byStrategy = [...Map.groupBy(rows, r => r.strategyId)].map(([strategyId, list]) => {
+    const [buy, sell] = sides(list);
+    return { strategyId, eventCount: list.length, buyCount: buy.total, buyD1Count: buy.d1.count,
+      buyD3Count: buy.d3.count, buyD3WinRate: buy.d3.winRate, buyD3NetWinRate: buy.d3.netWinRate,
+      buyD3AvgReturn: buy.d3.avgReturn, buyD3NetAvgReturn: buy.d3.netAvgReturn, buyD5Count: buy.d5.count,
+      sellCount: sell.total, sellD3Count: sell.d3.count, sellD3WinRate: sell.d3.winRate, sellD3AvgReturn: sell.d3.avgReturn };
+  }).sort((a, b) => b.eventCount - a.eventCount || a.strategyId.localeCompare(b.strategyId));
+  return { dedupedEventTotal: rows.length, excludedNonTradableCount, unattributedCount, byStrategy,
+    dedupedBuyStats, dedupedSellStats, feeAssumption: { stockRoundTripPct: fees.stock, etfRoundTripPct: fees.etf,
+      note: '按当前设置双边佣金、滑点和印花税估算，不含最低佣金小单冲击。修改费率会同步重算历史估算值。' } };
+}
+
 export function summarizeScorecard(store) {
   const rows = store.listEvaluatedSignals(500);
   const buys = rows.filter(r => r.action === 'buy' || r.action === 'strong_buy');
@@ -285,6 +355,7 @@ export function summarizeScorecard(store) {
 
   return {
     evaluatedTotal: rows.length,
+    ...summarizeAttribution(store),
     buyStats: calcStats(buys, true),
     sellStats: calcStats(sells, false),
     perTarget
