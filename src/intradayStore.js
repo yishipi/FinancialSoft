@@ -26,7 +26,8 @@ export function minuteStockName(value) {
   const text = value.normalize('NFKC').replace(/\s/g, '');
   return /^(?:(?:sh|sz|bj|[01]\.)?\d+(?:\.(?:sh|sz|bj))?|[-—]+)$/i.test(text) ? '' : text;
 }
-const minuteVersion = bars => digest(bars.map(b =>
+/** 归档、实时读取与离线验收共用相同的分钟内容指纹。 */
+export const minuteVersion = bars => digest(bars.map(b =>
   [b.minute, b.open, b.high, b.low, b.close, b.volumeLots, b.amount]));
 
 /** 按上海已收分钟槽计算当前应有末槽，午休维持 11:30（690），盘后维持 15:00（900）。 */

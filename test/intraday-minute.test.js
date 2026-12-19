@@ -21,6 +21,45 @@ const east = (trends, overrides = {}) => JSON.stringify({ rc: 0, data: { market:
 const rows = date => [570, ...SLOTS].map(m => date + ' ' + clock(m) + ',10,10,10,10,1,1000,10');
 const day = date => parseMinuteDays('eastmoney', stock, east(rows(date)), now).get(date);
 
+test('新浪多日 1m 盘中预留当日容量，休市日补档只接收目标五日，不填盘中缺口',async()=>{
+  for(const time of [at('14:59'),Date.parse('2026-12-19T10:00:00+08:00')]){
+    const wanted=archiveDates(time,[]);
+    const lengths=[];
+    const source=new IntradaySources({now:()=>time,fetchImpl:async url=>{
+      if(!url.includes('sina'))return new Response('',{status:502});
+      const n=Number(new URL(url).searchParams.get('datalen'));
+      lengths.push(n);
+      const all=time===at('14:59')?[...wanted,today]:wanted;
+      const bars=all.flatMap(date=>SLOTS.filter(m=>!(date===wanted[1]&&m===600)).map(m=>({
+        day:date+' '+clock(m)+':00',open:10,close:10,high:10,low:10,volume:100,amount:1000
+      })));
+      return new Response('var _x=('+JSON.stringify(bars.slice(-n))+');');
+    }});
+    const result=await source.collect(stock,{dates:wanted});
+    assert.deepEqual(lengths,[1440]);
+    assert.deepEqual([...result.keys()],wanted);
+    assert.deepEqual([...result.values()].map(day=>day.bars.length),[240,239,240,240,240]);
+  }
+});
+
+test('新浪长窗明确超限只退一次，429 不重试，单日与图表周期仍用原窗口',async()=>{
+  for(const status of [200,400,413,422,429]){
+    const requests=[];
+    const source=new IntradaySources({now:()=>now,fetchImpl:async url=>{
+      if(!url.includes('sina'))return new Response('',{status:502});
+      const q=new URL(url).searchParams;
+      requests.push([q.get('scale'),q.get('datalen')]);
+      if(q.get('datalen')==='1440')return new Response('var _x=(null);',{status});
+      return new Response('var _x=([{"day":"2026-12-17 09:31:00","open":10,"high":10,"low":10,"close":10,"volume":100,"amount":1000}]);');
+    }});
+    const result=await source.collect(stock,{dates});
+    assert.equal(result.has(today),status!==429);
+    await source.collect(stock,{dates:[today]});
+    await source.chartWindow(stock,{timeframe:'15m',through:today,holidays:[]});
+    assert.deepEqual(requests,[['1','1440'],...(status===429?[]:[['1','1024']]),['1','250'],['15','1024']]);
+  }
+});
+
 test('OCR 北交所分钟能力不影响日线双源取证',async () => {
   const bj = normalizeSymbol('bj920002');
   const source = new IntradaySources({now:()=>now,fetchImpl:async url => {

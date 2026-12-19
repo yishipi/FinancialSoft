@@ -61,7 +61,7 @@ function dailyWindows(store, sym, ctx, holidays, vwapReversion = false) {
 }
 
 /** 即使命中缓存，也先检查独立日线证明、分钟指纹、价格口径及当时能取得的除权参考。 */
-function replayDay({ minutes, sym, ctx, options, defaultOptions, windows, readOnly = false }, date) {
+function checkedReplayDay({ minutes, sym, ctx, options, windows }, date) {
   const key = sym.tencentCode;
   const day = minutes.readDay(sym, date, ctx);
   if (!day) return { skippedReason: '无分钟归档' };
@@ -95,6 +95,48 @@ function replayDay({ minutes, sym, ctx, options, defaultOptions, windows, readOn
   // 默认键严格沿用 v1 属性和顺序。即使未勾选 VWAP，请求股数、底仓或净差也可能是自定义值。
   const buildInputs = params => ({ ...params, tradeDate: date, history, benchmark, referencePrice: ref,
     limits: { limitUp: verified.limitUp, limitDown: verified.limitDown } });
+  return { meta, bars, verified, window, ref, config, buildInputs };
+}
+
+/** 仅冻结离线验收输入。固定出厂参数，不读取个人持仓，不在留出期试算收益。 */
+export function preparePairedSample(archive, code, date) {
+  const sym = normalizeTradableSymbol(code);
+  const ctx = archive.context(sym);
+  const holidays = archive.holidays(ctx.now);
+  const checked = checkedReplayDay({ minutes:archive.minutes, sym, ctx,
+    options:parameters({}, sym, null, {}), windows:dailyWindows(archive.store, sym, ctx, holidays, true) }, date);
+  if (checked.skippedReason) return checked;
+  const { bars, config, buildInputs, window, meta, verified } = checked;
+  if (window.history.length < 25 || window.benchmark.length < 25) return { skippedReason:'模型样本不足' };
+  if (window.amp?.avgAmpPct == null) return { skippedReason:'有效振幅样本不足' };
+  return { minuteVersion:meta.minuteVersion, vendors:verified.vendors, source:meta.source,
+    bars, off:buildInputs(config), avgAmp10dPct:window.amp.avgAmpPct, ampBasisVersion:window.amp.basisVersion };
+}
+
+/** 两档延迟严格共享同一份已核验的分钟、日线、昨仓、交易费用和振幅。 */
+export function simulatePairedSample(sample) {
+  if (sample.skippedReason) return sample;
+  const { bars, off, minuteVersion, vendors, source, avgAmp10dPct, ampBasisVersion } = sample;
+  const on = { ...off, vwapReversion:true, avgAmp10dPct, ampBasisVersion };
+  const run = delaySlots => ({
+    off:replayMinutes(off, bars, 900, { delaySlots }),
+    on:replayMinutes(on, bars, 900, { delaySlots })
+  });
+  return { minuteVersion, vendors, source, shares:off.shares, regular:run(1), delayed:run(2) };
+}
+
+export function pairedReplaySample(archive, code, date) {
+  return simulatePairedSample(preparePairedSample(archive, code, date));
+}
+
+/** 线上回放和冻结摘要沿用原参数、版本指纹与缓存淘汰规则。 */
+function replayDay(request, date) {
+  const checked = checkedReplayDay(request, date);
+  if (checked.skippedReason) return checked;
+  const { minutes, sym, defaultOptions, readOnly = false } = request;
+  const key = sym.tencentCode;
+  const { meta, bars, verified, window, ref, config, buildInputs } = checked;
+  const { history, benchmark } = window;
   const fingerprint = (version, data) => createHash('sha256')
     .update(JSON.stringify([version, data, meta.minuteVersion, meta.fingerprint, verified.vendors])).digest('hex');
   const inputs = buildInputs(config);

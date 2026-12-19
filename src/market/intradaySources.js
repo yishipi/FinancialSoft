@@ -24,11 +24,13 @@ export function verifiedDailyLots(sym, bar, windowVendor) {
   return rawDailyLots(sym, vendor, bar.volume);
 }
 
-function endpoint(id, sym, multi, width = 1) {
+// 盘中补最近五个收盘日时，窗口还要容纳今天已产生的分钟柱。
+const SINA_ARCHIVE_LIMIT = 6 * SLOTS.length;
+function endpoint(id, sym, multi, width = 1, limit = multi ? 1024 : 250) {
   if (id === 'eastmoney') return [EM_HEADERS, 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' +
     sym.secid + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=' + (multi ? 5 : 1) + '&iscr=0'];
   if (id === 'sina') return [SINA_HEADERS, 'https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData?symbol=' +
-    sym.tencentCode + '&scale=' + width + '&ma=no&datalen=' + (multi ? 1024 : 250)];
+    sym.tencentCode + '&scale=' + width + '&ma=no&datalen=' + limit];
   return [QQ_HEADERS, 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param=' + sym.tencentCode + ',m' + width + ',,320'];
 }
 
@@ -171,15 +173,24 @@ export class IntradaySources {
     }
   }
 
-  async #read(id, sym, multi, width, holidays, signal) {
-    const [headers, url] = endpoint(id, sym, multi, width);
+  async #read(id, sym, multi, width, holidays, signal, limit) {
+    const [headers, url] = endpoint(id, sym, multi, width, limit);
     for (let attempt = 0; attempt < 2; attempt++) {
       const started = this.now();
       const wallStart = performance.now();
       try {
         const response = await this.get(url, { headers, signal });
         try {
-          if (response.ok()) return parseMinuteDays(id, sym, await response.text(), started, holidays, width);
+          signal.throwIfAborted();
+          if (response.ok()) {
+            const text = await response.text();
+            // 仅上游明确拒绝长窗口时重试一次。限流、网络失败和缺柱均不触发扩量重试。
+            if (limit === SINA_ARCHIVE_LIMIT && /var\s+_x\s*=\s*\(\s*null\s*\)\s*;?\s*$/.test(text))
+              return this.#read(id, sym, multi, width, holidays, signal);
+            return parseMinuteDays(id, sym, text, started, holidays, width);
+          }
+          if (limit === SINA_ARCHIVE_LIMIT && [400, 413, 422].includes(response.status()))
+            return this.#read(id, sym, multi, width, holidays, signal);
           return new Map();
         } finally { await response.dispose(); }
       } catch (error) {
@@ -237,7 +248,8 @@ export class IntradaySources {
       const done = new Set();
       for (const id of vendors) {
         if (!supported(id, sym)) continue;
-        const days = await this.#read(id, sym, multi, 1, holidays, shared);
+        const days = await this.#read(id, sym, multi, 1, holidays, shared,
+          id === 'sina' && multi ? SINA_ARCHIVE_LIMIT : undefined);
         for (const date of dates) {
           const day = days.get(date);
           if (!day || done.has(date)) continue;
