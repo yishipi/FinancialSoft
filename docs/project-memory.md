@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-19（Node 主轨路线 3 已正式验收结项，生产布林策略维持原版，详见第六节前的结项记录）
+> **最后更新**：2026-12-19（路线 3 已结项。选股效果追踪已吸收交叉评审，五日 Stage 0 验收副本已部署，尚未批准生产开发）
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
@@ -297,7 +297,7 @@ type IntradayT0ReplaySummary = {
 - 历史因子包括 `asOfTradeDate, sampleDays, avgAmp10dPct, avgAmount10dYuan, liquidityValidDays`。同一交易日的原始前收与当日原价高低配对，除权日用已核验的除权参考价。复用当前域的 `proof.version`，覆盖历史窗口两个端点。只缓存历史因子。实时返回 `liveQuoteValid, priceBasis, refPrice, turnoverRatePct`。失效时改用 `historical_close`，移除换手。试算字段为 `sampleShares, sampleBasis, sampleNotionalYuan, lotWarning, effectiveRoundTripCostPct, zeroCost, minCommissionImpact, ampToCostRatio, factors, missingFactors`。零费用时覆盖倍数为空。试算优先半仓，历史回放默认按整份合法底仓。
 - 分钟模块就绪时返回 `capabilities.intradayReplayVwap`。仅在有此能力时向 `GET /api/intraday/replay?code=…&date=YYYY-MM-DD` 和 `GET /api/intraday/stats?code=…&days=60` 添加 `vwapReversion=1` 或 `0`。省略默认关闭，其他 HTTP 取值返回 400。旧服务隐藏控件并省略该键。只读历史模拟不启动额外实盘采集。
 - 单日 `summary.byTriggerSource` 与多日 `byTriggerSource` 按 `r_breaker / overnight / vwap_reversion` 聚合实际出现的来源，沿用原结算、锁板和未决口径。开启后单日另有 `vwapInvalid, vwapInvalidReason`，多日为 `vwapValidDays, vwapInvalidDays, vwapInvalidReasons`。原因包括 `invalid_amount / zero_volume_nonzero_amount / bar_amount_out_of_range`。两者均有 `vwapValidMinutes, vwapSignals, vwapTargetPass, skippedVwapTargetUnreachable`。按信号时的数量、完整费用与保守档位核验净差。异常只阻止后续均价回归新入场，不撤销早盘记录或阻止退出。
-- 关闭时复用原 v1 键与委托。开启时 v2 键包含振幅与口径版本。无论开关状态，按当日默认证据和当前持仓、费用另算规范 v1 保护键，保留一个默认结果及最多三个变体，5D 只读缺失时不补算。**Batch 2B 已正式冻结退场（2026-12-19）**：探索周及算术复盘证实默认 0.8% 目标止盈 + 局部极值止损的理论盈亏比天花板（约 0.67）显著低于 1.2 准入门槛（7 胜 3 负仍净亏），离线 48 股研究脚本与 4 个计划任务已精准清理；Batch 2A 抽屉默认关闭的「含均价回归对照」保留供手工偶尔对比（Rust 回迁可省略该可选分支，前端按能力位自动隐藏），主线重心转回日线波段与选股体系。
+- 关闭时复用原 v1 键与委托。开启时 v2 键包含振幅与口径版本。无论开关状态，按当日默认证据和当前持仓、费用另算规范 v1 保护键，保留一个默认结果及最多三个变体，5D 只读缺失时不补算。**Batch 2B 已正式冻结退场（2026-12-19）。** 探索周两档延迟的实测盈亏比均低于 1.2 准入门槛，7 胜 3 负仍净亏。旧记录的约 0.67 仅为特定止盈止损假设下的粗算，不能当作所有成交的理论上限。离线 48 股研究脚本与 4 个计划任务已清理。Batch 2A 抽屉默认关闭的「含均价回归对照」保留供手工偶尔对比（Rust 回迁可省略该可选分支，前端按能力位自动隐藏），主线重心转回日线波段与选股体系。
 
 本轮验收（2026-12-18）：标准 `npm test` 621 通过、32 跳过。开启 `FINSOFT_BROWSER_TESTS=1` 并以 `node --test --test-concurrency=2` 运行，653 通过、零跳过。6 个黄金夹具与网关规则检查通过。临时库 32 根合成日线样本中，20 / 100 / 300 只自选的完整状态接口冷读为 138 / 690 / 1411 ms，暖读为 51 / 141 / 136 ms，健康态为 37 / 112 / 114 ms。适配度新增历史读取次数分别为 20 / 100 / 300，暖读与健康态均为零。该数据来自并发回归环境，含测试插桩，不作为生产性能承诺或收益证据。
 
@@ -323,13 +323,55 @@ type IntradayT0ReplaySummary = {
 - **下一步建议**。先用现有自选观察体检、绑定提示和分策略去重统计。若常用标的反复被历史缺证阻断，按实际影响单列数据质量任务，优先查长窗坏行导致末日证明丢失、ETF 权益、复合派息和停牌基准覆盖。差异化分红须分开核对实派现金与价格调整额。上述任务均未启动。
 - 将来如重启研究，先冻结补证规则，原名单、双源核验及窗口不变。达到数量要求后再检验回撤改善 ≥3 个百分点、净收益变化 ≥0、卖出保留率 ≥50% 三项条件，全部满足后仍需独立时间区间复核。
 
+### 选股效果追踪与研究资产交接（2026-12-19）
+
+**已批准范围仅为 Stage 0。** 本地 `docs/screener-outcome-tracking-plan-v2.md` 取代 v1，生产基线仍为 `2a4642c`。无新生产库、后台任务、配置或接口。[单次只读探针](../scripts/probe-screener-stage0.mjs) 不自动运行。2026-12-19 周末直连诊断，3 个对象近 5 日共 15 个证券日的腾讯和新浪四价一致。两轮 5/10 名查询均未超时，但只有 2 或 4 只合格，均通过核验，且出现东财部分榜。未使用同花顺。实测原表在本地 `docs/screener-stage0-observations.md`。正式现场日为 0，不能用周末重跑或历史窗口填满天数。收集 3–5 个真实收盘日后须先汇报，等用户决定。
+
+**同日追加复测（见实测记录第 4 节）。** 前述未使用同花顺仅指初次诊断。经本次授权只读使用软件已有 Key，确认已启用且端点相符。周六行业快照 8 个批次均带当日时间戳，无法证明周五收盘，故未新增行业成分。腾讯双榜可比轮次 K=5 开关两边均 182/195 个有效报价，合格 0，双源通过率无分母。独立固定 4 只核验两侧均 4/4 通过，开启时用同花顺和腾讯原价。后续在交易日区分行业快照时效、候选验价超时与评分合格数，不放宽核验，不把固定样本混入正式准入。
+
+**2026-12-19 晚追加授权，仅限五日 Stage 0 自动验收。** 已注册 Windows 任务 `FinancialSoft-Screener-Stage0-20261221-25`。12 月 21–25 日每日 4 个 EOD 观测和 15:22 同花顺开关 × K=5/10 对照，上海时间 25 日 15:30 截止，设置过期 1 小时后删除任务，保留结果。独立冻结运行副本，不修改软件设置，开启组仅读已有官方绑定 Key。脚本单独启动不等于收到授权重建任务。结束后先查漏采、限流与来源，汇报后再决定是否开发。
+
+**复核后部署**。运行根目录为 `artifacts/FinancialSoft-Stage0-20261221-25/`，任务指向 `runtime-v2`，由 `runtime-v2-manifest.json` 核对 33 个文件，旧版 `runtime` 未启用。结果在 `results/YYYY-MM-DD/`。脚本只认上海时间 12 月 21–25 日的 15:05、15:10、15:15、15:20 四个分钟及 15:22 至 15:27 前的对照。任务要求登录，不唤醒、不补跑。同花顺请求出队后再读配置，首次发现撤权或限流即中止当次对照，不消耗额外重试。已发出的请求无法撤回，供应商额度仍共享。
+
+**对照口径**。`compare.json` 中 `complete` 仅表示执行完四组。另查各组 `withinBudget`、`full`、`originalTop` 和缺源记录。`overlaps.offVsOn5/offVsOn10` 左关右开，`offTop5/onTop5` 左 K=5 右 K=10 的前五。仅用时限内已核验的非空名单，输出 `comparable/leftCount/rightCount/intersection`，人数不足按实际数，缺组、超时、限流或空榜不可比，交集为 null。真实无交集为 0。定时文件不存候选代码，无法事后恢复逐股名单。
+
+#### 以后接手时先分清三类问题
+
+| 问题 | 有效证据与现有入口 | 不应重复做的事 |
+| --- | --- | --- |
+| 当时选出的股票后来表现如何 | `f537494`、`f682d83` 已有多源候选和已核验区。`src/screener.js` 结果短暂，`2697612` 的 AI 点评凭证也会失效。当前缺少逐日原榜、核验来源明细和未来表现的配对 | 不从现有自选、曾经买入的股票或今天重跑的榜单倒推全体历史入选股。盘中已核验可能只覆盖昨日收盘 |
+| 信号发出后方向是否正确 | `d014c34` 的 `src/scorecard.js` 已按方向、策略和交易日去重，评估 1/3/5 日，买入有费用估算 | 不给入选股造买点，不把历史信号命中率当成选股胜率，不重复建一套实盘信号统计 |
+| 换策略或加过滤能否改善组合 | `d014c34` 已区分样本内排名与样本外诊断，`a959201` 有固定池离线比较；`5ab7dbd` 有可选 VWAP 手工对照 | 不因某段胜率漂亮直接调默认策略，不把回测冠军或个别标的盈亏当成新增功能的上线依据 |
+
+拟议标准收盘榜在上海时间 15:15–23:50 内首次有效即封存，上证滞后可隔离取证，前台选股随时抢占。前十满额率低于 80% 时改评前五并放弃排名对照，前五也不足则暂缓。关键日必须双源，已核验权益仅进收益。按入选日等权，T 收盘和次日开盘起算至第 5 日相对上证超额并列，另报预定风格基准、10 日表现和缺证压力情景。20–30 个到期日仅作初次观察。短时切域往返不自动裂批。首版取消复杂导出和多版本修订。
+
+#### 已经付过的研究成本和重新启动条件
+
+- **Batch 2B 已停止。** `4435ffa` 可追溯退场前的脚本和预登记规则，`21d792f` 清理脚本及任务。2026-12-14 至 12-18 为探索周。48 只 × 5 日得到 240 个证券日，其中 211 个分钟定稿、113 个可回放、19 个出现候选、10 个闭环，仅覆盖 8 只和 1 周。两档延迟仍是同一组。两档均为 7 胜 3 负，平均盈利与平均亏损绝对值之比分别 0.374、0.390，组合开启相对关闭净差 −71.57、−57.66 元。缺历史证券名损失 96 个证券日，补量也不能保证正增益。原定截至 2027-02-28 的正式留出期没有启动，无需等日期到达或重装定时任务。重启须有新的可检验机制、独立留出期与固定费用，先解释怎样改善盈亏结构和原策略被替代的损益。
+- **路线 3 已结项。** 产品验收与布林研究结论分开，正式结果见上节。隔离诊断能补证的 6 只分四类。510300、510880、512100 需要 ETF 派息明细，300760 需要特别或复合派息合计，159915 需要以短窗独立补末日证明，688981 需要按日期覆盖 6 个停牌日并补到 566 个上证交易日。该模拟仅将布林配对数从 12 提至 18，四策略完整数从 10 提至 15。未修改正式结果。
+- **保留未决边界。** 600519、000333、300750 涉及实派与除息价格调整不等或复合事件，002594、002371、512480 涉及送转、拆分或缺独立历史前收。只有日常使用中反复阻断且能量化影响时才单立修复任务。不得为了增加样本数补造权益、按等根数代替日期覆盖或把末日双源证明外推到整窗。
+
+#### 过程资料索引与保存约定
+
+下列报告在本次核对时仅存在于本地 `docs/`，没有随 Git 分发。即使附件缺失，以上关键数字、代码版本和停止条件也能独立阅读。历史草案中的未来安排以较新的结项决定为准。
+
+| 根据需要回查 | 本地文件或可追溯入口 |
+| --- | --- |
+| 选股候选、研判独立库与 AI 安全边界 | `usability-market-research-ai-plan-v2.md`，本节前的 Step 2–5 接口契约，`f537494 / dd66214 / 2697612` |
+| 分钟来源、适配度、VWAP 样本漏斗及组合替代 | `intraday-archive-channel-check-20261219.md`、`intraday-t0-suitability-vwap-plan-v3.md`、`intraday-vwap-2b-root-cause-20261219.md`。旧报告中已删除的脚本从 `4435ffa` 查阅，无需恢复到工作树 |
+| 路线 3 预设门槛、正式结果、12 只诊断、结项 | `route3-wave-oos-boll-hardening-plan-v2.md`、`route3-wave-evidence-20261219.md`、`route3-wave-coverage-root-cause-20261219.md`、`route3-closeout-recommendation-20261219.md`。结项记录在 `2a4642c` |
+| 交叉评审及决策 | v2 第一节记录采纳情况，Stage 0 仅验证可用性。未确认的草案不列为待迁功能 |
+
+**保留顺序**。优先保留不可还原的当时名单、采集日期和输入，再保留决策、反例、运行条件、版本与复算脚本。只留哈希不能恢复原数据，重新拉最新行情也不能复现旧截止日。以后每项研究收尾在此登记正式与探索样本、分母、收益与成本、失败原因、终止及重开条件。获准归档时逐份核对并按路径纳入本地版本控制。原始数据及含个人信息的导出独立备份，不混入代码提交。不要将未跟踪文件索引视为已完成备份。
+
 ## 六、改动追溯台账（Node → Rust 待同步清单）
 
 > **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-19 | 本提交（`docs: close route 3 acceptance and record product outcomes`） | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |
+| 2026-12-19 | 本提交（`fix(research): guard Stage 0 requests and retain anonymous ranking overlap`） | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
+| 2026-12-19 | `2a4642c` | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |
 | 2026-12-19 | `a959201` | 路线 3 Step 2。按固定 24 只、60 日预热、350/150 日切分，比较四策略样本内冠军与等权分账户，并单独比较布林原版及两种入场过滤。按上一收盘状态计算分段风险，分母、证据门槛与三项通过条件固定。仅离线按需执行，默认临时目录，保留最新定稿双源信息及输入指纹。 | `src/backtester.js`（仅导出 `prepareDailyMarket`）、`scripts/eval-wave-strategies.mjs`、`test/route3-wave-oos.test.js` | SQLite 结构、配置、HTTP、生产信号、权重、黄金夹具均不变，无常驻任务。 | ✅ 无需迁 Rust（离线研究） |
 | 2026-12-19 | `d014c34` | 路线 3 Step 1。自动体检与手动回测统一样本内选优，样本外诊断、绑定各自核验。新增自选与无偏好选股默认跟随全局，保留旧绑定。信号按归档窗口最早同日同向同策略事件计算分期限毛净表现。 | `src/{autoBacktest,backtestMetrics,backtester,rotationBacktester,main,store,scorecard}.js`、`public/{dialogs.js,styles.css,views/{backtest,screener,shared,signals,watchlist}.js}`、`test/{route3-wave-oos,screener}.test.js` | SQLite、配置、黄金夹具及轮动指标不变。`/api/state` 及健康态增加 `backtestOosBreakdown`、`scorecardAttribution` 能力位，体检与 `/api/backtest/run` 增加切分日期、天数、后段超额、回撤、卖出及跨界统计、持仓天数和诊断。`scorecard` 追加去重分组、费用假设与排除数，保留旧 500 条统计。 | ⏳ 待迁至 Rust |
 | 2026-12-19 | 本提交（`chore(research): retire Batch 2B offline research scaffolding`） | **精准清理 Batch 2B 离线研究脚手架与计划任务，保留 Batch 1 适配度、Batch 2A 手工对比开关及 `4435ffa` 新浪 1440 根生产修复**：① 注销 4 个 Windows 定时任务（`FinancialSoft-VWAP-2B-{Open,Open-Retry,Archive,Archive-Retry}`）；② 删除 7 个纯 2B 脚本与测试（`scripts/{register-intraday-research.ps1,accept-intraday-vwap.mjs,intraday-research-{archive,etf,plan,store}.mjs}`、`test/intraday-research-pool.test.js`）、`artifacts/acceptance/` 缓存目录及 9 份过程草稿（保留 `docs/intraday-vwap-2b-root-cause-20261219.md` 作为冻结依据）；③ 从 `src/intradayReplayService.js` 移除仅 2B 使用的 `preparePairedSample`/`simulatePairedSample`/`pairedReplaySample`，从 `test/intraday-suitability-vwap.test.js` 移除 8 条 2B 用例。保留 `src/market/intradaySources.js` 新浪 `1440` 根容量修复与 `capabilities.intradayReplayVwap` 手工对照开关。 | `src/intradayReplayService.js`、`scripts/*`（删 6 项）、`test/intraday-research-pool.test.js`（删）、`test/intraday-suitability-vwap.test.js`、`docs/project-memory.md` | 仅移除内部离线验收脚本与未暴露至 HTTP 的配对辅助函数；生产 SQLite、config、HTTP API、前端能力位与黄金夹具均无变化。 | ✅ 无需迁 Rust（已清理） |
