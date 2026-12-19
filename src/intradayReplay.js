@@ -1,7 +1,7 @@
 import { calcRBreaker, calcOvernightIntraday, detectMarketRegimeHMM } from './shortTermMath.js';
 import { canSellOnPurchaseDay, openingFillPrice } from './market/exchangeRules.js';
 import { elapsedTradingMinutes } from './tradingClock.js';
-import { SLOTS } from './intradayResample.js';
+import { minuteAmountError, SLOTS } from './intradayResample.js';
 import { enoughAmplitude, enoughRollingAmplitude, intradayPriceFailure, overnightAllowed, regimeFailure } from './intradayT0.js';
 import { estimateLeg } from './intradayLegs.js';
 import { tradeFee } from './tradingCosts.js';
@@ -52,28 +52,18 @@ const EPS = 1e-9;
 function observeVwap(state, bar, minute, tick) {
   if (minute === 781) state.window = [];
   if (state.vwapInvalid || !bar || bar.forming) return;
-  const { volumeLots, amount, high, low } = bar;
-  if (volumeLots === 0) {
-    if (amount == null || amount === 0) return;
-    state.vwapInvalidReason = 'zero_volume_nonzero_amount';
-  } else if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(volumeLots) || volumeLots < 0) {
-    state.vwapInvalidReason = 'invalid_amount';
-  } else {
-    const shares = 100 * volumeLots;
-    const price = amount / shares;
-    const tolerance = tick / 2 + Math.min(tick, 0.5 / shares) + 1e-8;
-    if (price < low - tolerance || price > high + tolerance) {
-      state.vwapInvalidReason = 'bar_amount_out_of_range';
-    } else {
-      state.vwapVolume += volumeLots;
-      state.vwapTurnover += amount / 100;
-      state.vwapValidMinutes++;
-      state.window.push(bar);
-      while (minute - state.window[0].minute > 4) state.window.shift();
-      return;
-    }
+  const error = minuteAmountError(bar, tick);
+  if (error) {
+    state.vwapInvalidReason = error;
+    state.vwapInvalid = true;
+    return;
   }
-  state.vwapInvalid = true;
+  if (!bar.volumeLots) return;
+  state.vwapVolume += bar.volumeLots;
+  state.vwapTurnover += bar.amount / 100;
+  state.vwapValidMinutes++;
+  state.window.push(bar);
+  while (minute - state.window[0].minute > 4) state.window.shift();
 }
 
 /** 严格使用当前已收柱和本半场前四个交易槽，确认先触极值再回撤。 */
@@ -186,12 +176,15 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
   let skippedVwapTargetUnreachable = 0, vwapSignals = 0, vwapTargetPass = 0;
   const pairs = [], markers = [], orders = [], blocked = [];
   const byTime = new Map(bars.map(bar => [bar.minute,bar]));
-  let remaining = baseShares, cooldownUntil = 0, entry = null, pending = null;
+  let remaining = baseShares, cooldownUntil = 0, entry = null, pending = null, middayRetry = null;
   let skippedUnreachableCost = 0, entryBlocked = 0;
   function submit(minute, details) {
     // 延迟仅供离线压力测试。入场不跨午休，出场保留至下一可撮合槽。
     const due = SLOTS[SLOTS.indexOf(minute) + delaySlots] ?? 900;
-    if (!entry && minute <= 690 && due > 690) return;
+    if (minute <= 690 && due > 690) {
+      if (entry) middayRetry = details;
+      return;
+    }
     pending = { ...details, signalMinute: minute, due };
     orders.push(pending);
   }
@@ -221,8 +214,9 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
           entry = null;
         } else if (minute >= 896) {
           pending = { ...order, due: minute === 896 && fill.blocked === 'limit' ? 897 : 900, reason: 'eod' };
-        } else if (minute !== 690 && (fill.blocked === 'limit' || order.retry)) {
-          pending = { ...order, due: minute + 1, retry: true };
+        } else if (fill.blocked === 'limit' || order.retry) {
+          if (minute === 690) middayRetry = { reason: order.reason, action: order.action, retry: true };
+          else pending = { ...order, due: minute + 1, retry: true };
         }
       } else {
         if (!buying && !sameDay) remaining -= shares;
@@ -250,6 +244,8 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
       }
     }
     if (enabled) observeVwap(state, bar, minute, tick);
+    // 保留上午已触发、因封板受阻的平仓意图。午后首槽重新委托，不在首槽成交。
+    if (minute === 781 && middayRetry) submit(minute, middayRetry);
     if (pending || minute === 690 || minute > 895) continue;
     if (entry) {
       if (minute <= entry.entryMinute) continue;
@@ -270,6 +266,7 @@ export function replayMinutes(inputs, bars, throughMinute = bars.at(-1)?.minute 
     }
   }
   return { tradeDate, pairs, markers, orders, blocked, pending, openEntry: entry, entryBlocked,
+    ...(blocked.some(b => b.minute === 690 && b.leg === 'exit') ? { middayExitChecked: true } : {}),
     ...(enabled ? { vwapInvalid:state.vwapInvalid, vwapInvalidReason:state.vwapInvalidReason,
       vwapValidMinutes:state.vwapValidMinutes, skippedVwapTargetUnreachable, vwapSignals, vwapTargetPass } : {}),
     skippedUnreachableCost, remainingYesterdayShares: sameDay ? null : remaining, rBreaker: rb };

@@ -11,6 +11,39 @@ const row = (tradeDate,code,pctChange) => ({ tradeDate,code,name:'同名',pctCha
   mainNetInflow:10,upRatio:56,dataObservedAt:time(tradeDate,'15:00'),evidenceTier:'vendor_close' });
 const config = { hithink:{ enabled:true,baseUrl:'https://fixture.invalid',apiKey:'test' } };
 
+test('OCR R4 同花顺部分更正按最新两日收盘重算，断日不回用旧百分比',async t=>{
+  const {intel} = await fixture(t);
+  const capture = rows=>intel.store.capture({source:'hithink',rows,expectedCount:2,capturedAt:time(end)});
+  const daily = (date,close,code='A')=>({...row(date,code,5),close,revisionBasis:'ths_1d'});
+  capture([daily(dates.at(-2),100),daily(end,105),daily(end,105,'B')]);
+  assert.deepEqual(intel.read(1).sectorTrends.strong.map(r=>r.code),['A']);
+  capture([daily(dates.at(-2),110)]);
+  const result = intel.read(1).sectorTrends;
+  assert.equal(result.strong.length,0);
+  assert.equal(result.weak[0].returnPct,-4.54545455);
+});
+
+test('OCR R5 末日完整但单行业少一天仍会补采，持续缺失不反复请求',async t=>{
+  const {intel,store,client} = await fixture(t);
+  store.saveSettings(config);
+  const codes = ['881101.TI','881102.TI'], window = recentDates(end,11);
+  const days = code => window.filter((_,i)=>code===codes[0] || i!==8);
+  const rows = codes.flatMap(code=>days(code).map(d=>({...row(d,code,null),close:100,revisionBasis:'ths_1d'})));
+  intel.store.capture({source:'hithink',rows,expectedCount:2,capturedAt:time(end)});
+  let calls = 0;
+  client.getData = async (_,path)=>{
+    if (path.includes('catalog')) return {item:codes.map(thscode=>({thscode,name:thscode}))};
+    if (path.includes('flash')) return {items:[]};
+    calls++;
+    return {item:codes.map(thscode=>({thscode,item:days(thscode).map(d=>({
+      date_ms:time(d,'00:00'),open_price:100,high_price:101,low_price:99,close_price:100
+    }))}))};
+  };
+  for(let i=0;i<4;i++) await intel.tick();
+  assert.equal(calls,2);
+  assert.equal(intel.status().lastError,null);
+});
+
 test('T4.1 连续交易日累计、资金、超额与量能从同一截止日出发',async t => {
   const { intel,get } = await fixture(t);
   const rows = [];

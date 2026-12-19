@@ -6,7 +6,7 @@ import { getShanghaiTime, latestCompletedTradingDate, tradingDateEvidence, tradi
 import { resolveTradingCosts, stampDutyRateFor } from './tradingCosts.js';
 import { getExchangeLimitPrices, orderQuantityRules } from './market/exchangeRules.js';
 import { prepareDailyReplay } from './market/replay.js';
-import { rawDailyLots } from './market/intradaySources.js';
+import { verifiedDailyLots } from './market/intradaySources.js';
 import { SLOTS } from './intradayResample.js';
 import { inspectMinuteDay, minuteStockName } from './intradayStore.js';
 import { replayMinutes, summarizeReplay } from './intradayReplay.js';
@@ -44,8 +44,7 @@ function dailyWindows(store, sym, ctx, holidays, vwapReversion = false) {
   const market = store.currentHistoryProof('sh000001', ctx.now, holidays) && store.readMarketHistory('sh000001');
   const marketBars = market?.raw ?? [];
   const index = prepareDailyReplay({ rawBars: marketBars, kind: 'index', holidays });
-  const raw = (target?.raw ?? []).map(b => ({ ...b, volume: b.volumeConflict ||
-    (sym.code.startsWith('688') && (b.volumeResolution || !target.sources?.[0])) ? null : rawDailyLots(sym, target.sources?.[0], b.volume) }));
+  const raw = (target?.raw ?? []).map(b => ({ ...b, volume: verifiedDailyLots(sym, b, target.sources?.[0]) }));
   const targetReplay = prepareDailyReplay({ rawBars: raw, adjustedBars: target?.adjusted, kind: sym.kind, holidays,
     allowCorporateActions: sym.kind === 'stock', unverifiedBoundaryDates: target?.unverifiedBoundaryDates });
   return date => {

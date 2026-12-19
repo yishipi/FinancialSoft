@@ -32,6 +32,17 @@ test('OCR 北交所分钟能力不影响日线双源取证',async () => {
   assert.deepEqual(proof.get(today),new Set(['eastmoney','tencent']));
 });
 
+test('OCR R1 逐分钟校验金额，异常只截断后续均价，不改成交价或合法前缀', () => {
+  for (const bad of [{ amount:0 },{ amount:900 },{ volumeLots:0,amount:10 },{ amount:null }]) {
+    const bars = [571,572,573].map(minute=>({ minute,low:10,high:10,close:10,volumeLots:1,amount:1000 }));
+    Object.assign(bars[1],bad);
+    const result = buildTimelineSeries(bars,{kind:'stock',hasAmount:bad.amount!=null},{nowMinute:573,isToday:true});
+    assert.deepEqual(result.timeline.map(b=>b.vwap),[10,null,null]);
+    assert.equal(result.vwapEstimated,false);
+    assert.equal(result.timeline[2].close,10);
+  }
+});
+
 test('无成交额时仅股票和 ETF 估算均价，指数不画估算线', () => {
   const bars = [{ minute:571,close:3600,volumeLots:100 }];
   const index = buildTimelineSeries(bars,{kind:'index',hasAmount:false});

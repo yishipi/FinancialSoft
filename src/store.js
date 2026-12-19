@@ -372,6 +372,8 @@ const DEFAULT_PLANS = [
 
 /** SQLite WAL 持久化存储 + 明文 config.json 配置文件。 */
 export class FinancialStore {
+  // 价格版本不覆盖所有成交量证据变化。仅用于进程内派生统计的缓存失效。
+  #historyPublications = new Map();
   #priceChecks = new Set();
   constructor(file, { configFile } = {}) {
     this.dbFile = file;
@@ -1240,6 +1242,7 @@ export class FinancialStore {
         }
       }
       this.db.exec('COMMIT');
+      this.#historyPublications.set(symbol.tencentCode, (this.#historyPublications.get(symbol.tencentCode) ?? 0) + 1);
       this.onStudyChange?.();
       this.onHistoryPublished?.(symbol);
       return { domainChanged, priceRevision: snapshot.priceRevision };
@@ -1814,7 +1817,8 @@ export class FinancialStore {
         !(allowAdvancedLastDate ? history.lastDate >= requiredDate : history.lastDate === requiredDate) ||
         history.finalizedDate !== history.lastDate || history.proofType !== 'array' ||
         history.proofCalendar !== historyCalendarKey(holidays) || history.proofCount < 2) return null;
-    return { ...history, requiredDate, version: historyWindowVersion(history.kind, history.revision, history.rawStart,
+    return { ...history, requiredDate, publication: this.#historyPublications.get(symbol) ?? 0,
+      version: historyWindowVersion(history.kind, history.revision, history.rawStart,
       history.lastDate, history.coverageRevision) };
   }
 

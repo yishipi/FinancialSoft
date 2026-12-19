@@ -123,6 +123,27 @@ test('配对库存 · 成交才扣昨仓，60 分钟冷却，T+0 ETF 复用，�
   assert.equal(replayMinutes(inputs,series({571:high,572:{ volumeLots:0.3 }})).markers.length,0);
 });
 
+test('OCR R2 午前封板不丢平仓意图，下午首槽重挂，旧错单缓存只读时不重算', t => {
+  const rows = series({...sell,689:candle(11),690:candle(11)});
+  const corrected = replayMinutes(inputs,rows);
+  assert.deepEqual(corrected.blocked,[{minute:690,action:'t_buy',reason:'limit',leg:'exit'}]);
+  assert.equal(replayMinutes(inputs,rows,781).markers.length,1);
+  const [pair] = corrected.pairs;
+  assert.deepEqual([pair.exitType,pair.exitSignalMinute,pair.exitMinute],['reverse_stop',781,782]);
+  const delayed = replayMinutes(inputs,series({...sell,573:candle(10.1),689:candle(11)}),900,{delaySlots:2});
+  assert.equal(delayed.pairs[0].exitMinute,783);
+  const continued = replayMinutes(inputs,series({...sell,688:candle(11),689:candle(11),
+    690:{...candle(11),volumeLots:0},782:candle(11)}));
+  assert.equal(continued.pairs[0].exitMinute,783);
+  const store = new IntradayStore();
+  t.after(()=>store.close());
+  const cached = (fn,readOnly=false)=>store.cachedReplay(code,date,'legacy',fn,{readOnly});
+  cached(()=>({blocked:corrected.blocked}));
+  assert.ok(cached(()=>assert.fail(),true).skippedReason);
+  cached(()=>corrected);
+  assert.equal(cached(()=>assert.fail(),true).pairs[0].exitMinute,782);
+});
+
 test('尾盘 · 没有 14:56 时仅用真实收盘竞价，连续封板失败、缺收盘未决', () => {
   const replay = extra => replayMinutes(inputs,series({ ...sell,...extra }).filter(b => b.minute !== 896));
   const flat = replay({900:candle(10.04)}).pairs[0];

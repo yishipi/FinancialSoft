@@ -90,7 +90,8 @@ export class MarketIntelStore {
   /** 收盘、日内与覆盖计数一起提交。部分回补仅更新实际提供的字段。 */
   capture({ source, boardType = 'industry', rows, expectedCount, capturedAt, dates = [], missingReason = null }) {
     const put = this.db.prepare(`INSERT INTO sector_daily_snapshot VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT DO UPDATE SET name=excluded.name, pctChange=coalesce(excluded.pctChange,pctChange),
+      ON CONFLICT DO UPDATE SET name=excluded.name,
+      pctChange=CASE WHEN excluded.revisionBasis='ths_1d' THEN NULL ELSE coalesce(excluded.pctChange,pctChange) END,
       close=coalesce(excluded.close,close), mainNetInflow=coalesce(excluded.mainNetInflow,mainNetInflow),
       upRatio=coalesce(excluded.upRatio,upRatio), leaderName=coalesce(excluded.leaderName,leaderName),
       evidenceTier=excluded.evidenceTier, dataObservedAt=excluded.dataObservedAt,

@@ -1,7 +1,7 @@
 import { isTradableSymbol } from './input.js';
 import { amplitudeWindow } from './intradayT0.js';
 import { marketHistoryVersion } from './market/history.js';
-import { rawDailyLots } from './market/intradaySources.js';
+import { verifiedDailyLots } from './market/intradaySources.js';
 import { orderQuantityRules } from './market/exchangeRules.js';
 import { elapsedTradingMinutes, getShanghaiTime, isMarketQuoteCurrent } from './tradingClock.js';
 import { halfSaleShares, resolveTradingCosts, stampDutyRateFor, tradeFee } from './tradingCosts.js';
@@ -32,12 +32,10 @@ export function computeT0HistoricalStats({ symbol, history, holidays }) {
   if (amp.avgAmpPct == null) return { ready: false, unavailableReason: '连续有效日 K 不足 5 日' };
   const dates = new Set(amp.windowDates);
   const vendor = history.sources?.[0];
-  const star = symbol.kind === 'stock' && symbol.code.startsWith('688');
   let amount = 0, liquidityValidDays = 0;
   for (const bar of history.raw) {
-    if (!dates.has(bar.date) || bar.volumeConflict) continue;
-    if (star && (!vendor || bar.volumeResolution || (bar.volumeQuote && bar.volumeQuote.vendor !== vendor))) continue;
-    const lots = rawDailyLots(symbol, vendor, bar.volume);
+    if (!dates.has(bar.date)) continue;
+    const lots = verifiedDailyLots(symbol, bar, vendor);
     if (!Number.isFinite(lots) || lots <= 0) continue;
     amount += lots * 100 * (bar.open + bar.high + bar.low + bar.close) / 4;
     liquidityValidDays++;
@@ -131,7 +129,7 @@ export class T0SuitabilityHistoryCache {
       this.#entries.delete(code);
       return null;
     }
-    const key = JSON.stringify([proof.sourceDomain, proof.version, proof.proofCalendar, ALGO_VERSION]);
+    const key = JSON.stringify([proof.sourceDomain, proof.version, proof.proofCalendar, proof.publication, ALGO_VERSION]);
     const cached = this.#entries.get(code);
     if (cached?.key === key) return cached.stats;
     const history = store.readMarketHistory(code);

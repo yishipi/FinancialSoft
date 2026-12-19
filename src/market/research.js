@@ -37,10 +37,10 @@ export async function industryHistory(context, dates, busy) {
         const valid = hasValidOhlc({ open:bar.open_price, high:bar.high_price, low:bar.low_price, close:bar.close_price });
         seen.set(date, valid && !seen.has(date) ? bar.close_price : null);
       }
-      for (const [j, tradeDate] of dates.entries()) {
-        const close = seen.get(tradeDate), prior = seen.get(dates[j-1]);
+      for (const tradeDate of dates) {
+        const close = seen.get(tradeDate);
         if (close > 0) rows.push({ tradeDate, code, name:names.get(code), close,
-          pctChange:prior > 0 ? (close/prior-1)*100 : null, evidenceTier:'vendor_close',
+          evidenceTier:'vendor_close',
           revisionBasis:'ths_1d', dataObservedAt:Date.parse(tradeDate+'T15:00:00+08:00') });
       }
     }

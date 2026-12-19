@@ -312,6 +312,27 @@ test('Chrome 指数分时忽略旧接口中量纲错误的均价与估算标记'
   assert.doesNotMatch(await page.locator('[data-market-summary]').innerText(),/均价/);
 });
 
+test('Chrome OCR R3 另一窗口缩短保留期后，历史图重新核验并清除过期日期',chrome,async t => {
+  const {app} = await fixture(t);
+  const {page,errors} = await openPage(t,app);
+  await page.goto(app.launchUrl);
+  await page.locator('[data-news-chart="sh688981"]').click();
+  const panel = page.locator('[data-market-panel]');
+  const dates = panel.locator('[data-market-dates]');
+  await dates.selectOption(prior);
+  await panel.locator('[data-market-summary]').filter({hasText:prior}).waitFor();
+  app.intraday.minutes.cutoff = day;
+  const expired = page.waitForResponse(r=>r.url().includes('/api/intraday/chart?') && r.status()===410);
+  await page.clock.fastForward(11000);
+  await expired;
+  await panel.locator('[data-expired-events]').waitFor();
+  assert.equal(await dates.locator('option[value="'+prior+'"]').count(),0);
+  assert.equal(await panel.locator('canvas').count(),0);
+  await panel.locator('[data-expired-latest]').click();
+  await panel.locator('[data-market-summary]').filter({hasText:day}).waitFor();
+  assert.deepEqual(errors,[]);
+});
+
 test('Chrome 最新长周期首柱延迟时退避重查，恢复后回到正常频率，指定历史日不自动刷新',chrome,async t => {
   const {app,clock} = await fixture(t);
   const {page,errors} = await openPage(t,app);

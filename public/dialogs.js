@@ -415,8 +415,13 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       if (phaseChanged) closeRetries = 0;
       lastPhase = phase;
       const nextKey = JSON.stringify([health?.serverDate, health?.dataEngine, health?.marketGateway?.mode,
-        health?.capabilities?.intradayReplay, health?.capabilities?.intradayReplayVwap]);
-      if (contextKey && nextKey !== contextKey) stop();
+        health?.capabilities?.intradayReplay, health?.capabilities?.intradayReplayVwap, health?.intradayRetention?.cutoff]);
+      if (contextKey && nextKey !== contextKey) {
+        stop();
+        lastArchivedDates = [];
+        dates.replaceChildren();
+        find('history').hidden = true;
+      }
       contextKey = nextKey;
       const wantsPhaseRefresh = Boolean(payload && entered && timeframe !== '1d' &&
         (canRefresh() || (!date && ['morning', 'afternoon', 'midday_close', 'closing'].includes(phase) &&

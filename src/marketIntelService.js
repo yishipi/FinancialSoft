@@ -15,6 +15,19 @@ export function intelUnavailable() {
   return new AppError('市场研判库暂不可用', { status:503, code:'intel_unavailable' });
 }
 
+/** 按末日目录逐行业核验收盘覆盖，历史旧代码、其他行业及日内快照不能补缺。 */
+function hasIndustryWindow({ rows, run }, dates) {
+  if (!(run?.expectedCount > 0) || run.validCount !== run.expectedCount) return false;
+  const coverage = new Map();
+  for (const row of rows) {
+    if (!(row.close > 0) || row.revisionBasis !== 'ths_1d' ||
+        !['vendor_close','dual_verified'].includes(row.evidenceTier)) continue;
+    if (!coverage.has(row.code)) coverage.set(row.code, new Set());
+    coverage.get(row.code).add(row.tradeDate);
+  }
+  return [...coverage.values()].filter(days => dates.every(d => days.has(d))).length === run.expectedCount;
+}
+
 /** 研究任务使用独立连接，页面读取与主扫盘均不等待外部行情。 */
 export class MarketIntelService {
   #abort = new AbortController();
@@ -25,6 +38,7 @@ export class MarketIntelService {
   #timer;
   #capture;
   #completed;
+  #partial;
 
   constructor(path, { client, now, settings, domain, holidays, busy, fetchImpl }) {
     Object.assign(this, { client, now, settings, domain, holidays, busy, fetchImpl });
@@ -145,19 +159,23 @@ export class MarketIntelService {
     const dates = recentDates(end,11,holidays);
     const source = ctx ? 'hithink' : 'eastmoney';
     const previous = this.store.sectors(end, dates[0],source);
-    if (previous.run?.validCount && !previous.run.missingReason &&
-        (!ctx || new Set(previous.rows.map(row => row.tradeDate)).size === dates.length)) {
+    if (previous.run?.validCount && !previous.run.missingReason && (!ctx || hasIndustryWindow(previous, dates))) {
       this.#completed = key;
       return;
     }
     if (ctx) {
+      // 新行业可能没有足够历史。部分成功只再补采一次，下一上海日允许重新核验。
+      const attempt = today + '/' + key;
+      if (this.#partial === attempt + '/retried') return;
       try {
         const batch = await industryHistory(ctx,dates,this.busy);
         ctx.signal.throwIfAborted();
         ctx.client.assertEpoch(ctx.epoch);
         if (this.busy()) return;
         this.store.capture({ ...batch,capturedAt:this.now() });
-        if (batch.rows.length === dates.length * batch.expectedCount) this.#completed = key;
+        if (hasIndustryWindow(this.store.sectors(end, dates[0], source), dates)) this.#completed = key;
+        else if (batch.rows.some(r => r.tradeDate === end))
+          this.#partial = this.#partial === attempt ? attempt + '/retried' : attempt;
         if (batch.rows.some(r => r.tradeDate === end)) return;
       } catch (error) {
         ctx.client.assertEpoch(ctx.epoch);

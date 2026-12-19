@@ -15,6 +15,15 @@ export function rawDailyLots(sym, vendor, volume) {
   return vendor === 'tencent' && sym.kind === 'stock' && sym.code.startsWith('688') ? volume / 100 : volume;
 }
 
+/** 逐柱还原原价日量。仲裁只证明有无成交，未知单位不参与分钟对账、量比及流动性。 */
+export function verifiedDailyLots(sym, bar, windowVendor) {
+  if (!bar || bar.volumeConflict) return null;
+  const vendor = bar.volumeVendor ?? windowVendor;
+  if (sym.kind === 'stock' && sym.code.startsWith('688') &&
+      (!vendor || bar.volumeResolution || (bar.volumeVendor == null && bar.volumeQuote && bar.volumeQuote.vendor !== vendor))) return null;
+  return rawDailyLots(sym, vendor, bar.volume);
+}
+
 function endpoint(id, sym, multi, width = 1) {
   if (id === 'eastmoney') return [EM_HEADERS, 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' +
     sym.secid + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=' + (multi ? 5 : 1) + '&iscr=0'];

@@ -508,7 +508,8 @@ export class MarketHistory {
     }
 
     const lastBar = referenceChanged || volume != null
-      ? { ...bar, ...(referenceChanged ? quoteEvidence(quote, bar) : {}), ...(volume != null ? { volume } : {}) } : null;
+      ? { ...bar, ...(referenceChanged ? quoteEvidence(quote, bar) : {}),
+          ...(volume != null ? { volume, volumeVendor: quoteVendor(quote) ?? '' } : {}) } : null;
     const next = lastBar ? this.#replaceVerifiedTail(previous, lastBar)
       : { ...previous, priceRevision: (previous.priceRevision ?? 0) + 1, revisionDates: [], highRevisionDates: [], calendarRevisionDates: [] };
     if (newRebase) {
@@ -987,7 +988,8 @@ export class MarketHistory {
         const volumeSources = volumeStart && (bar.date >= volumeStart || priorVolumeSources.length || priorVolumeBar?.volumeConflict ||
           priorVolumeBar?.volumeQuote || priorVolumeBar?.volumeResolution || volumesDisagree(bar.volume, priorVolumeBar?.volume))
           ? rawVolumeSources : null;
-        const volumeEvidence = reconcileDailyVolume(bar, verifiedQuote, priorVolumeBar, volumeSources, tick, priorVolumeSources);
+        const volumeEvidence = reconcileDailyVolume(bar, verifiedQuote, priorVolumeBar, volumeSources, tick,
+          priorVolumeSources, previous?.sources?.[0], r.id);
         if (volumeEvidence) raw[i] = { ...raw[i], ...volumeEvidence };
         const priorBar = raw[i - 1];
         if (finalizedBarPricesConsistent(raw[i], priorBar, quote, symbol)) continue;
@@ -1549,7 +1551,7 @@ function sameVolumeEvidence(a, b) {
 }
 
 /** 价格口径不变时保留成交结论。长窗只补充反证，近窗来源负责确认。 */
-function reconcileDailyVolume(bar, quote, prior, sources, tick, priorSources) {
+function reconcileDailyVolume(bar, quote, prior, sources, tick, priorSources, previousVendor, rawVendor) {
   const observed = closingVolumeEvidence(bar, quote, tick);
   const retained = volumeAtSamePrice(bar, prior, tick);
   const samePriorBar = prior && equalPrices(bar, prior, tick / 2);
@@ -1577,10 +1579,17 @@ function reconcileDailyVolume(bar, quote, prior, sources, tick, priorSources) {
     return { volume: resolution?.volume ?? null, volumeConflict: !resolution, volumeQuote,
       volumeResolution: resolution?.evidence ?? null };
   }
-  if (samePriorBar && prior.volumeQuote) return { volume: bar.volume ?? retained, volumeQuote };
+  // 量值来源独立于价格窗口。尤其科创板的腾讯量为股，其他原价源为手。
+  const retainedVendor = prior?.volumeVendor ??
+    (prior?.volumeQuote && prior.volumeQuote.vendor !== previousVendor ? '' : previousVendor);
+  if (samePriorBar && prior.volumeQuote) {
+    return { volume: bar.volume ?? retained, volumeQuote, volumeVendor: bar.volume != null ? rawVendor : retainedVendor ?? '' };
+  }
   if (bar.volume != null) return null;
-  const volume = (observed?.volume > 0 ? observed.volume : null) ?? retained ?? reports.values().next().value?.[0];
-  return volume == null ? null : { volume };
+  if (observed?.volume > 0) return { volume: observed.volume, volumeVendor: observed.vendor };
+  if (retained != null) return { volume: retained, volumeVendor: retainedVendor ?? '' };
+  const first = reports.entries().next().value;
+  return first ? { volume: first[1][0], volumeVendor: first[0] } : null;
 }
 
 /** 按供应商归并同价原始日 K，同一供应商的不同通道只提供一个独立身份。 */

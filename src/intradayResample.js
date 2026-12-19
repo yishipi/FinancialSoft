@@ -1,7 +1,18 @@
 import { buildDisplayScale, prepareDailyReplay } from './market/replay.js';
+import { priceTick } from './priceBasis.js';
 
 /** 上海收柱分钟，上午下午各 120 槽，午休不占桶。 */
 export const SLOTS = Object.freeze(Array.from({ length: 240 }, (_, i) => i < 120 ? i + 571 : i + 661));
+
+/** 分时线和回归模型共用同一成交额证据。允许半档价格及金额取整误差。 */
+export function minuteAmountError({ volumeLots, amount, low, high }, tick) {
+  if (volumeLots === 0) return amount == null || amount === 0 ? null : 'zero_volume_nonzero_amount';
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(volumeLots) || volumeLots < 0) return 'invalid_amount';
+  const shares = 100 * volumeLots;
+  const price = amount / shares;
+  const tolerance = tick / 2 + Math.min(tick, 0.5 / shares) + 1e-8;
+  return price >= low - tolerance && price <= high + tolerance ? null : 'bar_amount_out_of_range';
+}
 
 /** 指数成交额与量不能换算为点位。证券均价仅累计连续可证的收柱槽。 */
 export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = false } = {}) {
@@ -9,6 +20,9 @@ export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = fal
   const end = isToday ? nowMinute : 900;
   const timeline = [];
   const withAverage = meta.kind !== 'index';
+  const tick = priceTick(meta.kind);
+  const vwapEstimated = withAverage && !meta.hasAmount &&
+    !bars.some(b => b.amount != null && (b.volumeLots > 0 || b.amount !== 0));
   let close = meta.prevClose ?? null;
   let sum = 0, volume = 0, complete = true;
   for (const minute of SLOTS) {
@@ -19,16 +33,17 @@ export function buildTimelineSeries(bars, meta, { nowMinute = 900, isToday = fal
       timeline.push({ minute, missing: true, close: null, volumeLots: null, vwap: null });
       continue;
     }
+    if (withAverage && !vwapEstimated && minuteAmountError(bar, tick)) complete = false;
     if (bar.volumeLots > 0) {
       close = bar.close;
-      if (withAverage) {
+      if (withAverage && complete) {
         volume += bar.volumeLots;
-        sum += meta.hasAmount ? bar.amount / 100 : close * bar.volumeLots;
+        sum += vwapEstimated ? close * bar.volumeLots : bar.amount / 100;
       }
     }
     timeline.push({ minute, close, volumeLots: bar.volumeLots, vwap: complete && volume ? sum / volume : null });
   }
-  return { timeline, vwapEstimated: withAverage && !meta.hasAmount };
+  return { timeline, vwapEstimated };
 }
 
 /** 分半场合成，不跨日，也不为全空的桶造柱。 */

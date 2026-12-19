@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { startApp } from '../src/main.js';
 import { normalizeSymbol } from '../src/input.js';
 import { FinancialStore } from '../src/store.js';
+import { MarketHistory } from '../src/market/history.js';
+import { minuteContext } from '../src/intradayStore.js';
 import { createHash } from 'node:crypto';
 import { IntradayArchive } from '../src/intradayArchive.js';
 import { SLOTS } from '../src/intradayResample.js';
@@ -143,6 +145,49 @@ test('T1.5 分段及不可评估门禁', () => {
     const signal={price:10,quoteCurrent:true,levels:{watchId:item.id,decisionRevision:3,quoteObservedAt:now,quoteDate:date,reviewEvidence:{turnoverRate}}};
     assert.equal(grade({signal}).factors.tr,points);
   }
+});
+
+test('OCR R6 科创板跨源补量逐柱换算，分钟对账与流动性均使用手数',async t=>{
+  const sym = normalizeSymbol('sh688981');
+  for (const [vendor,volume,source,fill] of [['sina',240000,'tencent',24000000],['tencent',24000000,'eastmoney',240000]]) {
+    const store = new FinancialStore(':memory:');
+    t.after(()=>store.close());
+    store.syncMarketMode('sandbox');
+    const raw = [11,14,15,16,17,18].map(d=>({date:'2026-12-'+d,open:10,high:10.2,low:9.8,close:10,volume:d===18?null:volume}));
+    const holidays = parseHolidays(store.settings().holidays);
+    store.publishMarketHistory(sym,finalizedTestHistory({kind:'stock',raw,adjusted:raw,sources:[vendor,'tencent'],
+      checkedDate:date,checkedAfterClose:true,priceRevision:1,revisionDates:[],calendarRevisionDates:[],highRevisionDates:[]},holidays));
+    const market = new MarketHistory(store,()=>at('15:10'),[]);
+    const quote = {quoteDate:date,quoteObservedAt:at('15:00'),source:source+'-sandbox',
+      price:10,open:10,prevClose:10,low:9.8,high:10.2,volume:fill};
+    const cold = new MarketHistory(store,()=>at('15:10'),[vendor,source].map(id=>({
+      id,supports:()=>true,bars:async()=>raw
+    })));
+    const staged = await cold.stage({},sym,6,{quote,requireCurrent:true});
+    assert.equal(staged.raw.at(-1).volumeVendor,source);
+    assert.equal(computeT0HistoricalStats({symbol:sym,history:staged,holidays}).avgAmount10dYuan,240000000);
+    const updated = await market.read(null,sym,6,{quote});
+    assert.equal(updated.raw.at(-1).volumeVendor,source);
+    assert.equal(minuteContext(store,sym,at('15:10'),holidays).forDate(date).volume,240000);
+    assert.equal(computeT0HistoricalStats({symbol:sym,history:updated,holidays}).avgAmount10dYuan,240000000);
+  }
+});
+
+test('OCR R7 同价同量但新增仲裁，暖态适配度必须与冷读一致',t=>{
+  const sym = normalizeSymbol('sh688981');
+  const store = new FinancialStore(':memory:');
+  t.after(()=>store.close());
+  store.syncMarketMode('sandbox');
+  const cache = new T0SuitabilityHistoryCache();
+  const raw = history.slice(-6);
+  store.publishMarketHistory(sym,snapshot(raw));
+  assert.equal(cache.get(store,sym,now,[]).liquidityValidDays,5);
+  const revised = raw.with(-1,{...raw.at(-1),volumeResolution:{vendors:['sina','eastmoney'],dissentingRawVendors:['tencent']}});
+  store.publishMarketHistory(sym,snapshot(revised));
+  const warm = cache.get(store,sym,now,[]);
+  assert.equal(warm.liquidityValidDays,4);
+  assert.equal(warm.avgAmount10dYuan,null);
+  assert.deepEqual(warm,new T0SuitabilityHistoryCache().get(store,sym,now,[]));
 });
 
 test('T1.6 原价起点前移即重算，暖态零额外读库，失去证明停止显示', t => {

@@ -41,7 +41,10 @@ export function sectorTrend({ rows, pulses, run, end, window, holidays }) {
     for (const [i, row] of series.slice(0, 5).entries()) {
       if (!row) break;
       const prior = series[i + 1];
-      const pct = row.pctChange ?? (prior?.close > 0 && row.close > 0 ? (row.close / prior.close - 1) * 100 : null);
+      // 同花顺涨幅依赖两日收盘，任一侧修订后都要以当前相邻两柱重新计算。
+      const derived = row.revisionBasis === 'ths_1d';
+      const adjacent = prior?.close > 0 && row.close > 0 && (!derived || prior.revisionBasis === 'ths_1d');
+      const pct = (derived ? null : row.pctChange) ?? (adjacent ? (row.close / prior.close - 1) * 100 : null);
       if (!Number.isFinite(pct) || pct <= -100) break;
       changes.push(pct);
     }

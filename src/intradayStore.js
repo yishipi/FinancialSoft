@@ -7,7 +7,7 @@ import { SLOTS } from './intradayResample.js';
 import { getExchangeLimitPrices } from './market/exchangeRules.js';
 import { hasFinalizedProof, historyCalendarKey } from './market/history.js';
 import { detectVerifiedExRightEvent } from './market/exRight.js';
-import { rawDailyLots } from './market/intradaySources.js';
+import { verifiedDailyLots } from './market/intradaySources.js';
 import { getShanghaiTime, isMarketQuoteCurrent, latestCompletedTradingDate, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 
 const retentionTables = ['minute_bars', 'minute_day_meta', 'intraday_replay_cache', 'intraday_observed_names', 'intraday_open_reference'];
@@ -72,8 +72,7 @@ export function minuteContext(store, sym, now, holidays) {
     const eligible = Boolean(current && bar && date <= last && !disputed.has(date) && tradingDateState(date, days) !== 'closed');
     const vendors = eligible && date === last ? history.finalizedVendors : [];
     const source = history?.sources?.[0];
-    const unknownScale = sym.kind === 'stock' && sym.code.startsWith('688') && (!source || bar?.volumeResolution);
-    const volume = bar && !bar.volumeConflict && !unknownScale ? rawDailyLots(sym, source, bar.volume) : null;
+    const volume = verifiedDailyLots(sym, bar, source);
     const reference = event?.exRightPrevClose ?? bar?.referencePrevClose ?? prev?.close;
     // v2 重新核验旧版可能忽略冲突的日线证明，同时隔离依赖旧证明的回放缓存。
     const fingerprint = eligible ? digest([2, domain, calendar, date, bar.open, bar.close, bar.high, bar.low, volume,
@@ -267,7 +266,11 @@ export class IntradayStore {
     if (date < this.cutoff) return { skippedReason: '分钟归档已超过保留期限' };
     const hit = this.db.prepare('SELECT resultJson FROM intraday_replay_cache WHERE symbol=? AND tradeDate=? AND cacheKey=?')
       .get(symbol,date,key);
-    if (hit) return JSON.parse(hit.resultJson);
+    if (hit) {
+      const cached = JSON.parse(hit.resultJson);
+      // 旧内核可能丢弃上午最后一槽受阻的平仓单，其他模拟仍可直接复用。
+      if (cached.middayExitChecked || !cached.blocked?.some(b => b.minute === 690 && b.leg === 'exit')) return cached;
+    }
     if (readOnly) return { skippedReason:'缓存已失效或模拟参数不同' };
     const result = compute();
     this.#write(() => {
