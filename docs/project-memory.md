@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-19（路线 3 已结项。五日 Stage 0 已部署 runtime-v4，额外保存独立探索样本，尚未批准生产开发）
+> **最后更新**：2026-12-19（路线 3 已结项。Stage 0 探针与独立探索留样已交付，runtime-v4 冻结，等待五日实盘验收，尚未批准生产开发）
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
@@ -339,6 +339,18 @@ type IntradayT0ReplaySummary = {
 
 **探索样本时序与证据（runtime-v4）**。同花顺原价批次在普通缓存与临时证据分流前按组暂存。正式对照结束后，先落盘正式统计与 `finishedAt`，再离线复用正式批量解析和整窗核验。历史日缺量不抹去目标日有效成交票，目标日缺量不可计票。正常限流、撤权或过窗返回时，保留此前合法组。进程被强制终止时，尚未写出的探索样本可能缺失，不补跑。
 
+#### 2026-12-19 · 五日验收前的交付结项
+
+探针与探索留样的开发、复核到 `cdf4a97` 结束。任务就绪，25 个触发点，正式观测 0 天。12 月 21–25 日每天建议北京时间 15:04–15:30 保持电脑开机、登录且不休眠。生产软件无需启动，可正常使用，尽量避开 15:22 的共享额度密集查询。冻结运行副本和统计口径保持不变。
+
+**等待期间的准备建议**
+
+1. 先用模拟数据准备离线汇总表。按同花顺开关与 K 分组列出候选覆盖、有效报价、评分合格、双源核验通过、15 秒内满额及名单交集。无合格股时通过率标为无分母。单列超时、缺源、限流与未运行。
+2. 每日 15:30 后只读检查正式目录的四次收盘取证与一次对照。探索目录独立检查留样与缺证数，不回填正式统计，不补跑或改选观测日。
+3. 可提前约定后续探索收益表的两个起点（入选收盘、次日开盘）与第 5 个交易日收盘终点，保留同期上证和事前匹配的风格基准。五日验收只回答采集能否稳定完成，不能据此判断选股收益。
+
+**到期判断**。跑完预定五天再汇报，少于 3 个完整配对日记证据不足。单边已发生的失败保留在该组分母。目标来源组按 15 秒内双源满额率 ≥80% 判断，分母为 3、4、5 时至少需通过 3、4、4 次。先判 K=10，未达标再判独立 K=5，若仅 K=5 达标则取消榜内两档对照。两档均不足则暂缓。生产开发另待确认。
+
 #### 以后接手时先分清三类问题
 
 | 问题 | 有效证据与现有入口 | 不应重复做的事 |
@@ -374,7 +386,8 @@ type IntradayT0ReplaySummary = {
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-19 | 本提交（`fix(research): preserve Stage 0 evidence and defer exploration until acceptance is saved`） | 五日独立探索留样，修复临时证据漏票和探索处理挤占正式窗口，部署 runtime-v4。正式验收、生产逻辑、到期时间均不变。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`scripts/screener-stage0-samples.mjs`、`test/screener-stage0-samples.test.js`、`docs/project-memory.md` | 新增隔离研究 JSON，SQLite、配置、HTTP API、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
+| 2026-12-19 | 本提交（`docs: close Stage 0 probe delivery and freeze five-day acceptance`） | 记录五日实盘验收前的交付范围、等待期准备和到期判据。 | `docs/project-memory.md` | 仅文档，生产契约与定时任务不变。 | ✅ 无需迁 Rust（文档） |
+| 2026-12-19 | `cdf4a97` | 五日独立探索留样，修复临时证据漏票和探索处理挤占正式窗口，部署 runtime-v4。正式验收、生产逻辑、到期时间均不变。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`scripts/screener-stage0-samples.mjs`、`test/screener-stage0-samples.test.js`、`docs/project-memory.md` | 新增隔离研究 JSON，SQLite、配置、HTTP API、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `39251c0` | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `2a4642c` | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |
 | 2026-12-19 | `a959201` | 路线 3 Step 2。按固定 24 只、60 日预热、350/150 日切分，比较四策略样本内冠军与等权分账户，并单独比较布林原版及两种入场过滤。按上一收盘状态计算分段风险，分母、证据门槛与三项通过条件固定。仅离线按需执行，默认临时目录，保留最新定稿双源信息及输入指纹。 | `src/backtester.js`（仅导出 `prepareDailyMarket`）、`scripts/eval-wave-strategies.mjs`、`test/route3-wave-oos.test.js` | SQLite 结构、配置、HTTP、生产信号、权重、黄金夹具均不变，无常驻任务。 | ✅ 无需迁 Rust（离线研究） |
