@@ -1,6 +1,6 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-17（Node 主轨选股中心高可用 v2 阶段 3 已接入同花顺行业、概念与成分，改动见第六节台账）
+> **最后更新**：2026-12-19（Node 主轨路线 3 已正式验收结项，生产布林策略维持原版，详见第六节前的结项记录）
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
@@ -301,14 +301,37 @@ type IntradayT0ReplaySummary = {
 
 本轮验收（2026-12-18）：标准 `npm test` 621 通过、32 跳过。开启 `FINSOFT_BROWSER_TESTS=1` 并以 `node --test --test-concurrency=2` 运行，653 通过、零跳过。6 个黄金夹具与网关规则检查通过。临时库 32 根合成日线样本中，20 / 100 / 300 只自选的完整状态接口冷读为 138 / 690 / 1411 ms，暖读为 51 / 141 / 136 ms，健康态为 37 / 112 / 114 ms。适配度新增历史读取次数分别为 20 / 100 / 300，暖读与健康态均为零。该数据来自并发回归环境，含测试插桩，不作为生产性能承诺或收益证据。
 
+### 路线 3 正式验收与后续边界（2026-12-19）
+
+**用户已确认 Node 主轨 Step 1、Step 2 验收完成，路线 3 结项。** 布林入场过滤实验保留 `insufficient_evidence`，Step 3 不立项。停止为凑样本追加补采，保留按需运行的[离线脚本](../scripts/eval-wave-strategies.mjs)。生产布林公式、样本内评分权重、既有绑定和交易规则不变。
+
+#### 12 月 19 日交付给用户的变化
+
+| 使用场景 | 当前行为与价值 |
+| --- | --- |
+| 添加自选、从选股中心加入 | 新增时默认跟随全局，保留合法的选股偏好和现有绑定。主动选择布林 2.0 可看到弱市开仓和固定止损说明，减少无意绑定。 |
+| 自选体检、单标回测、回测矩阵 | 前 70% 定排名，后 30% 独立展示收益、超额、回撤、持仓和卖出情况。区分空仓、持仓未平与资料不足。后段缺证不顺延冠军，也不放行该策略绑定。跨界卖出的整笔胜率与后段净值收益分开看。 |
+| 信号与胜率 | 在最多 1500 条归档中按标的、交易日、方向和触发时策略取首条，分 T+1、T+3、T+5 验准。买入可对比毛收益与估算净收益，卖出观察避跌命中率。原 500 条统计保留。估算不含最低佣金的小单影响，也不代表实际成交收益。 |
+| 分时图与做 T 历史回放 | 保留默认关闭的 VWAP 回归手工对照，未接入实盘推送。修复异常金额继续参与均价、午前受阻退出未在午后重试、过期图表及适配度残留。新浪多日分钟请求上限提高到 1440 根，超限可回退，实际覆盖取决于数据源。 |
+| 行业与成交量 | 行业涨跌按相邻收盘核算，缺失按代码限次补采。科创板成交量换算跟随实际提供成交量的来源。Batch 2B 研究脚本及定时任务已退场，未撤掉生产修复。 |
+
+#### 验收证据与决策
+
+- Step 1 `d014c34` 回归 669/669，Step 2 `a959201` 回归 672/672，两轮均开启 Chrome 用例，6 组黄金夹具及网关规则均通过。结项提交只更新本文，未重跑产品测试，未重新打包发布。
+- 上海截止日 2026-12-18，固定 24 只，60 日预热、350 日样本内、150 日样本外。四策略完整比较 10 只。布林独立实验有效配对 12/18 只，原版有卖出 11/10 只，弱势日去重 91/15 日（实际值 / 最低要求）。两种过滤方案的回撤改善中位数均为 0.98 个百分点，净收益变化中位数均为 −0.26 个百分点，卖出笔数保留率 60%。配对数量不足，以上绩效仅作描述。
+- 隔离内存补证可将配对数提高到 18 只，未形成正式复验，不能替换原始结论。原始脱敏结果保留在本地 `artifacts/wave-20261219.json`，SHA-256 为 `E79334A1AB880FCE7BA9996C27B791F7F6A5A6A4AC5DD590ADDBB953FF4DD51B`，不随 Git 分发。
+- **下一步建议**。先用现有自选观察体检、绑定提示和分策略去重统计。若常用标的反复被历史缺证阻断，按实际影响单列数据质量任务，优先查长窗坏行导致末日证明丢失、ETF 权益、复合派息和停牌基准覆盖。差异化分红须分开核对实派现金与价格调整额。上述任务均未启动。
+- 将来如重启研究，先冻结补证规则，原名单、双源核验及窗口不变。达到数量要求后再检验回撤改善 ≥3 个百分点、净收益变化 ≥0、卖出保留率 ≥50% 三项条件，全部满足后仍需独立时间区间复核。
+
 ## 六、改动追溯台账（Node → Rust 待同步清单）
 
 > **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-19 | 本提交（`feat(research): evaluate wave strategy migration and Bollinger entry gates`，基线 `d014c34`） | 路线 3 Step 2。按固定 24 只、60 日预热、350/150 日切分，比较四策略样本内冠军与等权分账户，并单独比较布林原版及两种入场过滤。按上一收盘状态计算分段风险，分母、证据门槛与三项通过条件固定。仅离线按需执行，默认临时目录，保留最新定稿双源信息及输入指纹。 | `src/backtester.js`（仅导出 `prepareDailyMarket`）、`scripts/eval-wave-strategies.mjs`、`test/route3-wave-oos.test.js` | SQLite 结构、配置、HTTP、生产信号、权重、黄金夹具均不变，无常驻任务。 | ✅ 无需迁 Rust（离线研究） |
-| 2026-12-19 | 本提交（`feat(wave): separate OOS diagnostics and attribute archived signals`，基线 `21d792f`） | 路线 3 Step 1。自动体检与手动回测统一样本内选优，样本外诊断、绑定各自核验。新增自选与无偏好选股默认跟随全局，保留旧绑定。信号按归档窗口最早同日同向同策略事件计算分期限毛净表现。 | `src/{autoBacktest,backtestMetrics,backtester,rotationBacktester,main,store,scorecard}.js`、`public/{dialogs.js,styles.css,views/{backtest,screener,shared,signals,watchlist}.js}`、`test/{route3-wave-oos,screener}.test.js` | SQLite、配置、黄金夹具及轮动指标不变。`/api/state` 及健康态增加 `backtestOosBreakdown`、`scorecardAttribution` 能力位，体检与 `/api/backtest/run` 增加切分日期、天数、后段超额、回撤、卖出及跨界统计、持仓天数和诊断。`scorecard` 追加去重分组、费用假设与排除数，保留旧 500 条统计。 | ⏳ 待迁至 Rust |
+| 2026-12-19 | 本提交（`docs: close route 3 acceptance and record product outcomes`） | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |
+| 2026-12-19 | `a959201` | 路线 3 Step 2。按固定 24 只、60 日预热、350/150 日切分，比较四策略样本内冠军与等权分账户，并单独比较布林原版及两种入场过滤。按上一收盘状态计算分段风险，分母、证据门槛与三项通过条件固定。仅离线按需执行，默认临时目录，保留最新定稿双源信息及输入指纹。 | `src/backtester.js`（仅导出 `prepareDailyMarket`）、`scripts/eval-wave-strategies.mjs`、`test/route3-wave-oos.test.js` | SQLite 结构、配置、HTTP、生产信号、权重、黄金夹具均不变，无常驻任务。 | ✅ 无需迁 Rust（离线研究） |
+| 2026-12-19 | `d014c34` | 路线 3 Step 1。自动体检与手动回测统一样本内选优，样本外诊断、绑定各自核验。新增自选与无偏好选股默认跟随全局，保留旧绑定。信号按归档窗口最早同日同向同策略事件计算分期限毛净表现。 | `src/{autoBacktest,backtestMetrics,backtester,rotationBacktester,main,store,scorecard}.js`、`public/{dialogs.js,styles.css,views/{backtest,screener,shared,signals,watchlist}.js}`、`test/{route3-wave-oos,screener}.test.js` | SQLite、配置、黄金夹具及轮动指标不变。`/api/state` 及健康态增加 `backtestOosBreakdown`、`scorecardAttribution` 能力位，体检与 `/api/backtest/run` 增加切分日期、天数、后段超额、回撤、卖出及跨界统计、持仓天数和诊断。`scorecard` 追加去重分组、费用假设与排除数，保留旧 500 条统计。 | ⏳ 待迁至 Rust |
 | 2026-12-19 | 本提交（`chore(research): retire Batch 2B offline research scaffolding`） | **精准清理 Batch 2B 离线研究脚手架与计划任务，保留 Batch 1 适配度、Batch 2A 手工对比开关及 `4435ffa` 新浪 1440 根生产修复**：① 注销 4 个 Windows 定时任务（`FinancialSoft-VWAP-2B-{Open,Open-Retry,Archive,Archive-Retry}`）；② 删除 7 个纯 2B 脚本与测试（`scripts/{register-intraday-research.ps1,accept-intraday-vwap.mjs,intraday-research-{archive,etf,plan,store}.mjs}`、`test/intraday-research-pool.test.js`）、`artifacts/acceptance/` 缓存目录及 9 份过程草稿（保留 `docs/intraday-vwap-2b-root-cause-20261219.md` 作为冻结依据）；③ 从 `src/intradayReplayService.js` 移除仅 2B 使用的 `preparePairedSample`/`simulatePairedSample`/`pairedReplaySample`，从 `test/intraday-suitability-vwap.test.js` 移除 8 条 2B 用例。保留 `src/market/intradaySources.js` 新浪 `1440` 根容量修复与 `capabilities.intradayReplayVwap` 手工对照开关。 | `src/intradayReplayService.js`、`scripts/*`（删 6 项）、`test/intraday-research-pool.test.js`（删）、`test/intraday-suitability-vwap.test.js`、`docs/project-memory.md` | 仅移除内部离线验收脚本与未暴露至 HTTP 的配对辅助函数；生产 SQLite、config、HTTP API、前端能力位与黄金夹具均无变化。 | ✅ 无需迁 Rust（已清理） |
 | 2026-12-19 | `4435ffa`（纯 2B 部分已清理） | **保留部分**：`src/market/intradaySources.js` 新浪 1m 多日请求提升至 `1440` 根（含超限回退 `1024`）及对应单测，`src/intradayStore.js` 导出 `minuteVersion` 常量。**已清理部分**：Batch 2B 离线 48 股研究库、4 个本机计划任务与多轮研究脚本（原 2B 第一至四轮条目合并归档，原因见 `docs/intraday-vwap-2b-root-cause-20261219.md`）。 | 保留：`src/market/intradaySources.js`、`src/intradayStore.js`、`test/intraday-minute.test.js`；已清理：2B 研究脚本与单测 | 生产 SQLite、config、HTTP API、实盘策略、黄金夹具不变。 | ⏳ 待迁至 Rust（仅迁新浪 `1440` 修复；2B 已清理不迁） |
 | 2026-12-19 | `61b199a` | OCR 与独立红方复核 R1–R7。异常金额截断分时均价，受阻平仓午后重挂，跨窗口归档过期撤图，行业按相邻收盘重算并逐代码限次补缺，科创板补量跟随量值来源，适配度按发布失效。 | `src/{intradayResample,intradayReplay,intradayReplayService,intradayStore,intradaySuitability,store,sectorTrend,marketIntelService,marketIntelStore}.js`、`src/market/{history,intradaySources,research}.js`、`public/dialogs.js`、`test/{intraday-minute,intraday-replay,intraday-chart-ui,intraday-suitability-vwap,market-intel}.test.js` | 主库日线 JSON 增加可选 `volumeVendor`，派生库同花顺行业按收盘价计算收益。分时均价冲突返回 null，午前 690 槽出场受阻的模拟增加可选 `middayExitChecked`，仅淘汰受影响旧缓存。无表结构、配置、路由或黄金夹具变化。 | ⏳ 待迁至 Rust |
