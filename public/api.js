@@ -117,7 +117,7 @@ export function createLocalHttpTransport({ fetchImpl = globalThis.fetch, storage
         token = data.session;
         storage.setItem(key, token);
       }
-      if (!token) throw new Error('缺少本机访问凭据，请从 Windows 托盘点击「打开控制台」或使用终端一次性链接。');
+      if (!token) throw new Error('缺少本机访问凭据：在运行 FinancialSoft 的终端窗口输入 open 回车，打开新链接（托盘版点击「打开控制台」）。');
     }
   };
 }

@@ -1512,7 +1512,7 @@ function requireConsoleOrigin(request, origin) {
 }
 
 function sessionRequired() {
-  return new AppError('请通过托盘「打开控制台」或启动终端一次性链接访问', { status: 401, code: 'session_required' });
+  return new AppError('控制台授权已失效：在运行 FinancialSoft 的终端输入 open 回车获取新链接（托盘版点击「打开控制台」）', { status: 401, code: 'session_required' });
 }
 
 async function readJsonObject(request) {
@@ -1549,12 +1549,26 @@ export function trayScanMessage(result) {
   return { type: 'scan_done', summary: result.market.summary || '扫盘完成', alertsSent: result.alertsSent };
 }
 
+export const TERMINAL_OPEN_HINT = '控制台链接失效时，在本窗口输入 open 回车获取新链接；Ctrl+C 退出';
+
+/** npm start 终端命令：open 重签一次性控制台链接（旧链接随之作废，已打开的页面不受影响）。 */
+export function handleTerminalCommand(app, line, print = console.log) {
+  const command = String(line ?? '').trim().toLowerCase();
+  if (command === 'open') {
+    print(`新的控制台链接：${app.issueLaunchUrl()}`);
+    return true;
+  }
+  if (command) print(`未知命令「${command}」。${TERMINAL_OPEN_HINT}`);
+  return false;
+}
+
 async function main() {
   const port = Number(process.env.FINSOFT_PORT ?? 43228);
   const desktop = process.argv.includes('--desktop');
   const autoSchedule = !desktop || process.env.FINSOFT_AUTO_SCHEDULE === '1';
   const app = await startApp({ port: integer(port, '本机端口', 0, 65535), autoSchedule, autoDailyReview: true });
   const input = desktop ? createInterface({ input: process.stdin }) : null;
+  const terminal = !desktop && process.stdin.isTTY ? createInterface({ input: process.stdin }) : null;
   const send = msg => console.log(JSON.stringify(msg));
   let closing = false;
 
@@ -1562,6 +1576,7 @@ async function main() {
     if (closing) return;
     closing = true;
     input?.close();
+    terminal?.close();
     if (desktop) process.stdin.destroy();
     if (!desktop) console.log('正在退出 FinancialSoft，等待沙盒与任务收尾…');
     app.close().catch(() => { process.exitCode = 1; });
@@ -1590,6 +1605,10 @@ async function main() {
     send({ type: 'ready', scheduling: autoSchedule });
   } else {
     console.log(`FinancialSoft (A股脉搏) ${app.launchUrl}`);
+    if (terminal) {
+      console.log(TERMINAL_OPEN_HINT);
+      terminal.on('line', line => { if (!closing) handleTerminalCommand(app, line); });
+    }
   }
 
   process.on('SIGINT', shutdown);

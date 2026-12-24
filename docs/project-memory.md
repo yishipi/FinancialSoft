@@ -386,6 +386,7 @@ type IntradayT0ReplaySummary = {
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-24 | `fix(console): reissue launch link from npm start terminal` | `npm start` 交互终端输入 `open` 回车重签一次性控制台链接（复用 `issueLaunchUrl`，旧链接作废，已有会话不轮换），启动时打印用法。401 与未授权页提示改为适用于终端与托盘两种启动方式。会话仍存 `sessionStorage`，不放宽鉴权。非 TTY（管道、计划任务）不读 stdin。 | `src/main.js`、`public/{api,app}.js`、`test/session-reissue.test.js` | 仅 401 `error` 文案变化（`code` 仍为 `session_required`）。SQLite、config、路由、静态白名单、黄金夹具不变。 | ⏳ 待迁至 Rust（`apps/server/src/main.rs` 仅启动时打印一次链接，需同样支持终端重签；`lib.rs:1627` 同步文案） |
 | 2026-12-19 | 本提交（`docs: close Stage 0 probe delivery and freeze five-day acceptance`） | 记录五日实盘验收前的交付范围、等待期准备和到期判据。 | `docs/project-memory.md` | 仅文档，生产契约与定时任务不变。 | ✅ 无需迁 Rust（文档） |
 | 2026-12-19 | `cdf4a97` | 五日独立探索留样，修复临时证据漏票和探索处理挤占正式窗口，部署 runtime-v4。正式验收、生产逻辑、到期时间均不变。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`scripts/screener-stage0-samples.mjs`、`test/screener-stage0-samples.test.js`、`docs/project-memory.md` | 新增隔离研究 JSON，SQLite、配置、HTTP API、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `39251c0` | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |

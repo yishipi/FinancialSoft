@@ -749,7 +749,7 @@ function render({ refreshSettings = false } = {}) {
   });
 
   if (state.sessionExpired) {
-    workspace.innerHTML = '<div class="section"><div class="section-body"><h2>控制台授权已失效</h2><p>请从托盘或服务终端重新打开控制台。</p></div></div>';
+    workspace.innerHTML = '<div class="section"><div class="section-body"><h2>控制台授权已失效</h2><p>在运行 FinancialSoft 的终端窗口输入 open 回车，打开新链接（托盘版点击「打开控制台」）。无需重启程序。</p></div></div>';
     return;
   }
   if (state.refreshingView) {
