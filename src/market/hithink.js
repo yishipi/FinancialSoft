@@ -676,7 +676,12 @@ export function parseHithinkAnnouncements(data, limit = 6, { maxDate = getShangh
     if (!title) continue;
     const date = typeof entry.date === 'string' ? entry.date.slice(0, 10) : '';
     if (!isBarDate(date) || date > maxDate) continue;
-    out.push({ title, date });
+    const row = { title, date };
+    const id = String(entry.id ?? entry.notice_id ?? entry.seq ?? '').trim();
+    const url = String(entry.url ?? entry.link ?? '').trim();
+    if (id) Object.defineProperty(row, 'id', { value: id, enumerable: false });
+    if (url) Object.defineProperty(row, 'url', { value: url, enumerable: false });
+    out.push(row);
   }
   return out;
 }

@@ -1244,7 +1244,7 @@ function renderEquitySvg(curve = [], inSampleEnd = '') {
 }
 
 /** 两个入口使用相同的 ETF 实时榜。 */
-export function renderRadarTable(radar) {
+export function renderRadarTable(radar, { midLong = false } = {}) {
   return `    <section class="section">
       <div class="section-header">
         <div>
@@ -1270,7 +1270,7 @@ export function renderRadarTable(radar) {
                 <td class="num"><strong class="${scoreColor(etf.radarScore)}">${etf.radarScore}</strong></td>
                 <td>
                   <div class="actions">
-                    <button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>
+                    ${!midLong ? `<button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>` : ''}
                     <button type="button" class="small" data-radar-watch="${esc(etf.code)}" data-radar-name="${esc(etf.name)}">加自选</button>
                   </div>
                 </td>

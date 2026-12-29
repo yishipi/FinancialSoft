@@ -20,7 +20,7 @@ const at = (time, date = day) => Date.parse(`${date}T${time}:00+08:00`);
 
 async function fixture(t, clock, extra = {}) {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-ux-'));
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false,
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true,
     collectorFactory: () => ({ now: clock, ...extra }) });
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const headers = { Origin: app.origin, 'Content-Type': 'application/json' };

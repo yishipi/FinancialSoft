@@ -12,7 +12,7 @@ let activeNewsController = null;
 let activeNewsSeq = 0;
 
 /** 待办保留处理入口，完整快照复用同一行并展开查看依据。 */
-function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNotices, quickAction }, { strategyLabel, offline, positionTrades }, todo) {
+function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNotices, quickAction }, { strategyLabel, offline, positionTrades, midLong = false }, todo) {
   const profit = item.positionStatus === 'holding' && !item.valuationBasisPending && item.costPrice > 0 && quote?.price > 0
     ? (quote.price / item.costPrice - 1) * 100 : null;
   const notices = secondaryNotices.filter(text => text !== paused);
@@ -37,7 +37,7 @@ function dashboardRow({ item, sig, paused, quote, priority, label, secondaryNoti
     <div class="actions">
       ${quickAction ? `<button type="button" class="mini-btn" data-dash-fix="${esc(quickAction.type)}" data-dash-watch="${esc(item.id)}">${esc(quickAction.label)}</button>` : ''}
       ${todo && (priority === 'P1' || priority === 'P3') ? `<button type="button" class="small primary" data-dash-trade="${esc(item.id)}" data-dash-priority="${esc(priority)}" ${offline ? 'disabled' : ''}>${priority === 'P1' ? (positionTrades ? '记一笔' : '标记卖出') : '我买了'}</button>` : ''}
-      <button type="button" class="small" data-dash-bt="${esc(item.id)}">回测</button>
+      ${!midLong ? `<button type="button" class="small" data-dash-bt="${esc(item.id)}">回测</button>` : ''}
     </div>
   </div>`;
 }
@@ -116,7 +116,7 @@ function renderAiBriefBody(state) {
       ${activeBrief ? `<div class="mt-8"><p class="hint">以下仍展示上次有效研判：</p>${renderAiObservations(activeBrief)}</div>` : ''}`;
   }
   if (!activeBrief) {
-    return `<p class="hint">当前近 ${state.intelWindow} 日窗口尚无已缓存研判，点击右上角「生成研判」按需分析（8 秒健康轮询不会自动消耗 AI 额度）。</p>`;
+    return `<p class="hint">当前近 ${state.intelWindow} 日窗口尚无已缓存研判，点击右上角「生成研判」按需分析（前台轮询不会自动消耗 AI 额度）。</p>`;
   }
   const metaText = activeBrief.status === 'ok'
     ? `近 ${activeBrief.window} 日 · 截至 ${activeBrief.asOf} · ${activeBrief.cached ? '命中本地缓存' : '本次实时生成'} · ${fmtTime(activeBrief.generatedAt)}`
@@ -214,9 +214,10 @@ export function renderDashboard({
   const estimatedBreadth = !bothMarkets && breadth?.estimated === true && breadth.upRatio != null;
   const breadthStatus = breadth?.coverage?.sh ? '仅收到沪市家数' : breadth?.coverage?.sz ? '仅收到深市家数' : '等待沪深两市数据';
   const amountYi = payload?.totalAmount ? (payload.totalAmount / 1e8).toFixed(0) : '--';
-  const rowOptions = { strategyLabel, offline: state.offline, positionTrades: Boolean(caps.positionTrades) };
+  const midLong = Boolean(caps.midLongMode);
+  const rowOptions = { strategyLabel, offline: state.offline, positionTrades: Boolean(caps.positionTrades), midLong };
   const { rows: targetSignals, intradayT0, counts } = buildDashboardTodos(watchlist, latestSignals,
-    { scanner, offline: state.offline, marketPause });
+    { scanner, offline: state.offline, marketPause, midLong });
   const quotesById = new Map(targetSignals.map(({ item, quote }) => [item.id, quote]));
   const portfolio = summarizePortfolio(watchlist, item => quotesById.get(item.id));
   const activeChannels = state.data.enabledChannels;
@@ -244,7 +245,9 @@ export function renderDashboard({
           <p>${drSummary.aiConfigured === false ? '尚未配置 AI API，请先在系统设置填写接口地址、模型与 API Key。'
             : settings.dailyReview?.enabled ? `已启用交易日 ${esc(settings.dailyReview.scheduleTime || '15:30')} 自动复盘`
               : '交易日 15:05 后可手动生成复盘'}${drSummary.reviewsDir ? ` · 本地目录：<code>${esc(drSummary.reviewsDir)}</code>` : ''}</p>
-          ${caps.reviewResearchSummary ? '<p class="hint mt-4">已冻结近 5 日行业强弱榜与近 60 个交易日历史模拟做 T 缓存摘要（非实际成交胜率，历史归档冻结不追补）。</p>' : ''}
+          ${caps.reviewResearchSummary ? `<p class="hint mt-4">${caps.intradayReplay
+            ? '已冻结近 5 日行业强弱榜与近 60 个交易日历史模拟做 T 缓存摘要（非实际成交胜率，历史归档冻结不追补）。'
+            : '已汇总当日行情、持仓风控、近 5 日行业趋势与公开公告证据（历史归档冻结不追补）。'}</p>` : ''}
         </div>
         <div class="actions">
           ${drSummary.dates?.length ? `
@@ -294,20 +297,22 @@ export function renderDashboard({
   workspace.innerHTML = `
     <div class="page-heading">
       <div>
-        <h1>市场研判</h1>
-        <p><strong>${marketPause ? '大盘判断已暂停' : mSig ? `大盘 ${esc(mSig.actionLabel)} · ${mSig.score} 分` : '等待大盘扫描'}</strong> · ${esc(scanner.session.label)}（${esc(scanner.session.time.label)}） · 最近扫描：${scanner.lastScanAt ? fmtTime(scanner.lastScanAt) : '尚未扫描'}</p>
+        <h1>${midLong ? '市场与复盘' : '市场研判'}</h1>
+        <p>${midLong
+          ? `${esc(scanner.session.label)}（${esc(scanner.session.time.label)}） · 最近扫描：${scanner.lastScanAt ? fmtTime(scanner.lastScanAt) : '尚未扫描'} · 自动推送：持仓风控 / 高危公告 / 盘后复盘`
+          : `<strong>${marketPause ? '大盘判断已暂停' : mSig ? `大盘 ${esc(mSig.actionLabel)} · ${mSig.score} 分` : '等待大盘扫描'}</strong> · ${esc(scanner.session.label)}（${esc(scanner.session.time.label)}） · 最近扫描：${scanner.lastScanAt ? fmtTime(scanner.lastScanAt) : '尚未扫描'}`}</p>
       </div>
       <div class="actions">
         <button class="primary" id="btn-scan-now" ${scanner.scanning ? 'disabled aria-busy="true"' : ''}>${scanner.scanning ? '扫盘中…' : '立即全量扫盘'}</button>
         <button class="secondary" id="btn-toggle-scan">${scanner.enabled ? '暂停自动扫描' : '恢复自动扫描'}</button>
-        <button class="secondary" id="btn-send-summary">推送即时简报</button>
+        ${!midLong ? '<button class="secondary" id="btn-send-summary">推送即时简报</button>' : ''}
         ${scanner.verificationRequired ? '<button class="secondary" id="btn-dash-verification">打开行情验证</button>' : ''}
       </div>
     </div>
 
     ${marketPause || scanner.lastError ? `<div class="section alert-banner"><div class="section-body"><strong class="up">行情与扫描状态</strong> ${esc(marketPause || scanner.lastError)}</div></div>` : ''}
 
-    ${intradayT0.length || (!state.offline && state.data.intradayT0Events?.length) ? `<details class="section section-body" data-detail-id="intraday">
+    ${!midLong && (intradayT0.length || (!state.offline && state.data.intradayT0Events?.length)) ? `<details class="section section-body" data-detail-id="intraday">
       <summary>日内做 T 参考 · 当前 ${intradayT0.length} 只 · 本次运行内记录</summary>
       ${intradayT0.map(({ item, sig }) => `<p><button class="stock-name" data-detail-watch="${esc(item.id)}">${esc(item.name)}</button></p>${renderIntradayObservation(sig.intradayT0)}`).join('')}
       ${(state.data.intradayT0Events || []).map(event => `<p class="hint">${esc(watchlist.find(w => w.id === event.watchId)?.name)} · ${event.action === 't_sell' ? '高抛' : '低吸'}观察 ${fmtTime(event.quoteObservedAt)} ${fmtPrice(event.triggerPrice)} · 触发 ${event.count} 次 · ${event.changePct == null ? '待核验' : '截至 ' + fmtTime(event.comparedAt) + ' 价差 ' + fmtPct(event.changePct)}</p>`).join('')}
@@ -315,8 +320,8 @@ export function renderDashboard({
 
     ${reviewFirst ? reviewCard : ''}
 
-    <div class="pulse-grid ${canIntel ? '' : 'pulse-grid-two'}">
-      <section class="section pulse-card">
+    <div class="pulse-grid ${midLong ? '' : canIntel ? '' : 'pulse-grid-two'}">
+      ${!midLong ? `<section class="section pulse-card">
         <div class="section-header">
           <div>
             <h2>大盘情绪与量能 ${infoTip('marketScore', '大盘多维评分')}</h2>
@@ -348,13 +353,13 @@ export function renderDashboard({
           </div>
           ${mSig?.reasons?.length ? `<p class="hint mt-8">${esc(mSig.reasons[0])}</p>` : ''}
         </div>
-      </section>
+      </section>` : ''}
 
-      <section class="section pulse-card">
+      <section class="section pulse-card ${midLong ? 'col-span-all' : ''}">
         <div class="section-header">
           <div>
             <h2>核心宽基指数</h2>
-            <p>${canChart ? '点击任意指数卡片查看分时走势' : '最新有效宽基快照'}</p>
+            <p>${canChart ? '点击任意指数卡片查看日 K 与当日分时' : '最新有效宽基快照'}</p>
           </div>
           <span class="hint">${activeChannels.length ? `已开启推送：${esc(activeChannels.map(channelLabel).join(' / '))}` : '推送通道未启用'}</span>
         </div>
@@ -369,18 +374,18 @@ export function renderDashboard({
                   <span class="chg ${pctClass(idx.pctChange)}">${fmtPct(idx.pctChange)}</span>
                 </div>
               </div>`;
-            }).join('') : `<div class="empty col-span-all">${marketPause ? '大盘行情已暂停' : '尚未抓取有效大盘指数，请点击右上角「立即全量扫盘」。'}</div>`}
+            }).join('') : `<div class="empty col-span-all">${marketPause ? '大盘行情更新中' : '尚未抓取有效大盘指数，请点击右上角「立即全量扫盘」。'}</div>`}
           </div>
           <div class="pulse-portfolio-foot mt-10">
-            <span><strong class="up">${counts.P3} 买</strong> / <strong class="down">${counts.P1} 卖</strong></span>
+            <span>${midLong ? `监控 ${watchlist.filter(w => w.enabled).length} 只 · 持仓 ${portfolio.holdingCount} 只` : `<strong class="up">${counts.P3} 买</strong> / <strong class="down">${counts.P1} 卖</strong>`}</span>
             <span class="hint">${portfolio.holdingCount && portfolio.valuedCount
-              ? `${portfolio.valuedCount === portfolio.holdingCount ? '持仓市值' : `已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只`} ¥${portfolio.totalMarketValue.toLocaleString()}${portfolio.totalPnlPct != null ? ` · 浮盈 ${fmtPct(portfolio.totalPnlPct)}` : ''}${portfolio.hasUnverifiedPrice ? '（含待定稿参考价）' : ''}`
-              : `监控 ${watchlist.filter(w => w.enabled).length} 只 · 持仓 ${portfolio.holdingCount} · 待接回 ${watchlist.filter(w => w.positionStatus === 'sold_watch').length}`}${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只估值待核验` : ''}</span>
+              ? `${portfolio.valuedCount === portfolio.holdingCount ? '持仓市值' : `已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只`} ¥${portfolio.totalMarketValue.toLocaleString()}${portfolio.totalPnlPct != null ? ` · 浮盈 ${fmtPct(portfolio.totalPnlPct)}` : ''}${portfolio.hasUnverifiedPrice ? '（含参考价）' : ''}`
+              : `监控 ${watchlist.filter(w => w.enabled).length} 只 · 持仓 ${portfolio.holdingCount} · 待接回 ${watchlist.filter(w => w.positionStatus === 'sold_watch').length}`}${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只待确认基准` : ''}</span>
           </div>
         </div>
       </section>
 
-      ${canIntel ? `<section class="section pulse-card" id="dashboard-pulse-trend">
+      ${!midLong && canIntel ? `<section class="section pulse-card" id="dashboard-pulse-trend">
         <div class="section-header">
           <div>
             <h2>近期量能与情绪走势</h2>
@@ -392,7 +397,7 @@ export function renderDashboard({
       </section>` : ''}
     </div>
 
-    ${canIntel ? `<section class="section" id="dashboard-sector-trends">
+    ${!midLong && canIntel ? `<section class="section" id="dashboard-sector-trends">
       <div class="section-header">
         <div>
           <h2>行业板块连续强弱榜</h2>
@@ -788,18 +793,21 @@ export function renderDashboard({
   toggleBtn.onclick = () => runAction('setScanEnabled', { enabled: !scanner.enabled }, scanner.enabled ? '已暂停自动扫描' : '已恢复自动扫描', { button: toggleBtn });
   document.getElementById('btn-dash-verification')?.addEventListener('click', promptMarketVerification);
   const summaryBtn = document.getElementById('btn-send-summary');
-  summaryBtn.onclick = () => runAction('sendSummary', {}, res => {
-    const issues = [
-      ...(res?.failed || []),
-      ...(res?.fallbackFailed || []),
-      ...(res?.fallbackDeferred || []).map(item => `待补发 ${item}`)
-    ];
-    if (issues.length) return { text: `即时简报部分送达：${issues.join('；')}`, isError: true };
-    return '即时汇总简报已推送';
-  }, { button: summaryBtn, busyText: '推送中…' });
+  if (summaryBtn) {
+    summaryBtn.onclick = () => runAction('sendSummary', {}, res => {
+      const issues = [
+        ...(res?.failed || []),
+        ...(res?.fallbackFailed || []),
+        ...(res?.fallbackDeferred || []).map(item => `待补发 ${item}`)
+      ];
+      if (issues.length) return { text: `即时简报部分送达：${issues.join('；')}`, isError: true };
+      return '即时汇总简报已推送';
+    }, { button: summaryBtn, busyText: '推送中…' });
+  }
   const radarBtn = document.getElementById('btn-dash-radar');
-  radarBtn.onclick = () => runAction('scanRadar', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
-  document.getElementById('btn-go-radar').onclick = () => {
+  if (radarBtn) radarBtn.onclick = () => runAction('scanRadar', {}, '18 只主线 ETF 轮动雷达扫描完成', { button: radarBtn, busyText: '扫描中…' });
+  const goRadarBtn = document.getElementById('btn-go-radar');
+  if (goRadarBtn) goRadarBtn.onclick = () => {
     if (state.data.marketGateway?.mode === 'native') {
       navigate('rotation');
     } else {
@@ -817,7 +825,7 @@ export function renderDashboard({
     btn.onclick = () => {
       const item = watchlist.find(w => w.id === btn.dataset.dashWatch);
       if (!item) return;
-      runPauseQuickAction(btn.dataset.dashFix, item, btn, { openPositionDialog, openBacktest, promptMarketVerification, runAction });
+      runPauseQuickAction(btn.dataset.dashFix, item, btn, { openPositionDialog, openBacktest, openDetail, promptMarketVerification, runAction });
     };
   });
 }

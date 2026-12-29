@@ -7,8 +7,9 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
   const dr = s.dailyReview || {};
   const ht = s.hithink || {};
   const { dataEngine, configuredDataEngine, nextDataEngine, dataEngineEnvOverride, marketGateway } = state.data;
-  const canSetEngine = Boolean(dataEngine && marketGateway?.mode !== 'native');
-  const canSetRetention = Boolean(state.data.capabilities?.intradayRetentionDays);
+  const midLong = Boolean(state.data.capabilities?.midLongMode);
+  const canSetEngine = Boolean(!midLong && dataEngine && marketGateway?.mode !== 'native');
+  const canSetRetention = Boolean(!midLong && state.data.capabilities?.intradayRetentionDays);
   const retention = state.data.intradayRetention || null;
   const savedRetentionDays = Number.isInteger(s.intradayMinuteRetentionDays)
     ? s.intradayMinuteRetentionDays : (retention?.days ?? 365);
@@ -19,16 +20,16 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
     <div class="page-heading sticky-heading">
       <div>
         <h1>系统与通知设置</h1>
-        <p>配置全局决策算法（保留全部历史算法随时切换）、iPhone Bark 秒推、个人微信推送、SMTP 邮件、可选大模型与本地盘后复盘${s.configFile ? ` · 明文配置：<code>${esc(s.configFile)}</code>` : ''}</p>
+        <p>${midLong ? '配置中长周期扫描频率、同花顺官方 API、AI 盘后复盘与公告排雷，以及 Bark / 微信 / 邮件推送通道' : '配置全局决策算法（保留全部历史算法随时切换）、iPhone Bark 秒推、个人微信推送、SMTP 邮件、可选大模型与本地盘后复盘'}${s.configFile ? ` · 配置文件：<code>${esc(s.configFile)}</code>` : ''}</p>
       </div>
       <div class="actions">
         <span id="settings-dirty-tag" class="dirty-tag" hidden>有未保存更改</span>
-        <button class="primary" id="btn-save-settings" type="submit" form="settings-form">保存全部设置</button>
+        <button class="primary" id="btn-save-settings" type="submit" form="settings-form">保存设置</button>
       </div>
     </div>
 
     <div class="filter-bar" role="group" aria-label="设置分类">
-      <button type="button" class="seg-btn" data-settings-tab="general">常规与交易</button>
+      <button type="button" class="seg-btn" data-settings-tab="general">常规与扫描</button>
       <button type="button" class="seg-btn" data-settings-tab="messages">消息与推送</button>
       <button type="button" class="seg-btn" data-settings-tab="sources">AI 与数据源</button>
     </div>
@@ -49,11 +50,11 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
           <label>盘中扫描间隔（秒，自动 ±15% 随机抖动）
             <input name="scanIntervalSeconds" type="number" min="10" max="3600" value="${s.scanIntervalSeconds}">
           </label>
-          <label>同信号冷却时间（分钟）
+          ${!midLong ? `<label>同信号冷却时间（分钟）
             <input name="alertCooldownMinutes" type="number" min="1" max="1440" value="${s.alertCooldownMinutes}">
-          </label>
+          </label>` : ''}
           <label class="check full"><input name="scanOutsideTradingHours" type="checkbox" ${s.scanOutsideTradingHours ? 'checked' : ''}> 非交易时段也继续定时扫描（调试时可勾）</label>
-          ${dataEngine !== 'simple' ? `<label class="check full"><input name="autoSleepSandbox" type="checkbox" ${s.autoSleepSandbox ? 'checked' : ''}> 非交易时段自动休眠后台沙盒，手动探测启动的主沙盒保持就绪</label>
+          ${!midLong && dataEngine !== 'simple' ? `<label class="check full"><input name="autoSleepSandbox" type="checkbox" ${s.autoSleepSandbox ? 'checked' : ''}> 非交易时段自动休眠后台沙盒，手动探测启动的主沙盒保持就绪</label>
           <label class="check full"><input name="hideAutomation" type="checkbox" ${s.hideAutomation ? 'checked' : ''}> 移除浏览器 --enable-automation 自动化标记</label>` : ''}
           <label class="full">额外法定节假日休市日期（逗号/换行分隔 YYYY-MM-DD）
             <textarea name="holidays" placeholder="例如：2026-10-01, 2026-10-02">${esc(s.holidays || '')}</textarea>
@@ -61,7 +62,17 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
         </div>
       </section>
 
-      <section class="section">
+      ${midLong ? `<section class="section">
+        <div class="section-header"><h2>中长周期自动提醒口径</h2></div>
+        <div class="section-body">
+          <p class="hint">当前仅自动推送 3 类高价值事件，已屏蔽短线评分、日内做 T 与盘面定时汇总：</p>
+          <ul class="hint mt-6">
+            <li>① 持仓触及手设止损价、目标卖出价或吊灯移动止盈保护线；</li>
+            <li>② 持仓股票近 3 个自然日内命中高危公告关键词（减持/预亏/立案/处罚/问询等）；</li>
+            <li>③ 每日盘后 AI 复盘摘要（在「AI 与数据源」配置复盘时间与自动推送）。</li>
+          </ul>
+        </div>
+      </section>` : `<section class="section">
         <div class="section-header"><h2>多维买卖阈值与全局算法切换</h2></div>
         <div class="section-body field-grid">
           <label class="full">全局默认决策模式（各标的仍可在自选/回测页单独绑定专属算法）
@@ -109,7 +120,7 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
             <input name="tradingCosts.slippagePct" type="number" required min="0" max="3" step="any" value="${+((s.tradingCosts?.slippageRate ?? 0.001) * 100).toFixed(4)}">
           </label>
         </div>
-      </section>
+      </section>`}
 
       ${canSetRetention ? `
       <section class="section col-span-all" id="retention-settings-section">
@@ -243,10 +254,10 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
 
       </div><div data-settings-group="sources" class="settings-grid" hidden>
       <section class="section">
-        <div class="section-header"><h2>AI 接口与信号复核</h2></div>
+        <div class="section-header"><h2>${midLong ? 'AI 大模型接口（盘后复盘与公告排雷）' : 'AI 接口与信号复核'}</h2></div>
         <div class="section-body field-grid">
-          <label class="check full"><input name="llm.enabled" type="checkbox" ${s.llm.enabled ? 'checked' : ''}> 启用信号的 AI 二次复核</label>
-          <label class="check full"><input name="llm.triggerOnAlert" type="checkbox" ${s.llm.triggerOnAlert ? 'checked' : ''}> 触发买卖提醒推送前自动调用 AI 附带研判意见</label>
+          <label class="check full"><input name="llm.enabled" type="checkbox" ${s.llm.enabled ? 'checked' : ''}> ${midLong ? '启用 AI 能力（盘后复盘、市场研判与公告排雷）' : '启用信号的 AI 二次复核'}</label>
+          ${!midLong ? `<label class="check full"><input name="llm.triggerOnAlert" type="checkbox" ${s.llm.triggerOnAlert ? 'checked' : ''}> 触发买卖提醒推送前自动调用 AI 附带研判意见</label>` : ''}
           <label class="full">API Base URL
             <input name="llm.baseUrl" value="${esc(s.llm.baseUrl)}" placeholder="https://api.deepseek.com/v1">
           </label>
@@ -320,30 +331,35 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
     };
   });
 
+  /** 仅从保留可见表单收集字段，严禁整包回传隐藏项、intradayT0Targets 或保留期字段。 */
   const collectSettings = () => ({
-    ...(canSetEngine ? { dataEngine: form.elements.dataEngine.value } : {}),
-    strategyMode: form.elements.strategyMode.value,
+    ...(canSetEngine && form.elements.dataEngine ? { dataEngine: form.elements.dataEngine.value } : {}),
+    ...(form.elements.strategyMode ? { strategyMode: form.elements.strategyMode.value } : {}),
     scanIntervalSeconds: Number(form.elements.scanIntervalSeconds.value),
-    alertCooldownMinutes: Number(form.elements.alertCooldownMinutes.value),
+    ...(form.elements.alertCooldownMinutes ? { alertCooldownMinutes: Number(form.elements.alertCooldownMinutes.value) } : {}),
     scanOutsideTradingHours: form.elements.scanOutsideTradingHours.checked,
     ...(form.elements.autoSleepSandbox ? { autoSleepSandbox: form.elements.autoSleepSandbox.checked,
       hideAutomation: form.elements.hideAutomation.checked } : {}),
     holidays: form.elements.holidays.value,
-    buyThreshold: Number(form.elements.buyThreshold.value),
-    strongBuyThreshold: Number(form.elements.strongBuyThreshold.value),
-    sellThreshold: Number(form.elements.sellThreshold.value),
-    strongSellThreshold: Number(form.elements.strongSellThreshold.value),
-    alertMinLevel: form.elements.alertMinLevel.value,
-    alertOnMarketSignal: form.elements.alertOnMarketSignal.checked,
-    ...(state.data.capabilities?.coreIntradayT0 && form.elements.intradayT0DefaultPolicy &&
-      { intradayT0DefaultPolicy: form.elements.intradayT0DefaultPolicy.value }),
-    ...(form.elements.alertOnIntradayT0 && { alertOnIntradayT0: form.elements.alertOnIntradayT0.checked }),
-    alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked,
-    tradingCosts: {
-      commissionRate: Number(form.elements['tradingCosts.commissionWan'].value) / 10000,
-      minCommission: Number(form.elements['tradingCosts.minCommission'].value),
-      slippageRate: Number(form.elements['tradingCosts.slippagePct'].value) / 100
-    },
+    ...(form.elements.buyThreshold ? {
+      buyThreshold: Number(form.elements.buyThreshold.value),
+      strongBuyThreshold: Number(form.elements.strongBuyThreshold.value),
+      sellThreshold: Number(form.elements.sellThreshold.value),
+      strongSellThreshold: Number(form.elements.strongSellThreshold.value)
+    } : {}),
+    ...(form.elements.alertMinLevel ? { alertMinLevel: form.elements.alertMinLevel.value } : {}),
+    ...(form.elements.alertOnMarketSignal ? { alertOnMarketSignal: form.elements.alertOnMarketSignal.checked } : {}),
+    ...(state.data.capabilities?.coreIntradayT0 && form.elements.intradayT0DefaultPolicy
+      ? { intradayT0DefaultPolicy: form.elements.intradayT0DefaultPolicy.value } : {}),
+    ...(form.elements.alertOnIntradayT0 ? { alertOnIntradayT0: form.elements.alertOnIntradayT0.checked } : {}),
+    ...(form.elements.alertOnWatchlistSignal ? { alertOnWatchlistSignal: form.elements.alertOnWatchlistSignal.checked } : {}),
+    ...(form.elements['tradingCosts.commissionWan'] ? {
+      tradingCosts: {
+        commissionRate: Number(form.elements['tradingCosts.commissionWan'].value) / 10000,
+        minCommission: Number(form.elements['tradingCosts.minCommission'].value),
+        slippageRate: Number(form.elements['tradingCosts.slippagePct'].value) / 100
+      }
+    } : {}),
     push: {
       bark: {
         enabled: form.elements['push.bark.enabled'].checked,
@@ -378,7 +394,7 @@ export function renderSettings({ workspace, state, api, notify, refresh, runActi
     },
     llm: {
       enabled: form.elements['llm.enabled'].checked,
-      triggerOnAlert: form.elements['llm.triggerOnAlert'].checked,
+      ...(form.elements['llm.triggerOnAlert'] ? { triggerOnAlert: form.elements['llm.triggerOnAlert'].checked } : {}),
       baseUrl: form.elements['llm.baseUrl'].value.trim(),
       model: form.elements['llm.model'].value.trim(),
       timeoutSeconds: Number(form.elements['llm.timeoutSeconds'].value),

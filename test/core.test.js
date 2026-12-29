@@ -292,6 +292,7 @@ test('HTTP /api/state, plaintext config.json, scan workflow, mail failure backof
     root: dir,
     port: 0,
     autoSchedule: false,
+    compatLegacy: true,
     collectorFactory: mockCollector,
     mailOptions: {
       createTransport: () => ({

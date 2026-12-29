@@ -1,36 +1,34 @@
 # FinancialSoft（A股脉搏）项目记忆文档与改动追溯台账
 
-> **最后更新**：2026-12-19（路线 3 已结项。Stage 0 探针与独立探索留样已交付，runtime-v4 冻结，等待五日实盘验收，尚未批准生产开发）
+> **最后更新**：2026-12-29（阶段 A 软减法与中长周期收口完成：正式转为 Node 24 单轨运行，Rust 版冻结归档，默认 `simple` 极简直连 + 4 页控制台 + 3 类中长周期推送）
 > **跨 Agent 规范入口**：[AGENTS.md](../AGENTS.md)  
 > **配套文档**：[phase5-rust-migration-log.md](phase5-rust-migration-log.md)、[full-codebase-ocr-review-20261215.md](full-codebase-ocr-review-20261215.md)、[api-contract.md](api-contract.md)、[phase5-market-shadow.md](phase5-market-shadow.md)
 
 ---
 
-## 零、开发主轨约定（Node 优先 · 改动必记 · 后续按台账回迁 Rust）
+## 零、开发主轨约定（Node 24 单轨 · Rust 冻结归档 · 改动必记）
 
-1. **双轨现状**：截至 `2026-12-16`，仓库内同时保留 **Node 版（`src/`）** 与 **Rust 版（`crates/` + `apps/server/`）**，共享同一套浏览器 UI（`public/`）、`config.json` 与 `finsoft.sqlite` 结构，**两套代码功能已完全对齐**（均含同花顺官方 `Financial-API` 阶段 0～3）。
-2. **日常优先 Node**：因当前工作机受亚信安全 EDR 拦截未签名 Rust `.exe`，日常使用（`npm start`）与后续所有新功能/修复**一律优先修改 Node 版（`src/` + `public/`）**；暂不在本机双写 Rust。
-3. **改动强制入账**：每次改动必须在本文 **「六、改动追溯台账（Node → Rust 待同步清单）」** 追加记录，标明 `⏳ 待迁至 Rust` 或 `✅ 已对齐`；待用户确认 **N4120 小主机可用** 后，按台账一次性把增量改动迁回 Rust 并在小主机编译/验收。
-4. **测试防误写提醒**：Node 集成测试调用 `startApp` 必须传 `root: tempDir`（不是 `dataDir`），避免回落到 `%LOCALAPPDATA%\FinancialSoft`。
+1. **当前基线（2026-12-29 阶段 A 收口）**：项目正式收口为 **Node 24 单轨运行（`src/` + `public/`）**，产品定位聚焦「中长周期持仓管理 + 行业与趋势筛选 + 公告排雷 + 盘后复盘」。
+2. **Rust 版已正式冻结归档**：`crates/` 与 `apps/server/` 保留截至 `2026-12-16` 的历史对齐基线供查阅，**不再维护「Node → Rust 待同步台账」或 N4120 回迁计划**，也不再要求前端受 Rust `assets.rs` 白名单牵制。
+3. **默认运行与回退约定**：常规 `npm start` 默认强制走进程内 `simple` 极简直连（零 Playwright Chrome 沙盒、零 Python 行情网关、零分钟归档库 `finsoft-intraday.sqlite`、零后台自动体检），仅保留只读当日简单分时与日 K，自动推送收敛为 3 类（持仓价位风控 / 持仓近 3 日高危公告 / 每日盘后复盘）。旧功能兼容仅通过 `FINSOFT_COMPAT_LEGACY=1` 或测试显式 `compatLegacy: true` 启用。
+4. **改动入账与测试红线**：每次重要改动仍在本文 **「六、改动追溯台账」** 追加记录；Node 测试调用 `startApp` 必须显式传 `root: tempDir`（不是 `dataDir`），严禁触碰 `%LOCALAPPDATA%\FinancialSoft`。
 
 ---
 
-## 一、项目当前架构与技术形态
+## 一、项目架构与历史技术形态（含 Rust 归档参考）
 
-1. **最终架构路线（已收口，无独立桌面窗口/托盘壳）**
-   - 已移除 `apps/tauri-app`（独立桌面窗口与系统托盘逻辑）及 `TauriIpcTransport`，统一收口为：**单文件轻量服务端 `finsoft-server` + 浏览器完整控制台 UI（[public/](../public/)）**。
+1. **当前运行架构（Node 24 单轨）**
+   - `src/`（Node.js 24 服务端）+ `public/`（4 页极简浏览器控制台：市场与复盘 / 行业与选股 / 持仓与自选 / 系统设置）+ `fixtures/golden/`（6 组黄金算法夹具）。
    - 前端支持本机访问（`LocalHttpTransport`）与局域网/手机远程访问（`RemoteHttpTransport`）。
-2. **Rust Workspace 模块分层（[Cargo.toml](../Cargo.toml)）**
+2. **历史 Rust Workspace 模块分层（[Cargo.toml](../Cargo.toml)，2026-12-16 冻结归档）**
    - `crates/finsoft-core`：纯数学与交易内核（零 IO：上海时区交易日历、涨跌停与费率、除权复原、3 套日线策略、单标回测、18-ETF 轮动回测、三阶段吊灯止盈止损、短线 8 模型、大盘/个股因子），通过 `scripts/export-golden-fixtures.js --check` 全部 6 组黄金夹具逐日逐笔对拍。
    - `crates/finsoft-market`：**独立数据源源码包**（编译合入 `finsoft-server`，无额外进程间通信开销），负责采集腾讯/新浪/东财/搜狐/巨潮公告以及**可选的同花顺官方 `Vendor::Hithink` REST 适配器**，完成双源交叉核验、历史改价争议标记与验证入口恢复。
    - `crates/finsoft-storage`：SQLite 兼容层（持仓/自选/信号/送达回执/Cron 计划/评分卡/影子与切换迁移；含 `migrate_retired_watchlist_strategies` 自动补齐旧库 `legacyStrategyMigrated` 列并将 6 套已归档旧策略切换为 `auto`）。
    - `crates/finsoft-ai`：统一 OpenAI 兼容客户端、正向白名单脱敏（`NewsContextProvider` 已落地 `HithinkNewsProvider`，默认禁用、开启 `hithink` 后拉取持仓公告与 A 股快讯）、每日盘后复盘原子归档与错误日志凭据脱敏（含 `X-api-key` 遮罩）。
    - `crates/finsoft-engine`：扫描与简报编排、轮动雷达、评分卡、5 通道通知（SMTP/Bark/WxPusher/PushPlus/Server酱）及调度器。
    - `apps/server`：`axum` HTTP 服务、静态 `public/` 托管、`/api/session` + `AuthThrottle` 指数退避、目录锁（Windows 命名管道 `\\.\pipe\finsoft-<sha256>` / 非 Windows `fs2`）与 `backup-cutover`/`verify-dir`/`rollback-prepare` 运维 CLI。
-3. **双版本共存与共享层**
-   - `src/`（Node.js 24，**当前主力开发与本机日常运行版本**）：已同步接入同花顺 `Financial-API`（`src/market/hithink.js` + `src/marketData.js` + `src/dailyReview.js` + `src/store.js` + `src/main.js` + `src/llm.js`），与 Rust 版功能 100% 对齐；
-   - `crates/` + `apps/server/`（Rust 原生服务，**已对齐冻结，待 N4120 小主机就绪后按台账增量回迁**）；
-   - `public/`（共享浏览器控制台 UI）、`services/market-gateway/`（Python 行情网关）与 `fixtures/golden/`（6 组黄金算法夹具）均保留在同仓库内统一维护。
+3. **历史兼容性保留模块（默认禁用，仅 `FINSOFT_COMPAT_LEGACY=1` 启用）**
+   - `services/market-gateway/`（Python 行情网关）、Playwright 浏览器沙盒、`finsoft-intraday.sqlite` 分钟归档与做 T 回放、`AutoBacktest` 后台自动体检。
 
 ---
 
@@ -42,29 +40,27 @@
    - **终端安全策略（亚信安全 EDR）**：本机未签名新编译 `.exe` 会触发亚信安全查杀（常表现为启动等待 ~28s 后报 `拒绝访问 / os error 5 / EPERM`）。
      - 当前临时可立即启动：**原版 Node 控制台**（`node.exe` 带官方签名，实测秒开不被拦截，可通过 `npm start` 启动；勿尝试绕过终端安全策略）。
      - Rust 版直接运行方案：由亚信客户端/管理员把部署目录或 `finsoft-server.exe` 加入信任区，或直接部署至目标小主机。
-2. **目标部署主机：N4120（4 核）+ 8GB 内存**
-   - **资源占用实测（基于用户真实账本副本）**：
+2. **目标部署主机：N4120（4 核）+ 8GB 内存（历史 Rust 实测归档，2026-12-29 阶段 A 后已冻结）**
+   - **资源占用实测（基于用户真实账本副本，2026-12-16 归档）**：
      - Rust 无头+Web UI 服务 `finsoft-server.exe`（Release）：待机内存约 **24.5 MB**（零 Node/Python/无头 Chrome 子进程）。
      - 旧版 Node `src/main.js`：仅 Node 单进程空载 **88.2 MB**（启用 Python 网关与驻留无头 Chrome 沙盒后开销显著更高）。
-   - **推荐部署方式**：在 N4120 上长期常驻 `finsoft-server`（优先考虑 Linux 环境或无亚信拦截的 Windows 信任目录），主力电脑/手机浏览器通过局域网或 Tailscale + `FINSOFT_REMOTE_TOKEN` 访问完整控制台 UI。
-3. **Rust 工具链与环境约定**
+   - **历史 Rust 部署方案（已冻结归档）**：原计划在 N4120 常驻 `finsoft-server`，2026-12-29 阶段 A 起已改为 Node 24 单轨 `simple` 极简运行，不再推进 Rust 回迁。
+3. **Rust 工具链与环境约定（历史归档）**
    - `RUSTUP_HOME = C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust\rustup`
    - `CARGO_HOME = C:\Users\Administrator\AppData\Local\Temp\finsoft-phase5-rust\cargo`
    - Git 操作需携带 `-c safe.directory='E:/100.个人/FinancialSoft'`。
 
 ---
 
-## 三、质量保障与上线门禁（M11 现状）
+## 三、质量保障与历史上线门禁（含 2026-12-16 M11 归档记录）
 
-1. **已完成的验证基线**
+1. **历史阶段验证基线（2026-12-16 归档，当前最新基线见文末「六、改动追溯台账」阶段 A）**
    - 全仓 178 文件 Open Code Review 完成，7 项缺陷清零并补回归测试；
-   - **Node 版（当前主力）**：`npm test` **422 passed / 0 failed / 8 skipped**（含 `test/hithink-api.test.js` 5 组确定性测试），黄金夹具 **6/6** 一致，`sync-gateway-market-rules.js --check` 通过；
+   - **Node 版（当前唯一主力）**：2026-12-16 基线为 `422 passed`；2026-12-29 阶段 A 收口后升级为 `npm test` **674+ passed / 0 failed** + 黄金夹具 **6/6** + 5 组 Chrome E2E 全通；
    - **同花顺实网验证（2026-12-16）**：Stage 0 探测 **9/9 全通（80~213ms，0 限流）**；用户 4 只真实持仓（`601319`/`300627`/`512880`/`512710`）与 `000001.SH` 660 根日线逐日对拍 100% 吻合；隔离副本 `direct` 模式实网整轮扫盘 **3.38s**（4/4 持仓全绿、0 Chrome、0 Python 网关、0 报错），18-ETF 批量预取 **18/18 仅 0.93s**；
-   - **Rust 版（待小主机就绪后按台账增量回迁）**：上次全量基线 `cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**，`rust-chrome-e2e.mjs` **7 视图 0 报错**，Release 产物 `artifacts/rust-server-windows-x64` 已同步。
-2. **尚未完成的 M11 人工/交易日门禁**
-   - **连续 5 个交易日「盘中 + 收盘」并行影子验收**：目前仅完成 `2026-12-15` 收盘窗（**`0/5` 完整日**）；
-   - **真实生产凭据实网送达核验**：SMTP / Bark / WxPusher / PushPlus / Server酱 与真实 AI 接口待用生产凭据实网端到端验证；
-   - **正式切库**：满足前两项后再停旧 Node，依次执行 `backup-cutover` → `verify-dir` → `serve-production ... --i-completed-5-day-shadow-soak`（严格遵守“生产库零污染”与 `rollback-prepare` 无损回退）。
+   - **Rust 版（2026-12-16 冻结归档基线）**：`cargo test --workspace --locked` **80 passed / 0 failed / 2 ignored**，`rust-chrome-e2e.mjs` **7 视图 0 报错**，Release 产物 `artifacts/rust-server-windows-x64` 已封存。
+2. **历史 Rust M11 切库门禁（已随 Rust 冻结归档，不再作为当前上线门禁）**
+   - 原计划的连续 5 日 Rust/Node 并行影子验收与 `backup-cutover` → `serve-production` 切库流程仅保留为历史记录，当前 Node 24 单轨直接沿用原目录与 SQLite 账本运行。
 
 ---
 
@@ -107,13 +103,8 @@
 - **Rust 侧**：[crates/finsoft-ai/src/hithink_news.rs](../crates/finsoft-ai/src/hithink_news.rs) 实现 `HithinkNewsProvider` 并接入 `apps/server/src/review_api.rs`；`apps/server/tests/console.rs` 覆盖端到端设置保存脱敏与复盘出站清洗。
 - **Node 侧**：[src/market/hithink.js](../src/market/hithink.js) 导出 `createHithinkNewsProvider` 并默认接入 [src/dailyReview.js](../src/dailyReview.js)（未启用自动返回 `disabled/none` 零网络请求；启用后优先拉取持仓 A 股近 3 日公告并补充 A 股快讯，经 `sanitizeNewsContext` 脱敏，异常仅降级 `unavailable`）；[src/llm.js](../src/llm.js) 同步补充 `X-api-key` 错误脱敏。
 
-### ⏳ 阶段 4：实网探测与 N4120 小主机就绪后回迁收口
-- **近期在本机（Node 版）**：
-  1. 用真实 `HITHINK_FINANCE_API_KEY` 执行 `node scripts/probe-hithink-api.mjs` 核验盘中/盘后字段与成交量倍数；
-  2. 直接运行 `npm start`，在浏览器设置页填入 Key 并勾选启用同花顺 API，在日常看盘中实测 3–5 个交易日。
-- **后续在 N4120 小主机（Rust 版回迁）**：
-  1. 按下方「六、改动追溯台账」中所有 `⏳ 待迁至 Rust` 项同步补齐 Rust 代码；
-  2. 在 N4120 上跑通 `cargo test` + 黄金夹具 + 5 日影子验收与真实通道送达核验后正式切库运行。
+### ✅ 阶段 4：日常 Node 24 单轨使用（原 N4120 Rust 回迁计划已于 2026-12-29 冻结归档）
+- **当前运行方式（Node 24 单轨）**：直接运行 `npm start`，在浏览器设置页按需启用同花顺 API、AI 盘后复盘与推送通道即可；原 N4120 Rust 回迁切库项已归档停止。
 
 ---
 
@@ -351,6 +342,26 @@ type IntradayT0ReplaySummary = {
 
 **到期判断**。跑完预定五天再汇报，少于 3 个完整配对日记证据不足。单边已发生的失败保留在该组分母。目标来源组按 15 秒内双源满额率 ≥80% 判断，分母为 3、4、5 时至少需通过 3、4、4 次。先判 K=10，未达标再判独立 K=5，若仅 K=5 达标则取消榜内两档对照。两档均不足则暂缓。生产开发另待确认。
 
+#### 2026-12-19 · 离线验收与探索收益工具
+
+在仓库根目录用 Node 24 运行。输出默认为 Markdown，可在命令末尾加 `--json` 读取完整字段。不写文件、不取 Key、不读生产库、不发请求、不启动或注册任务。只读指定目录的固定文件名，五日任务无需重新部署。两种报告互不读取对方的目录。
+
+```powershell
+$root = 'artifacts/FinancialSoft-Stage0-20261221-25'
+node scripts/stage0-offline.mjs acceptance "$root/results"
+node scripts/stage0-offline.mjs returns "$root/exploration"
+node scripts/stage0-offline.mjs returns "$root/exploration" "D:\research\daily.json" --json
+node --test test/stage0-offline.test.js
+```
+
+**正式汇总**。只认 2026-12-21 至 25 日的 `compare.json` 和四个 `eod-15xx.json`。同花顺开关和 K 分开，计划时点有对照记录即计入当天四组的计划分母，含基准失败、启动后中断、损坏记录。整次对照缺档单列。15 秒通过率分母只计可辨认的已发起组。开关各自需要至少 3 天同时有独立 K=5 和 K=10 调用记录。满额率和候选数对照使用不同分母，候选数差只看两边均在预算内且该项可测的日期。报价覆盖为有效报价数除以候选并集人数。原榜有完整证据才另报原榜前 K 通过率，不能把递补后满额当作原榜全过。四个时点只给出首次见到当日成交与双源一致的上界。12 月 25 日 15:30 前没有最终判定。
+
+**探索收益**。按 `on-10/on-5/off-10/off-5` 独立读取 `exploration_only` 原榜。超时、空榜、缺档、坏文件各自列示。无日线文件时可查看所需证券、基准和日期，已到期而缺证时主值为空，压力值只表示假设。五批 D5 分别是 12 月 28、29、30、31 日和 2027 年 1 月 4 日，按上海交易日 15:05 到期。冻结任务本身没有采集后续日线。没有自动补采或导出生产数据。
+
+日线文件由使用者显式提供，格式为 `{ "schema": 1, "series": { "sh600519": { "raw": { "tencent": [], "sina": [] }, "adjusted": [] }, "sh000001": { "raw": { "tencent": [], "sina": [] } } } }`。示意空数组须填真实逐日柱，另按报告所列风格代码提供指数。每根柱含 `date`（YYYY-MM-DD）、数值 `open/high/low/close`，原价还须有正数 `volume`，可带 `referencePrevClose`。股票另需逐日前复权四价，权益日带 `exRightPreviousDate`、`exRightDistribution`（例如 `10派10元`）。可识别原价渠道为 tencent、sina、hithink、eastmoney、sohu。来源标签和报价真实性须由离线文件提供方保证。逐日校验已知冲突，T、D1、D5 至少两家独立原价四价一致，T 还校验入选价和已留存原价投票。中间日连续有成交，不用停牌后首日顶替。未解释断点不结算。
+
+两种起点分别为 T 收盘、D1 开盘，终点为 D5 收盘。复用 `prepareDailyReplay`、`buyAndHoldSeries` 和当前基线的 `autoStyleBenchmarkCode`，D1 开盘起算不享有当日派送。按上证和逐股风格分别计算超额。前五按原核验名次等权，短榜按实际核验人数。完整日再等权。缺证不递补，压力情景逐个填入当日已知最差超额与 −10 个百分点的较小值。仅十人全齐日比较前五与后五。各组股票可能重叠，不合并为独立交易，不扣交易成本，不推断实盘收益或据此调参。模拟数据、可执行的日线示例见 [专项测试](../test/stage0-offline.test.js)。
+
 #### 以后接手时先分清三类问题
 
 | 问题 | 有效证据与现有入口 | 不应重复做的事 |
@@ -380,14 +391,16 @@ type IntradayT0ReplaySummary = {
 
 **保留顺序**。优先保留不可还原的当时名单、采集日期和输入，再保留决策、反例、运行条件、版本与复算脚本。只留哈希不能恢复原数据，重新拉最新行情也不能复现旧截止日。以后每项研究收尾在此登记正式与探索样本、分母、收益与成本、失败原因、终止及重开条件。获准归档时逐份核对并按路径纳入本地版本控制。原始数据及含个人信息的导出独立备份，不混入代码提交。不要将未跟踪文件索引视为已完成备份。
 
-## 六、改动追溯台账（Node → Rust 待同步清单）
+## 六、改动追溯台账（2026-12-29 起转为 Node 24 单轨；历史 Rust 待迁条目保留归档）
 
-> **使用规范**：后续每一次代码/配置/策略改动都按**时间倒序**在此表追加一行。凡只改了 Node 版、尚未同步 Rust 版的条目，Rust 状态统一标为 `⏳ 待迁至 Rust`，待 N4120 小主机就绪后逐条清空。
+> **使用规范**：2026-12-29 阶段 A 经用户确认正式冻结 Rust 版（`crates/` + `apps/server/`），保留历史条目供查阅，后续不再追加 Rust 待迁项，仅记录 Node 生效模式、契约与回退说明。
 
 | 日期 | 本地 Commit | 改动摘要 | 涉及文件 | 契约影响（SQLite / config / API / 黄金夹具） | Rust 同步状态 |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-29 | 待提交（`refactor(stage-a): streamline to mid-long Node runtime`） | **阶段 A 软减法与中长周期收口（经 Codex 只读评审修改后放行）**：① 正式冻结 Rust 双轨，默认 `npm start` 强制进程内 `simple`（不实例化 Chrome 沙盒、Python 网关、`IntradayArchive` 与 `AutoBacktest`，零建 `finsoft-intraday.sqlite`；旧兼容需 `FINSOFT_COMPAT_LEGACY=1` 或 `compatLegacy: true`）；② 新增纯内存只读图表服务 `ReadOnlyChartService`（支持日 K 与当日只读简单分时，盘前/非交易日清晰空态、短内存缓存 3s/10s、不写库）；③ 新增 `HoldingAlertService`，运行时切断旧评分/做 T/Cron `plan-close` 自动汇总，自动推送收敛为 A 类持仓风控（手设止损/目标卖价/吊灯移动止盈，含大盘故障独立评估与同侧单次去重）、B 类持仓近 3 日高危公告（独立采集、`email_logs` 全表按通道跨重启去重、并发串行与失败退避）、C 类盘后复盘；④ 前端侧栏 6 页→4 页（市场与复盘 / 行业与选股 / 持仓与自选 / 系统设置）、局部安全保存设置（严禁整包回传 `intradayT0Targets`/保留期）、60s 轮询、去黑话、保留只读分时与 5A/5B/5C AI 能力。 | `src/{holdingAlerts,intradayChart,main,scanner,store,mailer,notifier,marketData,market/hithink}.js`、`public/{index.html,app.js,dialogs.js,views/{dashboard,screener,watchlist,settings}.js}`、`test/stage-a-midlong.test.js`、`AGENTS.md`、`docs/project-memory.md` | 不改 SQLite 表结构，不改写旧 `config.json`（保留回退能力）；`/api/state` 能力位新增 `midLongMode` 与 `intradayChartReadOnly`，关闭正常模式下 `intradayReplay`/`intradayT0`/`autoBacktest`；`email_logs` 复用 `kind=holding_risk`/`holding_notice` 全表检索；黄金夹具不变。 | 🧊 Rust 已冻结归档 |
 | 2026-12-24 | `fix(console): reissue launch link from npm start terminal` | `npm start` 交互终端输入 `open` 回车重签一次性控制台链接（复用 `issueLaunchUrl`，旧链接作废，已有会话不轮换），启动时打印用法。401 与未授权页提示改为适用于终端与托盘两种启动方式。会话仍存 `sessionStorage`，不放宽鉴权。非 TTY（管道、计划任务）不读 stdin。 | `src/main.js`、`public/{api,app}.js`、`test/session-reissue.test.js` | 仅 401 `error` 文案变化（`code` 仍为 `session_required`）。SQLite、config、路由、静态白名单、黄金夹具不变。 | ⏳ 待迁至 Rust（`apps/server/src/main.rs` 仅启动时打印一次链接，需同样支持终端重签；`lib.rs:1627` 同步文案） |
-| 2026-12-19 | 本提交（`docs: close Stage 0 probe delivery and freeze five-day acceptance`） | 记录五日实盘验收前的交付范围、等待期准备和到期判据。 | `docs/project-memory.md` | 仅文档，生产契约与定时任务不变。 | ✅ 无需迁 Rust（文档） |
+| 2026-12-19 | 待提交 | 新增独立离线验收汇总与探索样本 D5 收益验证，临时模拟数据回归。 | `scripts/stage0-{offline,acceptance,returns}.mjs`、`test/stage0-offline.test.js`、`docs/project-memory.md` | 仅离线 JSON 输入和标准输出，生产 SQLite、配置、API、夹具和冻结任务不变。 | ✅ 无需迁 Rust（研究工具） |
+| 2026-12-19 | `3d461d5` | 记录五日实盘验收前的交付范围、等待期准备和到期判据。 | `docs/project-memory.md` | 仅文档，生产契约与定时任务不变。 | ✅ 无需迁 Rust（文档） |
 | 2026-12-19 | `cdf4a97` | 五日独立探索留样，修复临时证据漏票和探索处理挤占正式窗口，部署 runtime-v4。正式验收、生产逻辑、到期时间均不变。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`scripts/screener-stage0-samples.mjs`、`test/screener-stage0-samples.test.js`、`docs/project-memory.md` | 新增隔离研究 JSON，SQLite、配置、HTTP API、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `39251c0` | 单次探测、五日独立验收和回归测试。发送前重验授权，首次限流即停，脱敏前计算四组交集。周末诊断不计正式收盘配对。 | `scripts/probe-screener-stage0.mjs`、`scripts/run-screener-stage0-five-days.mjs`、`test/screener-stage0.test.js`、`docs/project-memory.md` | 只读研究，限时系统任务，生产 SQLite、配置、API、调度、黄金夹具不变。 | ✅ 无需迁 Rust（探针） |
 | 2026-12-19 | `2a4642c` | 用户确认路线 3 结项，Step 1 与 Step 2 交付通过，保留原实验的证据不足结论，暂停补采和 Step 3。 | `docs/project-memory.md` | 仅文档，既有产品迁移条目继续有效。 | ✅ 无需迁 Rust（结项记录） |

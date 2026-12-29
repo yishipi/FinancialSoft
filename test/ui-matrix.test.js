@@ -147,7 +147,7 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
 
     const nav = page.locator('nav');
     assert.equal(await nav.evaluate(el => getComputedStyle(el).position), 'fixed');
-    assert.equal(await nav.locator('button:visible').count(), 6);
+    assert.equal(await nav.locator('button:visible').count(), 5);
     assert.ok(await nav.evaluate(el => el.scrollWidth <= el.clientWidth));
     assert.equal(await page.locator('#workspace [style]').count(), 0);
     const navBox = await nav.boundingBox();
@@ -169,7 +169,7 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
     await resume;
 
     disconnected = true;
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.locator('#offline-status').waitFor();
     assert.match(await page.locator('#offline-status').textContent(), /只读缓存.*上次同步/);
     let scanCommands = 0;
@@ -178,7 +178,7 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
     await page.locator('#notice').getByText(/只能查看上次同步的数据/).waitFor();
     assert.equal(scanCommands, 0);
     disconnected = false;
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.locator('#offline-status').waitFor({ state: 'hidden' });
 
     await nav.locator('[data-view="settings"]').tap();
@@ -207,7 +207,7 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
     await page.clock.runFor(1000);
     await page.locator('#offline-status').waitFor({ state: 'hidden' });
 
-    await nav.locator('[data-view="watchlist"]').tap();
+    await nav.locator('[data-view="positions"]').tap();
     await page.locator('#btn-add-watch').tap();
     const dialog = await page.locator('#editor').boundingBox();
     assert.ok(Math.abs(dialog.width - 390) < 2 && Math.abs(dialog.height - 844) < 2);
@@ -218,7 +218,9 @@ test('移动端 Chrome 底部导航、全屏弹窗、触控图表与前后台离
     const bars = syntheticDailyBars();
     const result = compareAllStrategies({ bars, symbol: normalizeSymbol('600000'), includeChart: true });
     await page.route('**/api/backtest/run', route => route.fulfill({ json: { ...result, canBind: false, timeframe: 'day' } }));
-    await nav.locator('[data-view="backtest"]').tap();
+    await page.locator('[data-subview="watchlist"]').tap();
+    await page.locator('[data-detail-watch]').first().tap();
+    await page.locator('[data-full-backtest]').tap();
     await page.locator('#bt-form [name="code"]').fill('SH600000');
     await page.locator('#bt-form button[type="submit"]').tap();
     await page.locator('[data-bt-strat]').first().tap();
@@ -360,6 +362,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     root,
     port: 0,
     autoSchedule: false,
+    compatLegacy: true,
     collectorFactory: (_sandbox, store) => ({
       now: () => now,
       lookupSymbol: async (_secid, tencentCode) => {
@@ -483,7 +486,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await page.locator('#btn-send-summary').click();
       await postStarted.promise;
       const refreshed = page.waitForResponse('**/api/state');
-      await page.clock.fastForward(8000);
+      await page.clock.fastForward(60_000);
       await refreshed;
       await page.locator('#btn-send-summary:disabled').waitFor();
       assert.equal(sends, 1);
@@ -502,7 +505,8 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     assert.equal(await summarySuccess.getAttribute('class'), 'notice');
 
     // 2. 自选页：内联策略切换 + 无重复成本价 + 点击「回测」跨页自动回测
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
+    await page.locator('[data-subview="watchlist"]').click();
     const etfRow = page.getByRole('row', { name: /证券ETF/ });
     assert.equal(await etfRow.getByText('成本价：').count(), 0);
     await etfRow.locator('details.action-menu summary').click();
@@ -588,7 +592,8 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await page.locator('#btn-batch-watchlist').click();
       await batchStarted.promise;
       await page.locator('#matrix-form [name="initialCapital"]').fill('10000');
-      await page.locator('nav [data-view="watchlist"]').click();
+      await page.locator('nav [data-view="positions"]').click();
+      await page.locator('[data-subview="watchlist"]').click();
       await etfRow.getByRole('button', { name: '回测', exact: true }).click();
       assert.equal(await page.locator('#bt-form [name="code"]').inputValue(), 'SH512880');
       await page.locator('[data-subview="matrix"]').click();
@@ -632,7 +637,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     const scrollBeforePoll = await matrixScroller.evaluate(el => el.scrollLeft);
     assert.ok(scrollBeforePoll > 0);
     const valid = versionResponse();
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await (await valid).finished();
     await page.clock.runFor(50);
     assert.equal(await matrixField.evaluate(el => el === document.activeElement && el.dataset.focusProbe), 'before-poll');
@@ -640,12 +645,12 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     await page.setViewportSize(desktopViewport);
 
     await page.route('**/api/state', route => route.abort('failed'));
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText('本机服务离线，历史结果仅供查看，已暂停排名与绑定。').waitFor();
     assert.equal(await page.locator('.matrix-summary-row, .matrix-cell-best, [data-matrix-bind-secid]').count(), 0);
     assert.ok(await page.locator('[data-matrix-inspect-secid]').count() > 0);
     await page.unroute('**/api/state');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.locator('.matrix-summary-row').waitFor();
 
     // 切换高亮标准到「最低回撤」并点击某单元格查看详情
@@ -707,7 +712,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
 
     app.store.invalidateMarketHistory('sh512880');
     const health = page.waitForResponse(response => response.url().includes('/api/backtest/version?'));
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await health;
     const staleCell = page.locator('.matrix-stale [data-matrix-inspect-secid="1.512880"]').first();
     await staleCell.waitFor();
@@ -727,7 +732,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     app.store.deleteWatchItem(removed.id, removed.decisionRevision);
     await page.locator('[data-subview="matrix"]').click();
     const removedRefresh = page.waitForResponse('**/api/state');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await removedRefresh;
     await page.locator('[data-matrix-inspect-secid="1.600000"]').first().waitFor({ state: 'hidden' });
     assert.equal(await page.locator('[data-matrix-bind-secid="1.600000"]').count(), 0);
@@ -767,7 +772,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     const minCommission = page.locator('#bt-form [name="minCommission"]');
     const minPlaceholder = amount => page.waitForFunction(amount =>
       document.querySelector('#bt-form [name="minCommission"]')?.placeholder?.endsWith(' ' + amount), amount);
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await minPlaceholder(0);
     await page.locator('#bt-form [name="code"]').fill('SH512880');
     await page.locator('#bt-form [name="days"]').selectOption('300');
@@ -780,7 +785,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
       await page.locator('#bt-form button[type="submit"]').click();
       await delayedHistory.started.promise;
       app.store.saveSettings({ tradingCosts: { minCommission: 5 } });
-      await page.clock.fastForward(8000);
+      await page.clock.fastForward(60_000);
       await minPlaceholder(5);
     } finally {
       delayedHistory.release.resolve();
@@ -813,7 +818,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     // 仅风格基准更新，矩阵保留其余策略，并显示单行重测和准确失效原因。
     await page.locator('[data-subview="matrix"]').click();
     app.store.invalidateMarketHistory('sh000300');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText('ATR 波动吊灯基准已更新').waitFor();
     await page.locator('[data-matrix-retry="' + etfItem.id + '"]').waitFor();
     const reason = '风格基准配置或日 K 已更新，请重新回测以绑定ATR 波动吊灯策略';
@@ -831,7 +836,7 @@ test('Chrome UI: ⓘ tooltips, watchlist inline strategy switcher, cross-page ju
     app.store.updateWatchPosition(etfItem.id, { positionStatus: 'holding', holdingShares: 100, costPrice: 1 });
     await page.locator('nav [data-view="positions"]').click();
     const updatedWatchState = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state' && response.ok());
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await updatedWatchState;
     const more = page.locator(`[data-detail-id="more-${etfItem.id}"]`);
     await page.locator('tr').filter({ has: more }).getByText('持仓中', { exact: true }).waitFor();

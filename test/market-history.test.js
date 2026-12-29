@@ -2203,7 +2203,7 @@ test('长窗重复遇到同一旧断点保留近窗信号，近窗修订和越�
     });
   } };
   let market;
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, collectorFactory: (_sandbox, store) => {
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true, collectorFactory: (_sandbox, store) => {
     market = collector(store, async () => offline, () => now);
     market.history.configure({ sources: withFixtureWitness([source]) });
     market.fetchQuoteWithFallback = async () => ({ name: '近窗核验测试' });

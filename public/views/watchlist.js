@@ -26,7 +26,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
   const filterKey = positions ? 'positionsFilter' : 'watchFilter';
   const sortKey = positions ? 'positionsSort' : 'watchSort';
   const searchKey = positions ? 'positionsSearch' : 'watchSearch';
-  const options = { scanner, offline: state.offline };
+  const options = { scanner, offline: state.offline, midLong: Boolean(state.data.capabilities?.midLongMode) };
   const hasPush = enabledChannels.length > 0;
   const pauseReason = item => watchSignalPauseReason(item, latestSignals[item.secid], { scanner, offline: state.offline });
   const liveSignal = item => pauseReason(item) ? null : currentWatchSignal(item, latestSignals[item.secid]);
@@ -127,12 +127,12 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                       (!active ? '跟随全局组合（无单一对应回测）' + (leading ? ' · 样本内领先参考 ' + leading.strategyName : '') : active.comparisonUnavailableReason ||
                        `近 ${study.period.tradingDays} 日 ${fmtPct(active.totalReturnPct)} · ${active.tradeCount ? '胜率 ' + fmtPct(active.winRatePct) : '未成交 / —'}${oos}`))}</button>
                       ${study.period ? `<small class="muted">截至 ${esc(study.period.endDate)}</small>` : ''}` : ''}
-                    ${renderStrategyMigrationNotice(item, strategyLabel, state.offline)}
+                    ${!state.data.capabilities?.midLongMode ? renderStrategyMigrationNotice(item, strategyLabel, state.offline) : ''}
                     ${item.note ? `<div class="hint mt-4">${esc(item.note)}</div>` : ''}
                   </td>
                   <td class="num">
                     <div class="ledger-price-hero ${quote ? (quote.unverified ? 'price-ref' : pctClass(quote.pctChange)) : ''}">
-                      ${quote ? `<strong class="hero-price">${fmtPrice(quote.price)}</strong><span class="hero-pct">${fmtPct(quote.pctChange)}</span>${quote.unverified ? '<span class="price-ref-tag">参考价·待定稿</span>' : ''}` : '--'}
+                      ${quote ? `<strong class="hero-price">${fmtPrice(quote.price)}</strong><span class="hero-pct">${fmtPct(quote.pctChange)}</span>${quote.unverified ? '<span class="price-ref-tag">参考价</span>' : ''}` : '--'}
                     </div>
                     ${profitPct != null ? `<div class="ledger-pnl ${quote?.unverified ? 'price-ref' : pctClass(profitPct)}">浮盈 ${fmtPct(profitPct)}${weightInfo && item.costPrice > 0 ? ' · ' + fmtSignedYuan((quote.price - item.costPrice) * item.holdingShares) : ''}</div>` : ''}
                     ${positions ? `
@@ -140,7 +140,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                       ${item.positionStatus === 'holding' ? `
                         <div class="ledger-kv mt-4">
                           <span class="hint">${item.valuationBasisPending ? '原成本(待确认)' : '成本'} ${fmtPrice(item.costPrice)}${item.holdingShares ? ` · ${item.holdingShares}股` : ''}</span>
-                          ${weightInfo ? `<span class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · 占已核验持仓市值 ${weightInfo.weightPct}%` : ''}</span>` : ''}
+                          ${weightInfo ? `<span class="hint ${weightInfo.weightPct >= 40 ? 'weight-warn' : ''}">市值 ¥${weightInfo.marketValue.toLocaleString()}${weightInfo.weightPct != null ? ` · ${verified.valuedCount < verified.holdingCount ? '占已核验持仓市值' : '占持仓市值'} ${weightInfo.weightPct}%` : ''}</span>` : ''}
                           <span class="hint">最高 ${fmtPrice(peak)}</span>
                         </div>
                         ${renderHoldingDefense(item, sig, options)}` : ''}
@@ -150,7 +150,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                   </td>
                   <td>
                     ${sig ? `<span class="badge ${sig.action}">${esc(sig.actionLabel)}</span><div class="hint mt-4">${esc(decisionReason(sig))}</div>`
-                      : paused ? `<span class="badge warn">行情判断已暂停</span><div class="hint mt-4">${esc(paused)}</div>` : '<span class="muted">待扫描</span>'}
+                      : paused ? `<span class="badge warn">行情更新中</span><div class="hint mt-4">${esc(paused)}</div>` : '<span class="muted">待扫描</span>'}
                     ${quickAction ? `<div class="quick-fix-row"><button type="button" class="mini-btn" data-quick-fix="${esc(quickAction.type)}" data-fix-watch="${esc(item.id)}">${esc(quickAction.label)}</button></div>` : ''}
                   </td>
                   <td>
@@ -162,7 +162,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                         <summary class="small">更多 ▾</summary>
                         <div class="action-menu-pop">
                           <button class="small" data-scan-one="${esc(item.id)}" ${item.enabled ? '' : 'disabled'}>扫盘</button>
-                          <button class="small" data-bt-one="${esc(item.id)}">回测</button>
+                          ${!state.data.capabilities?.midLongMode ? `<button class="small" data-bt-one="${esc(item.id)}">回测</button>` : ''}
                           <select class="inline-select" data-quick-strategy="${esc(item.id)}" aria-label="专属实盘策略">
                             ${strategies.target.map(id => `<option value="${esc(id)}" ${curStrat === id ? 'selected' : ''}>策略：${esc(strategyLabel(id))}</option>`).join('')}
                           </select>
@@ -170,8 +170,8 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
                           ${item.positionStatus === 'holding' ? `<button class="small" data-correct-watch="${esc(item.id)}">修正账本</button>` : ''}
                           <button class="small" data-edit-watch="${esc(item.id)}">编辑</button>
                           ${item.positionStatus !== 'flat' ? `<button class="small" data-mark-flat="${esc(item.id)}">${item.positionStatus === 'sold_watch' ? '移回观察' : '清空仓位'}</button>` : ''}
-                          ${sig && settings.llm.enabled ? `<button class="small" data-review="${esc(sig.id)}">AI复核</button>` : ''}
-                          ${sig && hasPush ? `<button class="small" data-email="${esc(sig.id)}">立即推送</button>` : ''}
+                          ${!state.data.capabilities?.midLongMode && sig && settings.llm.enabled ? `<button class="small" data-review="${esc(sig.id)}">AI复核</button>` : ''}
+                          ${!state.data.capabilities?.midLongMode && sig && hasPush ? `<button class="small" data-email="${esc(sig.id)}">立即推送</button>` : ''}
                           <button class="small danger" data-del-watch="${esc(item.id)}">删除</button>
                         </div>
                       </details>
@@ -201,12 +201,12 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
         <div class="stat">
           <dt>${portfolio.valuedCount < portfolio.holdingCount ? '已估值市值' : '持仓总市值'}</dt>
           <dd>${portfolio.valuedCount ? `¥${portfolio.totalMarketValue.toLocaleString()}` : '--'}</dd>
-          <small>已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只 · 占比未计 ${verified.holdingCount - verified.valuedCount} 只${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只持仓估值待核验` : ''}${portfolio.hasUnverifiedPrice ? ' · 含待定稿参考价' : ''}</small>
+          <small>已估值 ${portfolio.valuedCount}/${portfolio.holdingCount} 只 · 占比未计 ${verified.holdingCount - verified.valuedCount} 只${portfolio.pendingBasisCount ? ` · ${portfolio.pendingBasisCount} 只待确认基准` : ''}${portfolio.hasUnverifiedPrice ? ' · 含参考价' : ''}</small>
         </div>
         <div class="stat">
           <dt>今日预估盈亏</dt>
           <dd class="${pctClass(portfolio.todayPnlYuan)}">${fmtSignedYuan(portfolio.todayPnlYuan)}</dd>
-          <small>${portfolio.todayPnlYuan == null ? '等待全部持仓的价格与前收' : portfolio.hasUnverifiedPrice ? '含待定稿参考价' : '按已核验行情计算'}</small>
+          <small>${portfolio.todayPnlYuan == null ? '等待全部持仓的价格与前收' : portfolio.hasUnverifiedPrice ? '含参考价' : '按最新行情计算'}</small>
         </div>
         <div class="stat">
           <dt>累计持仓浮盈亏</dt>
@@ -281,7 +281,7 @@ function renderLedger({ workspace, navigate, state, render, openDetail, openWatc
       btn.onclick = () => {
         const item = watchlist.find(w => w.id === btn.dataset.fixWatch);
         if (!item) return;
-        runPauseQuickAction(btn.dataset.quickFix, item, btn, { openPositionDialog, openBacktest, promptMarketVerification, runAction });
+        runPauseQuickAction(btn.dataset.quickFix, item, btn, { openPositionDialog, openBacktest, openDetail, promptMarketVerification, runAction });
       };
     });
     root.querySelectorAll('[data-quick-strategy]').forEach(sel => {

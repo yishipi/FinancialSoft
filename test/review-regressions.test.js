@@ -1700,7 +1700,7 @@ test('页面与手动推送同步校验报价时效和设置版本', async () =>
   const date = '2026-11-27';
   const now = at(date, '10:20');
   const sent = [];
-  const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: () => ({ now: () => now }),
+  const app = await startApp({ root, port: 0, autoSchedule: false, compatLegacy: true, collectorFactory: () => ({ now: () => now }),
     mailOptions: { createTransport: () => ({ sendMail: async message => { sent.push(message.subject); return { messageId: 'fixture' }; } }) } });
   try {
     const { store } = app;
@@ -1740,7 +1740,7 @@ test('状态接口独立撤下过期指数和过期广度，保留仍有效的�
   const root = await mkdtemp(join(tmpdir(), 'finsoft-market-expiry-'));
   const date = '2026-11-27';
   let now = at(date, '10:34');
-  const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: () => ({ now: () => now }) });
+  const app = await startApp({ root, port: 0, autoSchedule: false, compatLegacy: true, collectorFactory: () => ({ now: () => now }) });
   try {
     const auth = await fetch(app.origin + '/api/session', { method: 'POST',
       headers: { Origin: app.origin, 'Content-Type': 'application/json' },
@@ -1928,7 +1928,7 @@ test('成交 API 在写入前拒绝不匹配、暂停或已过期的自动报价
   const root = await mkdtemp(join(tmpdir(), 'finsoft-prefill-'));
   const date = '2026-11-27';
   let now = at(date, '10:35');
-  const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: () => ({ now: () => now }) });
+  const app = await startApp({ root, port: 0, autoSchedule: false, compatLegacy: true, collectorFactory: () => ({ now: () => now }) });
   try {
     const { store, scanner } = app;
     const item = store.saveWatchItem({ ...symbol, name: '成交登记', positionStatus: 'holding', costPrice: 10,
@@ -1974,7 +1974,7 @@ test('回测从当前收盘日和对应归档取版本，修正休市日后恢�
   let benchmarkReady = false;
   let missingBenchmarkDate = raw.at(-60).date;
   let market, store;
-  const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: (_sandbox, dataStore) => {
+  const app = await startApp({ root, port: 0, autoSchedule: false, compatLegacy: true, collectorFactory: (_sandbox, dataStore) => {
     store = dataStore;
     market = marketFor(store, () => now);
     market.fetchQuoteWithFallback = async () => ({ ...quote(prior, '15:00'), name: observedName });
@@ -2210,7 +2210,7 @@ test('回测采集期间休市日或已发布行情改变时拒绝交付旧结�
   const raw = weekdays(161).map(date => closedBar(date));
   const now = at(raw.at(-1).date, '16:00');
   let gate;
-  const app = await startApp({ root, port: 0, autoSchedule: false, collectorFactory: (_, store) => ({
+  const app = await startApp({ root, port: 0, autoSchedule: false, compatLegacy: true, collectorFactory: (_, store) => ({
     now: () => now,
     async collectBacktestHistory() {
       if (!store.readMarketHistory(symbol.tencentCode)) {

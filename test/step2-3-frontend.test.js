@@ -81,6 +81,7 @@ test('Step 2–3 Chrome E2E：选股多源/PT下钻/分通道诊断、365天保�
     port: 0,
     autoSchedule: false,
     autoDailyReview: false,
+    compatLegacy: true,
     collectorFactory: () => ({ now: () => now }),
     intradayFetch: async url => {
       if (url.includes('trends2')) return Response.json(buildTrends(freshDay, 240));
@@ -265,7 +266,7 @@ test('Step 2–3 Chrome E2E：选股多源/PT下钻/分通道诊断、365天保�
   await page.locator('#screen-form button.primary').click();
   await page.getByText('已双源核验', { exact: true }).waitFor();
   await page.getByText('仅供参考 · 未完成双源核验（不计布林共振）', { exact: true }).waitFor();
-  assert.match(await page.locator('#screen-results').innerText(), /前8强势行业/);
+  assert.match(await page.locator('#screen-results').innerText(), /前\s*8\s*强势行业/);
   assert.match(await page.locator('#screen-results').innerText(), /候选阶段超过 6\.5 秒预算/);
   const refRow = page.locator('#screen-results tr', { hasText: '中际旭创' });
   assert.equal(await refRow.getByText(/双源核验|BUY1/).count(), 0, '参考区严禁标注双源或布林共振');
@@ -345,7 +346,7 @@ test('Step 2–3 Chrome E2E：选股多源/PT下钻/分通道诊断、365天保�
   await page.locator('#notice.error').getByText(/分钟归档预览不可用/).waitFor();
 
   // ===== Step 3 图表抽屉：单标归档覆盖展示 + 410 超期分钟自动读取独立保留的观察记录 =====
-  await page.locator('nav [data-view="watchlist"]').click();
+  await page.locator('nav [data-view="positions"]').click();
   await page.locator(`#watch-row-${holding.id} [data-chart-watch]`).click();
   await page.locator('#editor.stock-drawer').waitFor({ state: 'visible' });
   await page.waitForFunction(() => /本标本地 1m 已归档/.test(document.querySelector('[data-market-coverage]')?.textContent || ''));

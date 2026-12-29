@@ -230,7 +230,7 @@ function updateConnectionText(data) {
   }
   if (archivePulse) {
     const ret = data.intradayRetention;
-    const intelDays = data.capabilities?.marketIntel && state.intelData?.sectorTrends?.coverageDays > 0
+    const intelDays = !data.capabilities?.midLongMode && data.capabilities?.marketIntel && state.intelData?.sectorTrends?.coverageDays > 0
       ? state.intelData.sectorTrends.coverageDays : 0;
     if (ret && data.capabilities?.intradayRetentionDays) {
       archivePulse.hidden = false;
@@ -323,10 +323,16 @@ function updateNavBadges(data) {
   }
   const options = { scanner: data.scanner ?? {} };
   const items = data.watchlist ?? [];
-  for (const view of ['positions', 'watchlist']) {
-    const issues = items.filter(item => (item.positionStatus === 'flat') === (view === 'watchlist') &&
-      hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
-    setBadge(view, issues || '', 'warn');
+  const hasWatchlistNav = Boolean(document.querySelector('[data-nav-badge="watchlist"]'));
+  if (hasWatchlistNav) {
+    for (const view of ['positions', 'watchlist']) {
+      const issues = items.filter(item => (item.positionStatus === 'flat') === (view === 'watchlist') &&
+        hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
+      setBadge(view, issues || '', 'warn');
+    }
+  } else {
+    const totalIssues = items.filter(item => hasWatchIssue(item, data.latestSignals?.[item.secid], options)).length;
+    setBadge('positions', totalIssues || '', 'warn');
   }
 
   const today = data.scanner?.session?.time?.dateStr ?? data.dailyReview?.today;
@@ -539,6 +545,8 @@ async function refresh(silent = false, healthOnly = false, savedSettings = null,
     state.checkScreenerContext?.(data);
     if (state.view === 'sandboxes' && data.dataEngine !== 'legacy') state.view = 'settings';
     document.querySelector('nav [data-view="screener"]').hidden = data.marketGateway?.mode === 'native';
+    const backtestNav = document.querySelector('nav [data-view="backtest"]');
+    if (backtestNav) backtestNav.hidden = Boolean(data.capabilities?.midLongMode);
     if (data.marketGateway?.mode === 'native' && state.view === 'screener') state.view = 'dashboard';
     state.lastSyncedAt = new Date().toISOString();
     state.offline = false;
@@ -755,7 +763,7 @@ function render({ refreshSettings = false } = {}) {
   if (state.refreshingView) {
     renderedView = null;
     workspace.setAttribute('aria-busy', 'true');
-    workspace.innerHTML = `<div class="section section-body loading-panel"><p class="muted">正在核验最新行情…</p>
+    workspace.innerHTML = `<div class="section section-body loading-panel"><p class="muted">正在加载最新行情…</p>
       <div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div>`;
     return;
   }
@@ -871,6 +879,7 @@ function strategyLabel(id) {
 
 // 二级入口仍经过 navigate，以保留草稿、离开确认和时效复验。
 const viewGroups = {
+  positions: { positions: '我的持仓', watchlist: '全部自选' },
   backtest: { backtest: '单标回测', matrix: '批量矩阵', rotation: 'ETF 轮动回测', signals: '信号与胜率' },
   settings: { settings: '系统与通知', sandboxes: '行情通道与沙盒' }
 };
@@ -885,7 +894,7 @@ function renderSubnavigation() {
   const tabs = document.createElement('div');
   tabs.className = 'seg-group workspace-tabs';
   tabs.setAttribute('role', 'group');
-  tabs.setAttribute('aria-label', group === 'settings' ? '系统设置' : '策略回测');
+  tabs.setAttribute('aria-label', group === 'settings' ? '系统设置' : group === 'positions' ? '持仓与自选' : '策略回测');
   for (const [view, label] of Object.entries(viewGroups[group])) {
     const button = document.createElement('button');
     button.type = 'button';
@@ -990,9 +999,9 @@ editorForm.onsubmit = async event => {
   }
 };
 
-/** 前台每 8 秒同步，切后台停止计时并取消轮询请求。 */
+/** 前台每 60 秒同步，切后台停止计时并取消轮询请求。 */
 function startStatePolling() {
-  const intervalMs = 8000;
+  const intervalMs = 60_000;
   const resumeThrottleMs = 1000;
   let timer;
   let resumeTimer;

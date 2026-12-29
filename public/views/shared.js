@@ -117,8 +117,8 @@ function buyContext(item, sig) {
 
 /** 一只标的只分配一次优先级。待办与折叠快照共用同一份时效、估值和仓位判断。 */
 export function buildDashboardTodos(watchlist, latestSignals, { scanner = {}, offline = false,
-  marketPause = scanner.marketDataError || scanner.marketDecisionError } = {}) {
-  const options = { scanner, offline, marketPause };
+  marketPause = scanner.marketDataError || scanner.marketDecisionError, midLong = false } = {}) {
+  const options = { scanner, offline, marketPause, midLong };
   const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
   const rows = [];
   const seen = new Set();
@@ -399,7 +399,7 @@ export function summarizePortfolio(watchlist = [], resolveQuote = () => null) {
 }
 
 /** 根据真实暂停/异常根因映射精准快捷处理动作（不放无效万能按钮）。 */
-export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offline } = {}) {
+export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offline, midLong = false } = {}) {
   if (!item?.enabled || offline || pausedReason === OFFLINE_QUOTE_REASON) return null;
   const reason = String(pausedReason || '');
   if (item.positionStatus === 'holding' && (item.stopStage === 'needs_review' || item.peakNeedsReview || item.valuationBasisPending)) {
@@ -417,17 +417,18 @@ export function resolvePauseQuickAction(item, pausedReason = '', { scanner, offl
     return { type: 'rescan', label: '重新核验' };
   }
   if (/无法核验成交量|参考前收|断点|口径/.test(reason)) {
-    return { type: 'inspect', label: '查看回测诊断' };
+    return midLong ? { type: 'detail_chart', label: '查看行情详情' } : { type: 'inspect', label: '查看回测诊断' };
   }
   return null;
 }
 
 /** 看板和自选页共用同一套暂停处理入口。 */
-export function runPauseQuickAction(type, item, button, { openPositionDialog, openBacktest, promptMarketVerification, runAction }) {
+export function runPauseQuickAction(type, item, button, { openPositionDialog, openBacktest, openDetail, promptMarketVerification, runAction }) {
   if (type === 'confirm_basis') return openPositionDialog(item, 'holding', null, { focusBasis: true });
   if (type === 'verify') return promptMarketVerification();
   if (type === 'scan_market') return runAction('scanNow', {}, '全量扫盘完成', { button, busyText: '扫盘中…' });
   if (type === 'rescan') return runAction('scanTarget', { id: item.id }, '单标重新核验完成', { button, busyText: '核验中…' });
+  if (type === 'detail_chart') return openDetail?.(item, null, true);
   if (type === 'inspect') return openBacktest(item, { autoRun: false });
 }
 

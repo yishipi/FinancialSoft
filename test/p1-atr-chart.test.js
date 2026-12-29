@@ -688,6 +688,7 @@ test('M1-6: HTTP 端到端验证 config.json 免五费用持久化 + 仅变更�
     root: dir,
     port: 0,
     autoSchedule: false,
+    compatLegacy: true,
     collectorFactory: (_sandbox, store) => {
       const seedHist = (code, kind, raw, priceRevision = 1) => {
         store.publishMarketHistory({ secid: code === 'sh000001' ? '1.000001' : code === 'sh000300' ? '1.000300' : code === 'sh000852' ? '1.000852' : '1.600519', tencentCode: code }, finalizedTestHistory({

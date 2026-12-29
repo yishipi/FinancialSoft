@@ -1927,6 +1927,15 @@ export class FinancialStore {
     return this.db.prepare('SELECT * FROM email_logs ORDER BY sentAt DESC, rowid DESC LIMIT ?').all(limit);
   }
 
+  /** 按类型、事件键与通道查全表真实成功回执（不受 recentEmailLogs 50 条截断限制）。 */
+  hasDeliveredEmailLog({ kind, targetKey, channel }) {
+    if (!kind || !targetKey || !channel) return false;
+    const row = this.db.prepare(
+      "SELECT 1 FROM email_logs WHERE kind = ? AND targetKey = ? AND channel = ? AND status = 'sent' LIMIT 1"
+    ).get(kind, targetKey, channel);
+    return Boolean(row);
+  }
+
   listPlans() {
     return this.db.prepare('SELECT * FROM plans ORDER BY id').all();
   }

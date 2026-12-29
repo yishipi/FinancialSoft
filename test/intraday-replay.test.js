@@ -453,7 +453,7 @@ test('除权回放 · 缺开盘参考与分配证据均跳过，T+30 再派现�
 
 async function server(t, time = now) {
   const root = await mkdtemp(join(tmpdir(),'finsoft-replay-'));
-  const launch = () => startApp({ root, port:0, autoSchedule:false, autoDailyReview:false,
+  const launch = () => startApp({ root, port:0, autoSchedule:false, autoDailyReview:false, compatLegacy: true,
     collectorFactory: () => ({ now: () => time }), intradayFetch: async () => new Response('',{status:502}) });
   let app = await launch();
   t.after(async () => { await app.close(); await rm(root,{recursive:true,force:true}); });

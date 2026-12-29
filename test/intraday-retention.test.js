@@ -24,7 +24,7 @@ async function setup(t) {
   const get = path => fetch(app.origin + path, { headers });
   const launch = async () => {
     await app?.close();
-    app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false,
+    app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true,
       collectorFactory: () => ({ now: () => clock, marketMode: 'simple',
         collectMarketOverview: async () => { throw new Error('offline fixture'); } }) });
     headers = { Origin: app.origin, 'Content-Type': 'application/json' };

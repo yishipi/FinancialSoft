@@ -120,14 +120,19 @@ export class MailService {
 
   /** 独立提醒与推送共用同一正文，不套用波段建议模板。 */
   async sendIntradayAlert(targetKey, subject, body) {
+    return this.sendPlainAlert({ kind: 'intraday', targetKey, subject, body });
+  }
+
+  /** 发送纯文本提醒并按明确 kind（如 holding_risk / holding_notice / intraday）记录审计日志。 */
+  async sendPlainAlert({ kind, targetKey, subject, body }) {
     const { smtp } = this.store.settings();
     try {
       const transport = this.buildTransport(smtp);
       await transport.sendMail({ from: smtp.from || smtp.user, to: smtp.to, subject, text: body });
-      this.store.logEmail({ kind: 'intraday', targetKey, recipient: smtp.to, subject, status: 'sent' });
+      this.store.logEmail({ kind, targetKey, recipient: smtp.to, subject, status: 'sent' });
       return { sent: true, subject };
     } catch (error) {
-      return { sent: false, error: this.#logFailure(smtp, { kind: 'intraday', targetKey, subject }, error) };
+      return { sent: false, error: this.#logFailure(smtp, { kind, targetKey, subject }, error) };
     }
   }
 

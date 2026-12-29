@@ -1,4 +1,5 @@
 import { IntradayLegs } from './intradayLegs.js';
+import { HoldingAlertService } from './holdingAlerts.js';
 import { evaluateIntradayT0Status, intradayEvidence } from './intradayT0.js';
 import { randomUUID } from 'node:crypto';
 import { analyzeMarket, analyzeTarget, targetDataPauseReason } from './analyzer.js';
@@ -45,6 +46,7 @@ export class MarketScanner {
 
   /** 按连续命中预占一次日预算，部分成功只允许原事件的失败渠道补发。 */
   async notifyIntraday(signal, { suppressPerSignalAlert = false, wave, observedEvent } = {}) {
+    if (this.midLongAlerts) return false;
     const aligned = observedEvent?.action === 't_sell' ? ['sell','strong_sell'] : ['buy','strong_buy'];
     if (wave?.delivered.length && observedEvent && aligned.includes(signal?.action)) {
       this.#archive(db => db.markDelivery(observedEvent.archiveId, true));
@@ -219,12 +221,14 @@ export class MarketScanner {
   #stopping = false;
   #modeSwitching = false;
 
-  constructor(store, sandboxRuntime, collector, notifier, { llmReviewer = reviewSignalWithLLM } = {}) {
+  constructor(store, sandboxRuntime, collector, notifier, { llmReviewer = reviewSignalWithLLM, midLongAlerts = false } = {}) {
     this.store = store;
     this.sandboxRuntime = sandboxRuntime;
     this.collector = collector;
     this.notifier = notifier;
     this.llmReviewer = llmReviewer;
+    this.midLongAlerts = Boolean(midLongAlerts);
+    this.holdingAlerts = new HoldingAlertService(store, notifier, { now: () => this.collector.now?.() ?? Date.now() });
     this.timer = null;
     this.scanning = false;
     this.currentRun = null;
@@ -422,11 +426,13 @@ export class MarketScanner {
       const settings = this.store.settings();
       const session = getMarketSession(now, this.effectiveHolidays(settings, now));
 
-      // 1. 先检查 Cron 汇总任务（即使在收盘后 15:10 也要正常触发）
-      const duePlan = this.store.duePlans(now)[0];
-      if (duePlan) {
-        await this.runCronPlan(duePlan, now);
-        return;
+      // 1. 先检查 Cron 汇总任务（中长周期模式下切断旧盘面/轮动自动汇总，保留旧计划行供回退）
+      if (!this.midLongAlerts) {
+        const duePlan = this.store.duePlans(now)[0];
+        if (duePlan) {
+          await this.runCronPlan(duePlan, now);
+          return;
+        }
       }
 
       // 2. 非交易时段自动休眠沙盒释放 Chrome 内存（绝不关闭正在执行回测/雷达/单标扫描的活跃沙盒）
@@ -458,7 +464,8 @@ export class MarketScanner {
           this.consecutiveFailures++;
           const backoffMs = Math.min(300_000, baseMs * (2 ** Math.min(this.consecutiveFailures, 4)));
           this.nextScanAt = Date.now() + backoffMs;
-          this.lastError = `定时扫盘失败（${Math.round(backoffMs / 1000)}秒后重试）：${error?.message || error}`;
+          const noticePart = this.lastError?.split('；').find(part => part.startsWith('持仓公告:'));
+          this.lastError = `定时扫盘失败（${Math.round(backoffMs / 1000)}秒后重试）：${error?.message || error}${noticePart ? `；${noticePart}` : ''}`;
         }
       }
     } catch (error) {
@@ -645,6 +652,18 @@ export class MarketScanner {
       forceHistory, suppressPerSignalAlert, independentOnly: Boolean(marketFailure && !results.market),
       deferArchiveRetry: trigger === 'scheduled'
     });
+    if (this.midLongAlerts && !suppressPerSignalAlert && typeof this.collector.collectAnnouncements === 'function') {
+      const noticeRes = await this.holdingAlerts.checkHoldingAnnouncements(
+        item => this.collector.collectAnnouncements(item),
+        { settings, now: this.collector.now?.() ?? Date.now() }
+      );
+      results.alertsSent += noticeRes.delivered;
+      if (noticeRes.errors.length) {
+        const sample = noticeRes.errors.slice(0, 2).map(e => `${e.target}: ${e.error}`).join('；');
+        const suffix = noticeRes.errors.length > 2 ? ` 等 ${noticeRes.errors.length} 只` : '';
+        results.errors.push({ target: '持仓公告', error: `公告采集异常（${sample}${suffix}）` });
+      }
+    }
     if (staleMarketDate) await this.#checkSuspectedHoliday(staleMarketDate, results, settings);
     this.lastScanAt = new Date().toISOString();
     this.lastError = results.errors.map(({ target, error }) => `${target}: ${error}`).join('；');
@@ -760,7 +779,10 @@ export class MarketScanner {
   /** 大盘采集整体失败时只执行能独立工作的持仓风控，自动扫盘的远端重试由行情层控制。 */
   async #scanTargets(results, settings, { forceHistory, suppressPerSignalAlert, independentOnly, deferArchiveRetry }) {
     const activeTargets = this.store.listWatchlist().filter(w => w.enabled && isSupportedTradingCode(w) &&
-      (!independentOnly || (w.positionStatus === 'holding' && w.preferredStrategy === 'atr_vol_trend')));
+      (!independentOnly || (w.positionStatus === 'holding' && (
+        w.preferredStrategy === 'atr_vol_trend' ||
+        (this.midLongAlerts && (w.stopLossPrice > 0 || w.targetSellPrice > 0))
+      ))));
     if (!activeTargets.length) return 0;
     let usableTargets = 0;
     const batchStartedAt = performance.timeOrigin + performance.now();
@@ -1022,9 +1044,28 @@ export class MarketScanner {
     if (!quoteUnverified) this.#archive(db => db.observeOpen(current.tencentCode, this.store.activeSourceDomain, quote, recordedAt));
     if (decisionPause) {
       this.invalidateIntradayNotifications(current.id);
+      let riskSent = false;
+      // 大盘/风格暂停或仅存在吊灯长窗争议时，只要个股具备有效报价、无除权待核与最近定稿日线，手设止损/目标卖价与吊灯定稿安全侧复位仍独立评估。
+      const holdingAlertReady = !quoteUnverified && !quoteTradePending && !positionQuotePending &&
+        !bundle.dailyKlineError && !bundle.marketHistoryInvalidated && bundle.dailyKlineAligned !== false &&
+        !bundle.valuationPauseReason && !watchItem.pendingValuationRebaseDate && !tradeConflictDate;
+      if (this.midLongAlerts && holdingAlertReady && current.positionStatus === 'holding') {
+        const riskRes = await this.holdingAlerts.evaluateAndDispatchPriceAlerts({
+          item: watchItem, quote, signal: saved ?? signal, bundle: { ...checkedBundle, tradeConflictDate }, settings, holidays,
+          now: recordedAt, suppress: suppressPerSignalAlert
+        });
+        riskSent = riskRes.delivered.length > 0;
+      }
       const recorded = saved?.levels?.scanSession === this.#scanSession && saved.levels.scanStartedAt === bundle.scanStartedAt;
       return { signal: pausedTargetSignal(recorded ? saved : signal, decisionPause, bundle.verificationRequired),
-        sent: false, pausedReason: decisionPause };
+        sent: riskSent, pausedReason: decisionPause };
+    }
+    if (this.midLongAlerts) {
+      const riskRes = await this.holdingAlerts.evaluateAndDispatchPriceAlerts({
+        item: watchItem, quote, signal: saved, bundle: { ...checkedBundle, tradeConflictDate }, settings, holidays,
+        now: recordedAt, suppress: suppressPerSignalAlert
+      });
+      return { signal: this.store.getSignal(saved.id) ?? saved, sent: riskRes.delivered.length > 0, pausedReason: '' };
     }
     const observedEvent = saved && current.positionStatus === 'holding'
       ? this.#observeIntraday(current, saved, this.collector.now?.() ?? Date.now()) : null;
@@ -1093,6 +1134,7 @@ export class MarketScanner {
 
   /** 同一标的按到达顺序观察信号并提交推送结果。 */
   async #queueAlert(signal, marketSignal, { suppressPerSignalAlert = false, channels } = {}) {
+    if (this.midLongAlerts) return NO_ALERT_DELIVERY;
     const key = signal.targetKey;
     const previous = this.#alertRuns.get(key);
     const execute = () => {

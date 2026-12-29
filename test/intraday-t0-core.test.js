@@ -114,7 +114,7 @@ import { decisionSettingsKey } from '../src/signalActions.js';
 
 async function setup(t, now = () => at('10:00')) {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-core-'));
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, collectorFactory: () => ({ now }) });
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true, collectorFactory: () => ({ now }) });
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const headers = { Origin: app.origin, 'Content-Type': 'application/json' };
   const post = (path, body) => fetch(app.origin + path, { headers, method: 'POST', body: JSON.stringify(body) });

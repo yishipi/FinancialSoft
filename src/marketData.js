@@ -982,6 +982,11 @@ export class SandboxMarketCollector {
     });
   }
 
+  /** 独立拉取单只股票近期公告（复用同花顺优先、东财回退与 30 分钟缓存，不依赖报价或大盘状态）。 */
+  async collectAnnouncements(symbol, ttlMs = 30 * 60_000) {
+    return this.fetchAnnouncementsCached(null, symbol.code, ttlMs, symbol.tencentCode);
+  }
+
   /** 缓存仅保留已核验证券身份和日期的公告，网关与直连共用完整证券键。 */
   async fetchAnnouncementsCached(context, code, ttlMs, tencentCode = '') {
     const symbol = normalizeSymbol(tencentCode || code);
@@ -1052,14 +1057,19 @@ export class SandboxMarketCollector {
   }
 }
 
-/** 空列表表示没有公告，带标题的公告必须提供有效日期。 */
+/** 空列表表示没有公告，带标题的公告必须提供有效日期，以不可枚举属性保留可选稳定 ID/URL 供去重。 */
 function checkedAnnouncements(items, dateField) {
   return items.flatMap(item => {
     const title = String(item?.title ?? '').trim();
     if (!title) return [];
     const date = String(item[dateField] ?? '').slice(0, 10);
     if (!isBarDate(date)) throw new AppError('公告日期缺失或无效', { status: 502, code: 'data_unavailable' });
-    return [{ title, date }];
+    const row = { title, date };
+    const id = String(item?.art_code ?? item?.id ?? item?.notice_id ?? '').trim();
+    const url = String(item?.url ?? '').trim();
+    if (id) Object.defineProperty(row, 'id', { value: id, enumerable: false });
+    if (url) Object.defineProperty(row, 'url', { value: url, enumerable: false });
+    return [row];
   });
 }
 

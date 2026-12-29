@@ -60,7 +60,7 @@ async function fixture(t, missingVolume = false) {
     benchmarkVersion: marketHistoryVersion(history(market)),
     styleBenchmark: { available: true, effectiveCode: style.tencentCode, version: marketHistoryVersion(history(style)) },
     historyEvidence: { marketDailyBars: reference, styleMarketDailyBars: reference } };
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false,
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true,
     collectorFactory: () => ({ now: () => Date.parse('2026-12-18T10:00:00+08:00'), collectBacktestHistory: async () => hist }) });
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const item = app.store.saveWatchItem(stock);

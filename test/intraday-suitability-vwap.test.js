@@ -212,7 +212,7 @@ test('T1.6 原价起点前移即重算，暖态零额外读库，失去证明停
 
 async function fixture(t, clock = now) {
   const root = await mkdtemp(join(tmpdir(),'finsoft-suit-'));
-  const app = await startApp({ root, port:0,autoSchedule:false,autoDailyReview:false,collectorFactory:()=>({now:()=>clock}),
+  const app = await startApp({ root, port:0,autoSchedule:false,autoDailyReview:false,compatLegacy:true,collectorFactory:()=>({now:()=>clock}),
     intradayFetch: async()=>new Response('',{status:502}) });
   t.after(async()=>{await app.close(); await rm(root,{recursive:true,force:true});});
   const headers = {Origin:app.origin,'Content-Type':'application/json'};

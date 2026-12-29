@@ -479,7 +479,7 @@ test('停机取消归档中的上游请求，等待在途调度后关库', async
 test('临时目录应用关闭回收派生库和 WAL，主库不新增分钟表',async () => {
   const root = await mkdtemp(join(tmpdir(),'finsoft-minute-'));
   try {
-    const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false });
+    const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true });
     try {
       assert.equal(app.scanner.enabled,false);
       assert.ok((await readdir(root)).includes('finsoft-intraday.sqlite'));

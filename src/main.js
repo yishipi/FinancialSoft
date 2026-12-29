@@ -4,7 +4,7 @@ import { ScreenerService } from './screener.js';
 import { MarketIntelService, intelWindow, intelUnavailable } from './marketIntelService.js';
 import { AiInsights } from './aiInsights.js';
 import { IntradayArchive } from './intradayArchive.js';
-import { intradayChart } from './intradayChart.js';
+import { intradayChart, ReadOnlyChartService, readOnlyChart } from './intradayChart.js';
 import { intradayReplayQuery } from './intradayReplayService.js';
 import { evaluateT0Suitability, T0SuitabilityHistoryCache } from './intradaySuitability.js';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -86,6 +86,7 @@ export async function startApp({
   collectorFactory, screenerFetch, intradayFetch,
   dataEngine,
   marketMode,
+  compatLegacy,
   gatewayOptions,
   mailOptions,
   notifyOptions,
@@ -106,6 +107,7 @@ export async function startApp({
       collectorFactory, screenerFetch, intradayFetch,
       dataEngine,
       marketMode,
+      compatLegacy,
       gatewayOptions,
       mailOptions,
       notifyOptions,
@@ -143,17 +145,26 @@ async function startLocalServer(directory, options) {
   }
 }
 
-async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, screenerFetch, intradayFetch, dataEngine, marketMode, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
+async function initializeLocalServer(directory, { port, autoSchedule, autoDailyReview, sandboxOptions, collectorFactory, screenerFetch, intradayFetch, dataEngine, marketMode, compatLegacy: compatLegacyOpt, gatewayOptions, mailOptions, notifyOptions, llmReviewer, dailyReviewOptions, releaseLock }, runtime) {
   const store = runtime.store = new FinancialStore(join(directory, 'finsoft.sqlite'));
   const savedSettings = store.settings({ strict: false });
   const envEngineRaw = process.env.FINSOFT_DATA_ENGINE?.trim().toLowerCase() || '';
   const envEngine = DATA_ENGINES.includes(envEngineRaw) ? envEngineRaw : '';
-  const effectiveEngine = dataEngine == null ? (envEngine || savedSettings.dataEngine) : readDataEngine(dataEngine);
+  const envCompat = process.env.FINSOFT_COMPAT_LEGACY === '1';
+  const normalizedDataEngine = dataEngine != null ? readDataEngine(dataEngine) : '';
+  const explicitLegacy = normalizedDataEngine === 'legacy' || envEngine === 'legacy' || envCompat
+    || marketMode != null || Boolean(sandboxOptions) || Boolean(gatewayOptions);
+  if (compatLegacyOpt === false && (normalizedDataEngine === 'legacy' || marketMode != null || sandboxOptions || gatewayOptions)) {
+    throw new AppError('中长周期默认模式（compatLegacy: false）不可同时指定传统引擎、沙盒或网关参数', { code: 'invalid_request' });
+  }
+  const compatLegacy = Boolean(compatLegacyOpt ?? explicitLegacy);
+  const effectiveEngine = normalizedDataEngine
+    || (compatLegacy ? (envEngine || savedSettings.dataEngine || 'legacy') : 'simple');
   const simple = effectiveEngine === 'simple';
   const dataEngineStatus = configuredDataEngine => ({
     dataEngine: effectiveEngine,
-    configuredDataEngine,
-    nextDataEngine: envEngine || configuredDataEngine,
+    configuredDataEngine: compatLegacy ? configuredDataEngine : 'simple',
+    nextDataEngine: compatLegacy ? (envEngine || configuredDataEngine) : 'simple',
     dataEngineEnvOverride: Boolean(envEngine)
   });
   const envModeRaw = process.env.FINSOFT_MARKET_MODE?.trim() || '';
@@ -162,6 +173,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const rawMode = String(marketMode ?? (envModeRaw || persistedMode) ?? 'sandbox').trim().toLowerCase();
   const effectiveMode = ALLOWED_MARKET_MODES.includes(rawMode) ? rawMode : 'sandbox';
   runtime.marketMode = simple ? 'simple' : effectiveMode;
+  runtime.compatLegacy = compatLegacy;
   store.syncDataEngine(effectiveEngine, effectiveMode);
 
   const usesGateway = mode => mode === 'hybrid' || mode === 'gateway';
@@ -202,7 +214,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     : new SandboxMarketCollector(sandbox, store, collectorOptions);
   const mail = new MailService(store, mailOptions);
   const notifier = new NotificationService(store, mail, notifyOptions);
-  const scanner = runtime.scanner = new MarketScanner(store, sandbox, collector, notifier, llmReviewer ? { llmReviewer } : {});
+  const scanner = runtime.scanner = new MarketScanner(store, sandbox, collector, notifier, {
+    ...(llmReviewer ? { llmReviewer } : {}),
+    midLongAlerts: !compatLegacy
+  });
   let onSchedulingChanged;
   const setScheduling = enabled => {
     if (enabled) scanner.start();
@@ -325,22 +340,31 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
     }
   };
 
-  try {
-    runtime.intraday = new IntradayArchive(join(directory, 'finsoft-intraday.sqlite'), store, {
-      now: () => collector.now?.() ?? Date.now(), fetchImpl: intradayFetch,
-      holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now),
-      busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
+  if (compatLegacy) {
+    try {
+      runtime.intraday = new IntradayArchive(join(directory, 'finsoft-intraday.sqlite'), store, {
+        now: () => collector.now?.() ?? Date.now(), fetchImpl: intradayFetch,
+        holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now),
+        busy: () => scanner.isBusy() || dailyReview.running || runtime.modeChange || runtime.closing
+      });
+      scanner.intradayStore = runtime.intraday.minutes;
+      runtime.intraday.startMaintenance();
+    } catch (error) {
+      console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
+    }
+  } else {
+    runtime.intraday = null;
+    runtime.chartService = new ReadOnlyChartService(store, {
+      now: () => collector.now?.() ?? Date.now(),
+      fetchImpl: intradayFetch,
+      holidays: now => scanner.effectiveHolidays(store.settings({ strict: true }), now)
     });
-    scanner.intradayStore = runtime.intraday.minutes;
-    runtime.intraday.startMaintenance();
-  } catch (error) {
-    console.warn('分钟归档不可用，主扫描继续运行', error.code ?? 'sqlite_error');
   }
-  const suitability = runtime.suitability = new T0SuitabilityHistoryCache();
-  const studies = runtime.studies = new AutoBacktest(store, {
+  const suitability = runtime.suitability = compatLegacy ? new T0SuitabilityHistoryCache() : null;
+  const studies = runtime.studies = compatLegacy ? new AutoBacktest(store, {
     now: () => collector.now?.() ?? Date.now(),
     busy: () => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || runtime.modeChange || collector.history?.pending?.size
-  });
+  }) : null;
   const screener = new ScreenerService({
     getSettings: () => store.settings({ strict: true }),
     getBenchmarkHistory: () => store.readMarketHistory('sh000001'),
@@ -363,6 +387,7 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
   const api = createApiRoutes({
     insights:runtime.insights,
     intraday: runtime.intraday,
+    compatLegacy,
     store, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling,
     getGatewayManager: () => runtime.gatewayManager,
     gatewayStatus, setMarketMode, withMarketOp,
@@ -446,12 +471,14 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         return sendJson(response, 200, intradayReplayQuery(runtime.intraday, params, urlPath.endsWith('/stats')));
       }
       if (request.method === 'GET' && urlPath === '/api/intraday/chart') {
-        if (!runtime.intraday) throw new AppError('分钟归档不可用', { status: 503 });
+        if (!runtime.intraday && !runtime.chartService) throw new AppError('图表服务不可用', { status: 503 });
         assertMarketAvailable();
         const cancel = new AbortController();
         response.once('close', () => cancel.abort());
         const params = Object.fromEntries(new URL(request.url, origin).searchParams);
-        const chart = await intradayChart(runtime.intraday, params, cancel.signal);
+        const chart = runtime.intraday
+          ? await intradayChart(runtime.intraday, params, cancel.signal)
+          : await readOnlyChart(runtime.chartService, params, cancel.signal);
         return sendJson(response, 200, chart);
       }
       const uptrend = request.method === 'POST' && urlPath === '/api/screener/uptrend';
@@ -511,16 +538,23 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           marketIntel:runtime.intel?.status() ?? { ready:false,hithinkConfigured:false,capturing:false,lastError:'intel_unavailable' },
           aiInsights:runtime.insights?.status() ?? { configured:false,ready:false,running:0,reason:'intel_unavailable' },
           intradayRetention: runtime.intraday?.retentionStatus(settings) ?? null,
-          ...studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')),
-          capabilities: { intradayCharts: Boolean(runtime.intraday), intradayReplay: Boolean(runtime.intraday),
-            intradayT0Suitability: true,
+          ...(studies ? studies.snapshot(watchlist, now, params.get('health') === '1', params.get('studyId')) : { studyStatus: null, studies: {} }),
+          capabilities: {
+            intradayCharts: Boolean(runtime.intraday || runtime.chartService),
+            intradayChartReadOnly: !runtime.intraday && Boolean(runtime.chartService),
+            intradayReplay: Boolean(runtime.intraday),
+            intradayT0Suitability: compatLegacy,
             intradayReplayVwap: Boolean(runtime.intraday),
             marketIntel:true, marketNewsRefresh:true,
             aiMarketBrief:true, aiNoticeAudit:true, aiScreenerComment:true, reviewResearchSummary:true,
             intradayRetentionDays: Boolean(runtime.intraday),
             screenerContextVersion: true, screenerTencentMembers: true, screenerChannelStats: true,
-            positionTrades: true, effectiveDefense: true, intradayT0: true, coreIntradayT0: true, autoBacktest: true,
-            backtestOosBreakdown: true, scorecardAttribution: true },
+            positionTrades: true, effectiveDefense: true,
+            intradayT0: compatLegacy, coreIntradayT0: compatLegacy,
+            autoBacktest: Boolean(studies),
+            midLongMode: !compatLegacy,
+            backtestOosBreakdown: true, scorecardAttribution: true
+          },
           screenerContextVersion: screener.contextVersion(),
           serverDate: getShanghaiTime(now).dateStr
         };
@@ -536,15 +570,17 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           const signal = displaySignals[item.secid];
           const targetPause = status.targetDataErrors?.[item.secid];
           const marketPause = status.marketDataError || status.marketDecisionError;
-          item.t0Suitability = evaluateT0Suitability({ symbol: item, watchItem: item, settings, now, holidays, signal,
-            marketPaused: marketPause, targetPaused: targetPause,
-            historicalStats: item.enabled ? suitability.get(store, item, now, holidays) : null });
-          const context = { watchItem: item, signal, settings, now, holidays, marketPause, targetPause, marketSignal: currentMarketSignal };
-          const observation = evaluateIntradayT0Status(context);
-          if (item.positionStatus === 'holding') item.intradayT0 = observation;
-          item.intradayT0Leg = scanner.intradayLegs.status(context, today);
+          if (compatLegacy) {
+            item.t0Suitability = evaluateT0Suitability({ symbol: item, watchItem: item, settings, now, holidays, signal,
+              marketPaused: marketPause, targetPaused: targetPause,
+              historicalStats: item.enabled && suitability ? suitability.get(store, item, now, holidays) : null });
+            const context = { watchItem: item, signal, settings, now, holidays, marketPause, targetPause, marketSignal: currentMarketSignal };
+            const observation = evaluateIntradayT0Status(context);
+            if (item.positionStatus === 'holding') item.intradayT0 = observation;
+            item.intradayT0Leg = scanner.intradayLegs.status(context, today);
+            if (signal) signal.intradayT0 = observation;
+          }
           if (!signal) continue;
-          signal.intradayT0 = observation;
           if (signal.quoteCurrent && !targetPause && (!marketPause || isChandelierExitSignal(signal)) &&
               signal.levels.watchId === item.id && signal.levels.decisionRevision === item.decisionRevision) {
             item.effectiveDefense = signal.levels.effectiveDefense;
@@ -561,8 +597,8 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
           marketGateway,
           ...engine,
           currentMarketSignal,
-          intradayT0PolicySummary: { overridden: watchlist.filter(w => w.enabled && w.intradayT0?.policySource === 'target').length },
-          intradayT0Events: scanner.intradayEvents(watchlist, latestSignals, now, holidays, status),
+          intradayT0PolicySummary: compatLegacy ? { overridden: watchlist.filter(w => w.enabled && w.intradayT0?.policySource === 'target').length } : { overridden: 0 },
+          intradayT0Events: compatLegacy ? scanner.intradayEvents(watchlist, latestSignals, now, holidays, status) : [],
           marketSnapshot,
           watchlist,
           latestSignals: displaySignals,
@@ -695,7 +731,7 @@ async function retentionPreview(intraday, days) {
   throw new AppError('分钟归档预览不可用，请稍后重试', { status: 503, code: 'retention_unavailable' });
 }
 
-function createApiRoutes({ store, intraday, insights, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
+function createApiRoutes({ store, intraday, compatLegacy = false, insights, sandbox, collector, mail, notifier, scanner, dailyReview, setScheduling, getGatewayManager, gatewayStatus, setMarketMode, withMarketOp, withLegacyMarket }) {
   const backtestBindingKey = randomBytes(32);
   // 行情版本用于判断是否失效，绑定凭据另行证明该策略通过了本次回测的全区间核验。
   const backtestBindingToken = (symbol, version, runId, strategy, identity) => createHmac('sha256', backtestBindingKey)
@@ -1020,6 +1056,9 @@ function createApiRoutes({ store, intraday, insights, sandbox, collector, mail, 
     }],
     ['/api/plans/delete', input => store.deletePlan(text(input.id, '任务ID'))],
     ['/api/plans/run', async input => {
+      if (!compatLegacy) {
+        throw new AppError('当前为中长周期模式，旧盘面定时汇总任务已停用', { status: 409, code: 'legacy_feature_disabled' });
+      }
       const plan = store.plan(text(input.id, '任务ID'));
       return await scanner.runCronPlan(plan, Date.now());
     }],

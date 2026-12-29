@@ -233,6 +233,7 @@ test('P3-4: 盘后复盘 HTTP 路由与配置校验（不影响原有 API）', a
     root: dir,
     port: 0,
     autoSchedule: false,
+    compatLegacy: true,
     mailOptions: { createTransport: () => ({ sendMail: async mail => mails.push(mail) }) },
     dailyReviewOptions: {
       now: () => at(reviewDate, '15:30'),
@@ -724,7 +725,7 @@ test('定时复盘独立于盘中自动扫描，并发补推同一报告只发�
   const root = tempDir();
   const delivery = Promise.withResolvers();
   let pushes = 0;
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: true, dailyReviewOptions: {
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: true, compatLegacy: true, dailyReviewOptions: {
     reviewGenerator: async () => ({ title: '本地复盘', brief: '本地简报', markdown: '# 正文' }),
     now: () => at(reviewDate, '15:30'), notifier: { sendDailyReview() { pushes++; return delivery.promise; } }
   } });
@@ -1283,7 +1284,7 @@ test('Chrome 在同日报告重新发布后更新展开的正文，并显示部�
 }, async () => {
   const dir = tempDir();
   let versions = 0;
-  const app = await startApp({ root: dir, port: 0, autoSchedule: false, dailyReviewOptions: {
+  const app = await startApp({ root: dir, port: 0, autoSchedule: false, compatLegacy: true, dailyReviewOptions: {
     now: () => at(reviewDate, '16:00'),
     aiFetch: async (_url, init) => {
       assert.equal(init.headers.Authorization, 'Bearer draft-only');
@@ -1326,41 +1327,41 @@ test('Chrome 在同日报告重新发布后更新展开的正文，并显示部�
     assert.match((await detail.json()).review.markdown, /完整报告版本 1/);
     await page.getByRole('heading', { name: '完整报告版本 1' }).waitFor();
     await app.dailyReview.runNow({ force: true, skipScan: true, push: false });
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText('复盘标题 2', { exact: true }).waitFor();
     await page.getByRole('heading', { name: '完整报告版本 2' }).waitFor();
     await page.locator('#daily-review-date').selectOption(priorDate);
     await page.getByText('较早复盘', { exact: true }).waitFor();
-    await page.locator('nav [data-view="watchlist"]').click();
+    await page.locator('nav [data-view="positions"]').click();
     const polling = page.waitForResponse(response => new URL(response.url()).pathname === '/api/state');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     assert.equal(new URL((await polling).url()).searchParams.get('reviewDate'), priorDate);
     await page.locator('nav [data-view="dashboard"]').click();
     assert.equal(await page.getByText('较早复盘', { exact: true }).isVisible(), true);
     const archive = app.dailyReview.reviewsDir;
     renameSync(archive, `${archive}.saved`);
     writeFileSync(archive, '非目录测试夹具');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText(/无法读取盘后复盘归档/).waitFor();
     assert.equal(await page.locator('#btn-run-daily-review').isDisabled(), true);
     assert.equal(await page.locator('#btn-scan-now').isEnabled(), true);
     rmSync(archive);
     renameSync(`${archive}.saved`, archive);
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText('较早复盘', { exact: true }).waitFor();
     assert.equal(await page.locator('#btn-run-daily-review').isEnabled(), true);
     writeFileSync(join(priorDir, 'review.md'), '');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText(/复盘正文缺失或为空/).waitFor();
     assert.equal(await page.locator('#daily-review-details').count(), 0);
     assert.equal(await page.locator('#btn-run-daily-review').isEnabled(), true);
     writeFileSync(join(priorDir, 'meta.json'), '{bad json');
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText(/1 个日期的复盘归档无法读取/).waitFor();
     await page.getByText('复盘标题 2', { exact: true }).waitFor();
     assert.equal(await page.locator('#btn-run-daily-review').isEnabled(), true);
     app.store.saveSettings({ llm: { apiKey: '' } });
-    await page.clock.fastForward(8000);
+    await page.clock.fastForward(60_000);
     await page.getByText(/尚未配置 AI API/).waitFor();
     assert.equal(await page.locator('#btn-run-daily-review').count(), 0);
     await page.locator('nav [data-view="settings"]').click();

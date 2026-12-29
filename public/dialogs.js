@@ -67,7 +67,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     editorTitle.textContent = `${item.name} · ${item.code}`;
     editorError.hidden = true;
     editor.classList.add('stock-drawer');
-    editorFields.innerHTML = `${charts ? chartPanelMarkup(mode) : ''}
+    const chartReadOnly = Boolean(state.data?.capabilities?.intradayChartReadOnly || state.data?.capabilities?.midLongMode);
+    editorFields.innerHTML = `${charts ? chartPanelMarkup(mode, chartReadOnly) : ''}
       <div data-detail-body>
       <section class="detail-band" data-live></section>
       ${state.data.capabilities?.coreIntradayT0 && item.positionStatus === 'holding' ? `<fieldset class="detail-band t0-panel" data-t0-panel disabled>
@@ -101,7 +102,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         <div class="mt-6" data-notice-status></div>
         <div class="mt-6" data-notice-result aria-live="polite"></div>
       </section>` : ''}
-      ${mode === 'watch' ? `<details class="detail-band drawer-fold" data-detail-factors>
+      ${mode === 'watch' && !state.data.capabilities?.midLongMode ? `<details class="detail-band drawer-fold" data-detail-factors>
         <summary><span>短线数学因子拆解（8 项）</span><span class="hint" data-factors-badge></span></summary>
         <div class="drawer-factors-body" data-factors-body></div>
       </details>` : ''}
@@ -110,23 +111,27 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         <button type="button" data-run-study>运行完整回测与 K 线（可能联网）</button>
         <div data-study-run></div><div data-study-chart hidden><div class="kline-readout"></div><div class="kline-canvas"></div></div>
       </section>` : ''}
-      <div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div></div>`;
+      ${!state.data.capabilities?.midLongMode ? '<div class="actions mt-8"><button type="button" data-full-backtest>进入完整回测页</button></div>' : ''}</div>`;
     mountIntraday(view);
     if (showNoticeAudit) mountNoticeAudit(view);
     save.hidden = true;
     if (cancel) cancel.textContent = '关闭';
-    editorFields.querySelector('[data-full-backtest]').onclick = () => {
-      editor.close();
-      openBacktest(item, { autoRun: false });
-    };
+    const fullBtBtn = editorFields.querySelector('[data-full-backtest]');
+    if (fullBtBtn) {
+      fullBtBtn.onclick = () => {
+        editor.close();
+        openBacktest(item, { autoRun: false });
+      };
+    }
     showDialog();
     if (charts) view.market = mountMarketPanel(view, showChart || mode === 'lookup');
     if (currentStudyId() && !state.offline) {
       // 打开即用原 ID 重验，避免在两次全页轮询之间展示失效的本地成绩。
-      editorFields.querySelector('[data-live]').innerHTML = `<p class="muted">正在核验最新持仓和体检依据…</p>
+      editorFields.querySelector('[data-live]').innerHTML = `<p class="muted">正在加载最新持仓信息…</p>
         <div class="skeleton-stack" aria-hidden="true"><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>`;
-      editorFields.querySelector('[data-run-study]').disabled = true;
-      editorFields.querySelector('[data-full-backtest]').disabled = true;
+      const runStudyBtn = editorFields.querySelector('[data-run-study]');
+      if (runStudyBtn) runStudyBtn.disabled = true;
+      if (fullBtBtn) fullBtBtn.disabled = true;
       void refreshDialogHealth();
     } else updateDetail(state.offline ? null : state.data);
     const run = editorFields.querySelector('[data-run-study]');
@@ -211,6 +216,13 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
 
     function render(data) {
       clearExpired();
+      if (data.emptyState) {
+        clearChart();
+        payload = data;
+        message.textContent = data.emptyReason || '当前暂无当日分时数据';
+        find('summary').textContent = `${data.date} · 当日简单分时（只读）`;
+        return;
+      }
       const key = [timeframe, data.date, data.prevClose, data.source, data.basis].join('|');
       if (chart && mountedKey === key && timeframe !== '1d') chart.update(data);
       else {
@@ -296,7 +308,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     function canRefresh() {
       const today = (view.health ?? state.data)?.serverDate;
       return visible() && timeframe !== '1d' && (!date || date === today) &&
-        payload && !payload.finalized && (payload.date === today || waitingForToday(payload));
+        payload && !payload.emptyState && !payload.finalized && (payload.date === today || waitingForToday(payload));
     }
     function schedule() {
       const phase = refreshPhase();
@@ -389,7 +401,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
           const phase = refreshPhase();
           if (retryPhase && visible() && payload && timeframe !== '1d' &&
               (canRefresh() || (!date && ['morning', 'afternoon', 'midday_close', 'closing'].includes(phase) &&
-                payload.date !== (view.health ?? state.data)?.serverDate))) {
+                (payload.date !== (view.health ?? state.data)?.serverDate || payload.emptyState)))) {
             void load(true);
           } else {
             schedule();
@@ -425,7 +437,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
       contextKey = nextKey;
       const wantsPhaseRefresh = Boolean(payload && entered && timeframe !== '1d' &&
         (canRefresh() || (!date && ['morning', 'afternoon', 'midday_close', 'closing'].includes(phase) &&
-          payload.date !== health.serverDate)));
+          (payload.date !== health.serverDate || payload.emptyState))));
       if (!visible()) {
         stop();
         message.textContent = state.offline ? '服务离线，行情图表已暂停' : '行情已暂停，请重新核验';
@@ -796,7 +808,8 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     view.disabled = current && !current.enabled;
     view.market?.sync();
     if (view.mode === 'lookup') return;
-    editorFields.querySelector('[data-full-backtest]').disabled = view.blocked;
+    const fullBt = editorFields.querySelector('[data-full-backtest]');
+    if (fullBt) fullBt.disabled = view.blocked;
     view.updateIntraday?.();
     view.updateNoticeAudit?.(health);
     updateStudy(view, health);
@@ -1474,15 +1487,18 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
   return { currentStudyId, openDetail, closeDetail, openWatchDialog, openPositionDialog, openPlanDialog, openRetentionConfirmDialog, checkPositionPrefill, hasAutomaticPositionPrice };
 }
 
-function chartPanelMarkup(mode) {
+function chartPanelMarkup(mode, readOnly = false) {
+  const periodMap = readOnly
+    ? { timeline: '当日分时', '1d': '日 K' }
+    : { timeline:'分时', '1m':'1分', '5m':'5分', '15m':'15分', '30m':'30分', '60m':'60分', '1d':'日 K' };
   return `<div class="market-tabs" role="group" aria-label="详情内容" ${mode === 'lookup' ? 'hidden' : ''}>
-    <button type="button" data-detail-tab="watch">持仓做 T 与体检</button>
-    <button type="button" data-detail-tab="chart">行情图表与历史做 T</button>
+    <button type="button" data-detail-tab="watch">${readOnly ? '持仓与公告排雷' : '持仓做 T 与体检'}</button>
+    <button type="button" data-detail-tab="chart">${readOnly ? '日 K 与当日分时' : '行情图表与历史做 T'}</button>
   </div>
   <section data-market-panel hidden>
     <div class="market-tools">
       <div class="market-periods" role="group" aria-label="图表周期">
-        ${Object.entries({ timeline:'分时', '1m':'1分', '5m':'5分', '15m':'15分', '30m':'30分', '60m':'60分', '1d':'日 K' })
+        ${Object.entries(periodMap)
           .map(([id, label]) => `<button type="button" data-period="${id}" aria-pressed="${id === 'timeline'}">${label}</button>`).join('')}
       </div>
       <button class="small" type="button" data-market-wide aria-pressed="false">宽屏看图</button>

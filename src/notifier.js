@@ -82,6 +82,34 @@ export class NotificationService {
     };
   }
 
+  /** 发送中长周期持仓风控或高危公告提醒，各通道独立记录对应 kind 与 eventKey。 */
+  async sendHoldingAlert({ kind, targetKey, title, body, channels: requestedChannels } = {}) {
+    const settings = this.store.settings();
+    const channels = this.enabledChannels(settings).filter(channel => !requestedChannels || requestedChannels.includes(channel));
+    if (!channels.length) return { sent: false, error: '未启用任何推送通道', channels: [], failed: [] };
+
+    const settled = await Promise.all(channels.map(async ch => {
+      if (ch === 'smtp') {
+        try {
+          const r = await this.mailService.sendPlainAlert({ kind, targetKey, subject: title, body });
+          return { channel: 'smtp', ok: Boolean(r.sent), error: r.error || '' };
+        } catch (err) {
+          return { channel: 'smtp', ok: false, error: err?.message || String(err) };
+        }
+      }
+      return await this.sendPushChannel(ch, settings.push[ch], title, body, kind, targetKey);
+    }));
+    const okList = settled.filter(r => r.ok).map(r => r.channel);
+    const failList = settled.filter(r => !r.ok).map(r => `${r.channel}:${r.error}`);
+    return {
+      sent: okList.length > 0,
+      channels: okList,
+      failed: failList,
+      error: failList.join('；'),
+      summary: okList.length ? `已推送(${okList.join('/')})` : `推送失败: ${failList.join('；')}`
+    };
+  }
+
   /** 分发午盘/收盘简报，优先展示吊灯退出，并返回各通道成功发送的信号。 */
   async sendSummary(marketSnapshot, signals, label = 'A股盘面汇总简报', radar = null) {
     const settings = this.store.settings();

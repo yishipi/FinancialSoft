@@ -25,7 +25,7 @@ function trends(date, count, stock = sym) {
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'finsoft-chart-'));
   const clock = { now: at('10:30'), count: 60, name: '中芯国际' }, calls = [];
-  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false,
+  const app = await startApp({ root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true,
     collectorFactory: () => ({ now: () => clock.now, lookupSymbol: async () => ({ name: clock.name,
       price: 10, quoteDate: day, quoteObservedAt: clock.now }) }),
     intradayFetch: async (url, options) => {

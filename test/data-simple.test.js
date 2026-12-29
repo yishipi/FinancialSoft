@@ -89,7 +89,7 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   });
   const fixedNow = () => at(day, '15:25');
   const collectorFactory = marketFixture({ now: fixedNow, dates: fixtureDates(), rows: ordinaryBar });
-  let client = await openApp(root, { collectorFactory });
+  let client = await openApp(root, { collectorFactory, compatLegacy: true });
   app = client.app;
   const item = app.store.saveWatchItem({ ...target, name: '往返测试', enabled: true, positionStatus: 'holding',
     holdingShares: 200, costPrice: 10, preferredStrategy: 'atr_vol_trend', positionOpenedAt: '2026-11-23T10:00:00+08:00' });
@@ -119,7 +119,7 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   await writeFile(join(reviewDir, 'review.md'), '## 切域前的复盘', 'utf8');
   await app.close();
   app = null;
-  client = await openApp(root, { collectorFactory });
+  client = await openApp(root, { collectorFactory, compatLegacy: true });
   app = client.app;
 
   const invalid = await client.post('/api/settings/save', { dataEngine: 'gateway' });
@@ -189,7 +189,7 @@ test('保存后重启才切换 simple，跨域后账本及归档仍在，旧风�
   assert.equal((await client.get('/api/state')).dataEngine, 'simple');
   await app.close();
   app = null;
-  client = await openApp(root, { collectorFactory });
+  client = await openApp(root, { collectorFactory, compatLegacy: true });
   app = client.app;
   state = await client.get('/api/state');
   assert.equal(state.dataEngine, 'legacy');
@@ -523,7 +523,7 @@ test('Chrome 可保存待重启的极简引擎，simple 隐藏旧通道操作，
     await app?.close();
     await rm(root, { recursive: true, force: true });
   });
-  const options = { root, port: 0, autoSchedule: false, autoDailyReview: false,
+  const options = { root, port: 0, autoSchedule: false, autoDailyReview: false, compatLegacy: true,
     collectorFactory: () => ({ now: () => at(day, '15:30') }) };
   app = await startApp(options);
   browser = await chromium.launch({ executablePath: app.sandbox.findChrome(), headless: true });
