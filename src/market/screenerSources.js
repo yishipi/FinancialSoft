@@ -8,7 +8,7 @@ import { quotePricesConsistent } from './quote.js';
 import { dailySources, eastmoneySecurityId, EM_HEADERS, nativeGet, QQ_HEADERS, readApiResponse, SINA_HEADERS, toNum } from './sources.js';
 
 export const tencentBoardCode = /^PT\d{6,10}$/i;
-const STOCK_FIELDS = 'f12,f13,f14,f2,f3,f5,f6,f8,f10,f15,f16,f17,f18,f20,f24,f25,f62,f100,f124';
+const STOCK_FIELDS = 'f12,f13,f14,f2,f3,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f23,f24,f25,f62,f100,f124';
 const BOARD_FIELDS = 'f12,f14,f3,f62,f104,f105,f128,f136,f140,f141,f124';
 const label = x => typeof x === 'string' && !/^(?:-+|n\/a|null|\d+)$|�/i.test(x.trim()) ? x.trim() : '';
 const timestamp = value => {
@@ -65,6 +65,7 @@ export function parseStock(row, ctx) {
     ...sym, name, quoteObservedAt, quoteDate: getShanghaiTime(quoteObservedAt).dateStr, tradable: true,
     price: toNum(row.f2), open: toNum(row.f17), high: toNum(row.f15), low: toNum(row.f16), prevClose: toNum(row.f18),
     pctChange: toNum(row.f3), volume: toNum(row.f5), amount: toNum(row.f6), turnoverRate: toNum(row.f8),
+    peDynamic: toNum(row.f9), pb: toNum(row.f23), valuationSource: 'eastmoney', volumeUnit: 'lot',
     volumeRatio: toNum(row.f10), marketCap: toNum(row.f20), ret60d: toNum(row.f24),
     mainNetInflow: toNum(row.f62), industry: label(row.f100)
   };
@@ -78,7 +79,10 @@ function checkedStock(q, sym, ctx) {
   const limits = getExchangeLimitPrices(q.prevClose, sym.code, sym.kind, q.quoteDate);
   if (!Number.isFinite(limits?.limitUp)) return null;
   return { ...q, limitUp: limits.limitUp, marketCap: q.marketCap > 0 ? q.marketCap : null,
-    turnoverRate: q.turnoverRate != null && q.turnoverRate >= 0 ? q.turnoverRate : null };
+    turnoverRate: q.turnoverRate != null && q.turnoverRate >= 0 ? q.turnoverRate : null,
+    peDynamic: Number.isFinite(q.peDynamic) ? q.peDynamic : null,
+    pb: Number.isFinite(q.pb) ? q.pb : null,
+    valuationSource: q.valuationSource ?? (q.source === 'tencent' ? 'tencent' : 'eastmoney') };
 }
 
 export function mergeStocks(rows, ctx) {
@@ -178,7 +182,7 @@ async function fetchTencentBatchStocks(context, symbols, ctx, signal, canContinu
       const q = parseTencentQuotePayload(payload, '', sym.code, 'stock');
       if (!q || !(q.prevClose > 0)) continue;
       const stock = checkedStock({
-        ...sym, ...q, source: 'tencent', name: label(q.name), tradable: true,
+        ...sym, ...q, source: 'tencent', valuationSource: 'tencent', name: label(q.name), tradable: true,
         pctChange: (q.price / q.prevClose - 1) * 100, industry: '', ret60d: sym.ret60d ?? null,
         marketCap: q.totalMarketCap
       }, sym, ctx);
@@ -308,7 +312,11 @@ export function scoringWindow(qfqBars, quote, ctx) {
   const completed = completedWindow(qfqBars, ctx);
   if (!completed.length || !eligibleQuote(quote, ctx)) return { status: 'missing' };
   const finalized = quote.quoteDate === ctx.requiredDate;
-  const result = alignLatestDailyBar(completed, quote, { kind: quote.kind, finalized });
+  // 历史日 K 成交量统一以手计量；腾讯科创板 688 盘中报价为股，需换算为手避免盘中量比放大 100 倍。
+  const normalizedQuote = !finalized && quote.volumeUnit === 'share' && Number.isFinite(quote.volume) && quote.volume > 0
+    ? { ...quote, volume: quote.volume / 100 }
+    : quote;
+  const result = alignLatestDailyBar(completed, normalizedQuote, { kind: quote.kind, finalized });
   if (!result.aligned) return { status: 'conflict' };
   const start = dailyContinuity(result.bars, tradingDateEvidence(ctx.benchmarkBars, ctx.holidays)).at(-1);
   const bars = result.bars.slice(start).slice(-120);

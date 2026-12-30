@@ -1,6 +1,13 @@
 import { AppError, MARKET_VERIFICATION_REQUIRED, normalizeSymbol } from './input.js';
+import { marketHistoryVersion } from './market/history.js';
+import { analyzeMidLongTrend, compareMidLongRadarItems } from './midLongTrend.js';
 import { calcKalmanTrend, detectMarketRegimeHMM, precomputeRSRSSeries } from './shortTermMath.js';
 import { getMarketSession, isCallAuctionMinute, isMarketQuoteCurrent, parseHolidays } from './tradingClock.js';
+
+const RADAR_HISTORY_LIMIT = 500;
+const RADAR_HISTORY_FALLBACK_LIMIT = 260;
+const RADAR_PREFETCH_LIMIT = 502;
+const RADAR_LEGACY_WINDOW = 160;
 
 /** 主流高流动性宽基 + 行业赛道 ETF 轮动观察池（18 只，附交易所已核验上市日期） */
 export const RADAR_ETF_POOL = [
@@ -56,7 +63,7 @@ async function collectSectorRotationRadar(collector, store) {
       ? collector.collectBatchQuotes(entries.map(e => e.sym)).catch(error => { noteFailure(error); return new Map(); })
       : Promise.resolve(new Map()),
     typeof collector.prefetchDailyHistory === 'function'
-      ? collector.prefetchDailyHistory(entries.map(e => e.sym), { limit: 162, modes: ['qfq'] }).catch(() => 0)
+      ? collector.prefetchDailyHistory(entries.map(e => e.sym), { limit: RADAR_PREFETCH_LIMIT, modes: ['qfq'] }).catch(() => 0)
       : Promise.resolve(0)
   ]);
 
@@ -64,22 +71,27 @@ async function collectSectorRotationRadar(collector, store) {
   const observations = [];
   for (const e of entries) {
     try {
-      const { bars, aligned, name, quote: alignedQuote, marketHistoryRevision, marketHistoryLastDate, skipReason, error } =
-        await collector.collectDailyView(e.sym, 160, quoteMap.get(e.sym.tencentCode));
+      const { bars, aligned, name, quote: alignedQuote, marketHistoryRevision, marketHistoryLastDate,
+        marketHistoryVersion: historyVersion, skipReason, error } =
+        await collector.collectDailyView(e.sym, RADAR_HISTORY_LIMIT, quoteMap.get(e.sym.tencentCode), {
+          fallbackLimit: RADAR_HISTORY_FALLBACK_LIMIT, deferArchiveRetry: true
+        });
       if (error) noteFailure(error);
       if (skipReason !== 'fetch_failed' && skipReason !== 'quote_unverified') observations.push(skipReason);
       if (skipReason || bars.length < 30 || !aligned || !alignedQuote) continue;
 
-      const closes = bars.map(b => b.close);
+      const shortBars = bars.slice(-RADAR_LEGACY_WINDOW);
+      const closes = shortBars.map(b => b.close);
       const lastClose = alignedQuote?.price ?? closes.at(-1);
       const pctChange = alignedQuote?.pctChange ?? +((closes.at(-1) / closes.at(-2) - 1) * 100).toFixed(2);
       const ret5d = closes.length >= 6 ? +((lastClose / closes[closes.length - 6] - 1) * 100).toFixed(2) : 0;
 
-      const hmm = detectMarketRegimeHMM(bars);
-      const rsrsSeries = precomputeRSRSSeries(bars, 18, 60);
-      const rsrs = rsrsSeries[bars.length - 1] || null;
-      const prevRsrs = bars.length >= 2 ? (rsrsSeries[bars.length - 2] || null) : null;
+      const hmm = detectMarketRegimeHMM(shortBars);
+      const rsrsSeries = precomputeRSRSSeries(shortBars, 18, 60);
+      const rsrs = rsrsSeries[shortBars.length - 1] || null;
+      const prevRsrs = shortBars.length >= 2 ? (rsrsSeries[shortBars.length - 2] || null) : null;
       const kf = calcKalmanTrend(closes);
+      const midLong = analyzeMidLongTrend(bars);
 
       let radarScore = 50;
       if (hmm.state === 'trend_up') radarScore += 18;
@@ -100,6 +112,7 @@ async function collectSectorRotationRadar(collector, store) {
         tencentCode: e.sym.tencentCode,
         marketHistoryRevision,
         marketHistoryLastDate,
+        marketHistoryVersion: historyVersion ?? null,
         name: name || e.label,
         sector: e.sector,
         price: lastClose,
@@ -114,7 +127,8 @@ async function collectSectorRotationRadar(collector, store) {
         rsrs: rsrs?.rightSkewScore ?? null,
         kalmanVel: kf?.velocityPct ?? null,
         radarScore,
-        turningStrong
+        turningStrong,
+        ...midLong
       });
     } catch (error) {
       noteFailure(error);
@@ -143,16 +157,30 @@ async function collectSectorRotationRadar(collector, store) {
 /** 按当前时点生成有效榜单。最近一次全失败时仅保留上次成功的时间。 */
 export function currentRadarSnapshot(snapshot, store, now = Date.now(), holidays = parseHolidays(store.settings().holidays), failure = store.radarFailure()) {
   if (failure) return { capturedAt: snapshot?.capturedAt ?? null, error: failure.message, rankedCount: 0,
-    poolSize: RADAR_ETF_POOL.length, all: [], leaders: [], turnaround: [], weakest: [] };
+    poolSize: RADAR_ETF_POOL.length, all: [], leaders: [], turnaround: [], weakest: [], resonanceWatch: [] };
   if (!snapshot) return null;
   const observed = snapshot.all ?? snapshot.leaders ?? [];
   const current = observed.filter(item =>
     item.dailyKlineAligned === true && isMarketQuoteCurrent(item, now, holidays) &&
-    store.acceptsMarketHistoryRevision(item.tencentCode, item.marketHistoryRevision, item.marketHistoryLastDate, now, holidays));
+    store.acceptsMarketHistoryRevision(item.tencentCode, item.marketHistoryRevision, item.marketHistoryLastDate, now, holidays))
+    .map(item => {
+      if (!item.midLongStage) return item;
+      const saved = typeof store.readMarketHistory === 'function' ? store.readMarketHistory(item.tencentCode) : null;
+      const liveVersion = saved ? marketHistoryVersion(saved) : null;
+      const stale = Boolean(liveVersion && item.marketHistoryVersion && item.marketHistoryVersion !== liveVersion) ||
+        Boolean(liveVersion && !item.marketHistoryVersion);
+      return stale ? { ...item, midLongStale: true, ret20d: null, ret60d: null } : item;
+    });
+  const resonanceWatch = current
+    .filter(item => !item.midLongStale && ['resonance_reasonable', 'pullback_watch'].includes(item.midLongStage))
+    .slice()
+    .sort(compareMidLongRadarItems)
+    .slice(0, 6);
   return {
     ...snapshot, all: current, scannedCount: snapshot.scannedCount ?? observed.length, rankedCount: current.length,
     leaders: current.slice(0, 5),
     turnaround: current.filter(item => item.turningStrong).slice(0, 4),
-    weakest: current.slice(-4).reverse()
+    weakest: current.slice(-4).reverse(),
+    resonanceWatch
   };
 }

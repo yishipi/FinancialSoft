@@ -59,7 +59,7 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     const isStockItem = item.kind ? item.kind === 'stock'
       : /^(?:sh60|sh68|sz00|sz30|bj[489]|60|68|00|30)\d{4}$/i.test(String(item.tencentCode || item.code || ''));
     const showNoticeAudit = Boolean(state.data.capabilities?.aiNoticeAudit && (mode === 'watch' || mode === 'screener') && isStockItem);
-    const view = detail = { item, source, mode,
+    const view = detail = { item, source: source ? { ...source } : null, mode,
       identity: item.id ? { expectedWatchId: item.id, expectedDecisionRevision: item.decisionRevision } : {},
       code: item.tencentCode || item.code };
     positionPrefill = null;
@@ -136,9 +136,14 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     } else updateDetail(state.offline ? null : state.data);
     const run = editorFields.querySelector('[data-run-study]');
     if (run) run.onclick = () => runStudy(view, run);
-    if (mode === 'screener') view.timer = setTimeout(() => {
-      if (detail === view && !item.id) updateDetail(null);
-    }, Math.max(0, Date.parse(source.validUntil) - Date.now()));
+    const expiresAt = Date.parse(view.source?.validUntil);
+    if (mode === 'screener' && !view.source?.snapshotExpired && Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+      view.timer = setTimeout(() => {
+        if (detail !== view || item.id) return;
+        view.source.snapshotExpired = true;
+        updateDetail(view.health ?? (state.offline ? null : state.data));
+      }, Math.max(0, expiresAt - Date.now()));
+    }
   }
 
   /** 图表跟随服务端上海交易阶段。健康轮询只在交易阶段或上下文改变时唤醒加载。 */
@@ -802,14 +807,18 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
     view.health = health;
     view.current = current;
     const changed = item.id && (!current || current.decisionRevision !== item.decisionRevision);
-    const expired = view.mode === 'screener' && (!source || Date.parse(source.validUntil) <= Date.now() ||
-      source.screenerContextVersion !== health?.screenerContextVersion);
-    view.blocked = !health || changed || expired;
+    const expiresAt = Date.parse(source?.validUntil);
+    const expired = view.mode === 'screener' && (!source || Boolean(source.snapshotExpired) ||
+      !Number.isFinite(expiresAt) || expiresAt <= Date.now() ||
+      (health && source.screenerContextVersion !== health.screenerContextVersion));
+    if (expired && source) source.snapshotExpired = true;
+    view.snapshotExpired = Boolean(expired);
+    view.blocked = !health || Boolean(changed);
     view.disabled = current && !current.enabled;
     view.market?.sync();
     if (view.mode === 'lookup') return;
     const fullBt = editorFields.querySelector('[data-full-backtest]');
-    if (fullBt) fullBt.disabled = view.blocked;
+    if (fullBt) fullBt.disabled = Boolean(view.blocked || view.snapshotExpired);
     view.updateIntraday?.();
     view.updateNoticeAudit?.(health);
     updateStudy(view, health);
@@ -824,19 +833,22 @@ export function createDialogs({ refreshDialogHealth, editor, editorForm, editorT
         : opts.offline ? '离线已暂停' : opts.disabled ? '已停用' : opts.pauseReason ? '已暂停' : '待扫描';
     };
     if (view.blocked) {
-      const blockedMsg = !health ? '失去实时连接或候选已过期，请重新核验' : '标的或行情已变化，请关闭后重新查看';
+      const blockedMsg = !health ? '失去实时连接，请恢复网络后重试' : '标的或行情已变化，请关闭后重新查看';
       root.textContent = blockedMsg;
       updateFactors(null, { offline: state.offline, pauseReason: blockedMsg });
       return;
     }
     if (!current) {
       const joined = health.watchlist.some(w => w.code === item.code);
-      root.innerHTML = `<h3>选股候选 · ${esc(source.source || source.candidateScope || '选股中心')}</h3>
-        <p>采集于 ${fmtTime(source.capturedAt)} · ${fmtPrice(item.price)} · ${fmtPct(item.pctChange)}</p>
+      const snapshotInfo = view.snapshotExpired
+        ? `<p class="badge warn mt-4">筛选快照已过期（采集于 ${fmtTime(source?.capturedAt)}）· 旧快照价已隐藏，请查看「分时 / 日 K」最新行情</p>`
+        : `<p>采集于 ${fmtTime(source.capturedAt)} · ${fmtPrice(item.price)} · ${fmtPct(item.pctChange)}</p>`;
+      root.innerHTML = `<h3>选股候选 · ${esc(source?.source || source?.candidateScope || '选股中心')}</h3>
+        ${snapshotInfo}
         <button type="button" data-join ${joined ? 'disabled' : ''}>${joined ? '已加入自选' : '一键加自选'}</button>`;
       const join = root.querySelector('[data-join]');
       join.onclick = async () => {
-        if (Date.parse(source.validUntil) <= Date.now()) return updateDetail(null);
+        if (view.blocked || join.disabled) return;
         const preferredStrategy = document.querySelector('#pick-strategy')?.value || 'auto';
         const ok = await runAction('saveWatchItem', { code: item.code, preferredStrategy, createOnly: true }, '已加入自选观察', { button: join });
         if (ok && detail === view) editor.close();

@@ -221,6 +221,9 @@ export const GLOSSARY = {
   dtw: 'DTW 历史相似形态：在历史 K 线里自动翻找与最近一段走势最像的几个片段，统计历史上相似走势出现后 1日/3日/5日 的上涨概率和平均收益。',
   pairs: '协整配对价差（vs 上证）：比较该标的与上证指数的相对强弱偏离度。Z 值过低说明相对大盘超跌有补涨可能，过高说明短期涨太急有回调压力。',
   radar: '行业 ETF 轮动雷达：同时扫描 18 只主流宽基与行业赛道 ETF，结合趋势状态、RSRS 与动量打分，帮你快速找到当前资金最强的领涨主线。',
+  midLongRadar: '行业 ETF 日/周/月三周期共振与位置尺：基于已核验前复权日 K 聚合自然周与自然月均线（日 MA20/60、周 MA10/20、月 MA5/10），结合近 2 年（不足时降级近 1 年）高低区间位置与 MA20 乖离率做白盒分类；盘中末柱含当日行情，周/月末柱含当周/当月最新行情。',
+  pricePercentile: '区间高低位置（%）：当前价在观察窗口（近 2 年或近 1 年）最低价到最高价之间的相对高度，0% 为区间低点、100% 为区间高点，不是统计学历史分位排名。',
+  singleSourceVal: '现期单源估值参考：PE(动) 与 PB 直接来自当前快照源（东方财富或腾讯），不同来源盈利期间口径可能存在细微差异，非历史估值分位，也不参与双源价格核验。',
   trailingStop: '移动追踪止盈：持仓浮盈达到 +8% 后自动激活，系统会记住你建仓后的真实最高价；若从最高价回撤超过动态阈值（约 7.5%），就提示落袋保护利润。',
   reentry: '卖后双路径回接雷达：你点击「标记卖出」后，系统会盯着两条接回机会——① 跌回比卖价更低且企稳时「折价低吸」；② 卖飞后若放量再走强则「右侧纠错接回」。',
   fiveDim: '五维综合评分：从趋势均线、动量强弱、量价资金、短线数学因子、风控位置五个维度按权重加权打分（0~100）。',
@@ -246,6 +249,48 @@ export const GLOSSARY = {
   styleBenchmark: '风格分基准大盘闸门（专供ATR 波动吊灯）：沪深主板看沪深300、创业板看创业板指、科创板看科创50（不可用时自动回退中证1000）、中小盘看中证1000，并保留沪指放量暴跌熔断兜底。',
   etfRotation: '18 只 ETF 极简轮动（Top 1 · 5 日调仓）：每 5 个交易日从 18 只主线 ETF 中按 20 日平滑动量（斜率×R²）选出最强 1 只持有；上证大盘转空或全池走势不达标时清仓转现金，数据缺失时暂停选优不误平已有持仓。',
 };
+
+/** 中长周期 ETF 雷达与首页观察卡共用的稳定排序（过时或缺少多周期字段的行固定沉底）。 */
+export function compareMidLongRadarItems(a, b) {
+  const freshA = Boolean(a?.midLongStage) && !a?.midLongStale;
+  const freshB = Boolean(b?.midLongStage) && !b?.midLongStale;
+  const rankA = freshA && Number.isFinite(a.midLongRank) ? a.midLongRank : 8;
+  const rankB = freshB && Number.isFinite(b.midLongRank) ? b.midLongRank : 8;
+  if (rankA !== rankB) return rankA - rankB;
+  const pctA = freshA && Number.isFinite(a.pricePercentile) ? a.pricePercentile : 999;
+  const pctB = freshB && Number.isFinite(b.pricePercentile) ? b.pricePercentile : 999;
+  if (pctA !== pctB) return pctA - pctB;
+  const biasA = freshA && Number.isFinite(a.bias20Pct) ? Math.abs(a.bias20Pct) : 999;
+  const biasB = freshB && Number.isFinite(b.bias20Pct) ? Math.abs(b.bias20Pct) : 999;
+  if (biasA !== biasB) return biasA - biasB;
+  return String(a?.code ?? '').localeCompare(String(b?.code ?? ''));
+}
+
+/** 渲染单周期白盒趋势徽标（多/震/弱/待补）。 */
+export function renderTrendPill(prefix, trend) {
+  const meta = {
+    bull: { text: '多', cls: 'buy' },
+    neutral: { text: '震', cls: 'warn' },
+    bear: { text: '弱', cls: 'sell' },
+    unknown: { text: '—', cls: '' }
+  }[trend] || { text: '—', cls: '' };
+  return `<span class="badge trend-pill ${meta.cls}">${esc(prefix)}:${meta.text}</span>`;
+}
+
+/** 渲染阶段标签的语义徽标类名。 */
+export function midLongStageBadgeClass(stage) {
+  return {
+    resonance_reasonable: 'ok',
+    pullback_watch: 'buy',
+    resonance_extended: 'warn',
+    mid_consolidation: 'busy',
+    overextended: 'warn',
+    pullback_deep: 'warn',
+    downtrend: 'sell',
+    neutral_watch: '',
+    insufficient_history: ''
+  }[stage] || '';
+}
 
 /** 日 K 策略在矩阵中的简称（按后端 BACKTEST_STRATEGIES 顺序）。 */
 export const STRATEGY_SHORT_NAMES = {
@@ -930,6 +975,16 @@ export function formatEvidenceText(ev) {
     const streak = ev.streak > 0 ? `连涨${ev.streak}日` : ev.streak < 0 ? `连跌${Math.abs(ev.streak)}日` : '';
     const excess = ev.excessPctPoints != null ? `超额 ${ev.excessPctPoints >= 0 ? '+' : ''}${ev.excessPctPoints.toFixed(1)}pp` : '';
     return [`${id} ${ev.name || ev.code}`, fmtPct(ev.returnPct), excess, streak].filter(Boolean).join(' · ');
+  }
+  if (prefix === 'R') {
+    const parts = [`${id} ${ev.name || ev.code || ''}${ev.code ? `(${ev.code})` : ''}${ev.date ? ` ${ev.date}${ev.finalized === false ? '(盘中)' : ''}` : ''}`];
+    if (ev.midLongLabel) parts.push(ev.midLongLabel);
+    if (Number.isFinite(ev.pricePercentile)) {
+      const win = ev.percentileWindow === '2y' ? '近2年' : ev.percentileWindow === '1y' ? '近1年' : '';
+      parts.push(`位置 ${ev.pricePercentile.toFixed(1)}%${win ? `(${win})` : ''}`);
+    }
+    if (Number.isFinite(ev.bias20Pct)) parts.push(`MA20 ${ev.bias20Pct >= 0 ? '+' : ''}${ev.bias20Pct.toFixed(2)}%`);
+    return parts.filter(Boolean).join(' · ');
   }
   if (prefix === 'N') {
     return `${id} ${ev.date} ${ev.title || ''}`.trim();

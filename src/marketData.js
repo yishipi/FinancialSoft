@@ -420,9 +420,20 @@ export class SandboxMarketCollector {
 
   /** 报价和日 K 作为一组核验，遇到口径冲突再尝试其它报价源。 */
   async #collectTargetHistory(context, symbol, first, prefetched, holidays, {
-    limit = LIVE_HISTORY_BARS, quoteCandidates = [], compatible, deferArchiveRetry = false
+    limit = LIVE_HISTORY_BARS, fallbackLimit = 0, quoteCandidates = [], compatible, deferArchiveRetry = false
   } = {}) {
     const required = this.#liveHistoryRequirements(this.store.findWatchBySecid(symbol.secid) ?? symbol, holidays);
+    const targetLimit = Math.max(limit, required.limit);
+    const savedHistory = this.store.readMarketHistory(symbol.tencentCode);
+    const hasSavedLongWindow = Boolean(savedHistory?.valid && savedHistory.raw?.length >= required.limit);
+    // 持仓存在吊灯远端争议，或底库尚无达标持仓长窗时，保留调用方公共近窗回退（不缩减已有有效长窗）。
+    const holdingFloor = required.fallbackLimit > 0
+      ? required.fallbackLimit
+      : (hasSavedLongWindow ? required.limit : Math.min(limit, required.limit));
+    const requestedFallback = fallbackLimit > 0
+      ? Math.max(holdingFloor, fallbackLimit)
+      : (required.fallbackLimit || 0);
+    const effectiveFallback = requestedFallback > 0 && requestedFallback < targetLimit ? requestedFallback : 0;
     const read = async quote => {
       const now = this.now();
       const current = isMarketQuoteCurrent(quote, now, holidays);
@@ -430,9 +441,9 @@ export class SandboxMarketCollector {
         return { quote, snapshot: { raw: [] }, daily: { bars: [], aligned: false },
           dailyKlineError: '标的已变为 ST 或退市股票，已暂停扫描与推送' };
       }
-      return this.history.read(context, symbol, Math.max(limit, required.limit), {
+      return this.history.read(context, symbol, targetLimit, {
         quote: current ? quote : null, requireCurrent: current, recent: true, volumeFrom: required.volumeFrom,
-        fallbackLimit: required.fallbackLimit, deferArchiveRetry,
+        fallbackLimit: effectiveFallback, deferArchiveRetry,
         useSnapshot: snapshot => {
           const daily = alignLatestDailyBar(snapshot.adjusted, quote, symbol);
           if (current && daily.aligned !== true) {
@@ -634,7 +645,7 @@ export class SandboxMarketCollector {
   }
 
   /** 轮动等实时消费者读取已对齐的日期与报价。 */
-  async collectDailyView(sym, limit, prefetchedQuote = null) {
+  async collectDailyView(sym, limit, prefetchedQuote = null, { fallbackLimit = 0, deferArchiveRetry = false } = {}) {
     const skipped = (skipReason, error) => ({ bars: [], aligned: false, quote: null, skipReason, error });
     try {
       return await this.#withPrimarySandbox(async ({ context }) => {
@@ -644,14 +655,17 @@ export class SandboxMarketCollector {
         const quote = await this.fetchQuoteWithFallback(context, sym.secid, sym.tencentCode, sym.code, prefetchedQuote);
         const pending = checkQuote(quote);
         if (pending) return skipped(pending);
-        const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, { limit });
+        const pair = await this.#collectTargetHistory(context, sym, quote, prefetchedQuote, holidays, {
+          limit, fallbackLimit, deferArchiveRetry
+        });
         if (pair.error) throw pair.error;
         const afterRead = checkQuote(pair.quote);
         if (afterRead || !pair.daily.aligned) return skipped(afterRead || 'unaligned');
         const bars = continuousDailyWindow(pair.daily.bars.slice(-limit), [], holidays).bars;
         return { bars, aligned: true, name: pair.quote.name, quote: pair.quote,
           skipReason: bars.length < 30 ? 'insufficient_bars' : '',
-          marketHistoryRevision: pair.snapshot.priceRevision, marketHistoryLastDate: pair.snapshot.raw.at(-1)?.date };
+          marketHistoryRevision: pair.snapshot.priceRevision, marketHistoryLastDate: pair.snapshot.raw.at(-1)?.date,
+          marketHistoryVersion: marketHistoryVersion(pair.snapshot) };
       });
     } catch (error) {
       return skipped(error.skipReason || 'fetch_failed', error);
@@ -1269,7 +1283,7 @@ function selectQuote(quotes, now, holidays, symbol, compatible) {
 }
 
 /** 技术指标使用最后一段日期连续的行情，缺行位置随数据一起传给调用方。 */
-function continuousDailyWindow(bars, marketDailyBars, holidays) {
+export function continuousDailyWindow(bars, marketDailyBars, holidays) {
   const start = dailyContinuity(bars, tradingDateEvidence(marketDailyBars, holidays)).at(-1) ?? 0;
   return { bars: bars.slice(start), break: start ? { date: bars[start].date, type: 'missing_day' } : null };
 }

@@ -410,7 +410,14 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
       await release.promise;
       await route.continue();
     });
-    const nav = view => page.locator('nav [data-view=' + view + ']').click();
+    const nav = async view => {
+      if (view === 'watchlist') {
+        await page.locator('nav [data-view=positions]').click();
+        await page.locator('[data-subview=watchlist]').click();
+        return;
+      }
+      await page.locator('nav [data-view=' + view + ']').click();
+    };
     await page.goto(app.launchUrl);
     await nav('screener');
     await entered.promise;
@@ -485,12 +492,12 @@ test('Chrome 慢加载切页、选股登记、建仓、原生旧保存契约与 
     await page.locator('#screen-form button').click();
     await page.getByText(/新浪成交额样本.*腾讯有效报价 8\/8/).waitFor();
     await page.getByText('双源核验 · BUY2').first().waitFor();
-    await page.clock.setFixedTime(new Date(now + 61000));
+    const expiredAt = await page.locator('#screen-results').getAttribute('data-screener-expires');
+    await page.clock.setFixedTime(new Date(Number(expiredAt) + 1000));
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.getByText(/结果已过期/).waitFor();
-    await page.locator('#screen-form button').click();
-    await page.getByText(/结果已过期/).waitFor();
-    assert.equal(await page.locator('[data-pick-watch]:enabled').count(), 0);
+    assert.ok(await page.locator('[data-preview]:enabled').count() > 0, '阶段 C: 过期后看线入口保持可用');
+    assert.ok(await page.locator('[data-pick-watch]:enabled').count() > 0, '阶段 C: 过期后加自选入口保持可用');
     await page.clock.setFixedTime(new Date(now));
     const disabled = app.store.saveWatchItem({ ...stock, code: '600199', secid: '1.600199', tencentCode: 'sh600199',
       enabled: false, preferredStrategy: 'boll_top_bottom_v2', benchmarkCode: 'sh000300',
@@ -1172,7 +1179,7 @@ test('Chrome 选股跨上下文重复轮询只出现一次过期提示，清空�
   });
   const poll = async () => {
     const read = page.waitForResponse(res => new URL(res.url()).pathname === '/api/state');
-    await page.clock.fastForward(8100);
+    await page.clock.fastForward(60500);
     await (await read).finished();
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
   };
@@ -1183,7 +1190,9 @@ test('Chrome 选股跨上下文重复轮询只出现一次过期提示，清空�
   await poll();
   assert.equal(await expired('#screen-results').count(), 1);
   assert.equal(await expired('#screen-detail').count(), 1);
-  assert.equal(await page.locator('#screen-detail button:enabled').count(), 0);
+  assert.equal(await page.locator('#screen-results [data-board]:enabled').count(), 0, '过期板块榜禁止下钻');
+  assert.ok(await page.locator('#screen-detail [data-preview]:enabled').count() > 0, '阶段 C: 过期板块代表股仍可看线');
+  assert.ok(await page.locator('#screen-detail [data-pick-watch]:enabled').count() > 0, '阶段 C: 过期板块代表股仍可加自选');
   assert.equal(await page.locator('[data-context]').count(), 0);
   await page.locator('#screen-form [name=type]').selectOption('concept');
   await page.locator('#screen-form button').click();

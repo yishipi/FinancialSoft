@@ -452,12 +452,19 @@ function openSectorInScreener({ source, boardType = 'industry', code, name } = {
 
 function intelSyncKey(data) {
   if (!data) return '';
+  const radarSig = data.radar?.error
+    ? ['err', data.radar.error]
+    : (data.radar?.all || [])
+      .filter(e => !e.midLongStale && e.midLongStage && e.midLongStage !== 'insufficient_history')
+      .map(e => [e.code, e.quoteDate || '', e.midLongStage, e.marketHistoryVersion || '']);
   return JSON.stringify([
     state.intelWindow,
     data.dataEngine,
     data.marketGateway?.mode,
     data.serverDate,
     data.scanner?.lastScanAt || '',
+    data.radar?.capturedAt || '',
+    radarSig,
     Boolean(data.marketIntel?.ready),
     Boolean(data.marketIntel?.capturing),
     Boolean(data.marketIntel?.hithinkConfigured),
@@ -489,6 +496,7 @@ async function syncDashboardIntel({ force = false } = {}) {
   if (!force && state.intelLoadedKey === key && state.intelData?.window === state.intelWindow) return;
   const targetWindow = state.intelWindow;
   const seq = ++intelSequence;
+  const briefEpochAtStart = state.aiBriefEpoch || 0;
   intelAbort?.abort();
   const controller = intelAbort = new AbortController();
   state.intelLoading = true;
@@ -498,16 +506,21 @@ async function syncDashboardIntel({ force = false } = {}) {
     const res = await api.getMarketIntel(targetWindow, { signal: controller.signal });
     if (seq !== intelSequence || state.view !== 'dashboard' || state.offline || state.sessionExpired || state.intelWindow !== targetWindow) return;
     state.intelData = res;
-    state.intelLoadedKey = key;
+    state.intelBriefRevision = res.briefRevision || '';
+    state.intelGetSeq = (state.intelGetSeq || 0) + 1;
     state.intelError = '';
     state.intelLoading = false;
     const prevBrief = state.aiBriefState;
+    const briefUpdatedDuringGet = (state.aiBriefEpoch || 0) !== briefEpochAtStart;
     if (!prevBrief?.loading) {
-      if (res.latestBrief) {
-        state.aiBriefState = { window: res.window, domain: res.domain, data: res.latestBrief, error: '', loading: false };
-      } else if (prevBrief && (prevBrief.window !== res.window || prevBrief.domain !== res.domain || prevBrief.data?.status === 'ok')) {
-        // 资料、窗口或配置改变导致后端 latestBrief 为 null 时，及时撤下不再匹配的旧缓存展示。
-        state.aiBriefState = null;
+      state.intelLoadedKey = key;
+      if (!briefUpdatedDuringGet) {
+        if (res.latestBrief) {
+          state.aiBriefState = { window: res.window, domain: res.domain, revision: res.briefRevision || res.latestBrief.briefRevision || '', data: res.latestBrief, error: '', loading: false };
+        } else if (prevBrief && (prevBrief.window !== res.window || prevBrief.domain !== res.domain || prevBrief.revision !== (res.briefRevision || '') || prevBrief.data?.status === 'ok')) {
+          // 资料、雷达、窗口或配置改变导致后端 latestBrief 为 null 时，及时撤下不再匹配的旧缓存展示。
+          state.aiBriefState = null;
+        }
       }
     }
     updateConnectionText(state.data);
@@ -953,9 +966,26 @@ workspace.addEventListener('toggle', event => {
 }, true);
 
 let pendingDialogRefreshSettings = null;
+let drawerBackdropPointerDown = false;
+const isOutsideEditorRect = event => {
+  const rect = editor.getBoundingClientRect();
+  return event.clientX < rect.left || event.clientX > rect.right ||
+    event.clientY < rect.top || event.clientY > rect.bottom;
+};
+editor.addEventListener('pointerdown', event => {
+  drawerBackdropPointerDown = editor.open && editor.classList.contains('stock-drawer') &&
+    event.target === editor && isOutsideEditorRect(event);
+});
+editor.addEventListener('click', event => {
+  const shouldClose = drawerBackdropPointerDown && editor.open && editor.classList.contains('stock-drawer') &&
+    event.target === editor && isOutsideEditorRect(event);
+  drawerBackdropPointerDown = false;
+  if (shouldClose) editor.close();
+});
 editor.querySelector('.close').onclick = () => editor.close();
 editor.querySelector('.cancel').onclick = () => editor.close();
 editor.addEventListener('close', () => {
+  drawerBackdropPointerDown = false;
   if (editor.open) return;
   const savedSettings = pendingDialogRefreshSettings;
   pendingDialogRefreshSettings = null;

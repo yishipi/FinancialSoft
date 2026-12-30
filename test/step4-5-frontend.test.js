@@ -123,6 +123,7 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
     autoDailyReview: false,
     marketMode: 'sandbox',
     dataEngine: 'legacy',
+    compatLegacy: true,
     collectorFactory: () => ({ now: () => now, hithinkClient: client, marketMode: 'sandbox', resetHithinkClient: () => client.reset() }),
     screenerFetch: async () => { throw new Error('offline'); },
     intradayFetch: async url => {
@@ -236,7 +237,7 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
   await page.locator('#btn-scan-now').waitFor();
   assert.equal(await page.locator('#quick-chart').count(), 0, '侧栏代码快查已移除');
   assert.equal(await page.locator('#dashboard-todos').count(), 0, '首页待处理预警已移除');
-  assert.equal(await page.locator('nav [data-view="dashboard"] .nav-label').innerText(), '市场研判');
+  assert.equal(await page.locator('nav [data-view="dashboard"] .nav-label').innerText(), '市场与复盘');
   assert.equal(await page.locator('#workspace h1').innerText(), '市场研判');
 
   // Step 4：验证真实 /api/market/intel 返回渲染的 6 日量能比、SVG 走势、5 日行业强弱双榜与快讯流
@@ -406,7 +407,7 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
         status: 'ok', purpose: 'screener', domain: 'sandbox', asOf: end, window: 1, generatedAt: now, cached: false, resultId: 'res-step5c',
         observations: [{
           kind: 'watch', code: '688981', condition: '量能放大且乖离合理，留意放量后的回踩承接。',
-          citations: [{ id: 'Q1', date: end, secid: '1.688981', code: '688981', name: '中芯国际', price: 118.5, pctChange: 4.2, stageTag: 'recent_high', bias20Pct: 3.1, rs20Pct: 12, volRatio20: 1.5, uptrendScore: 86.2 }]
+          citations: [{ id: 'Q1', date: end, code: '688981', name: '中芯国际', price: 118.5, pctChange: 4.2, stageTag: 'recent_high', bias20Pct: 3.1, rs20Pct: 12, volRatio20: 1.5, uptrendScore: 86.2 }]
         }]
       }
     });
@@ -453,7 +454,8 @@ test('Step 4–5 Chrome E2E：市场研判首页、8秒轮询保态、行业精�
       }
     });
   });
-  await page.locator('nav [data-view="watchlist"]').click();
+  await page.locator('nav [data-view="positions"]').click();
+  await page.locator('[data-subview="watchlist"]').click();
   await page.locator(`#watch-row-${holding.id} button.stock-name`).click();
   await page.locator('#editor.stock-drawer [data-notice-panel]').waitFor();
   await page.locator('[data-notice-sync]').click();

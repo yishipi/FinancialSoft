@@ -7,11 +7,13 @@ import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { AppError, busyError, hasValidOhlc, isBarDate, normalizeSymbol, record } from './input.js';
+import { AppError, busyError, hasValidOhlc, isBarDate, isTradableSymbol, normalizeSymbol, record } from './input.js';
 import { generateDailyReviewWithAI, isDailyReviewAiConfigured, probeDailyReviewAi, resolveAiEndpointConfig, sanitizeErrorMessage } from './llm.js';
 import { hasHistoryGap, marketHistoryVersion } from './market/history.js';
 import { activeHithinkConfig, createHithinkNewsProvider } from './market/hithink.js';
 import { currentMarketSnapshot } from './market/snapshot.js';
+import { continuousDailyWindow } from './marketData.js';
+import { analyzeMidLongTrend, analyzeWeeklyTrend, compareMidLongRadarItems } from './midLongTrend.js';
 import { frozenReplaySummary } from './intradayReplayService.js';
 import { toShanghaiDateStr } from './positionRisk.js';
 import { matchesFinalClose, matchesFinalQuote, priceTick } from './priceBasis.js';
@@ -170,7 +172,7 @@ function isClosingObservation(quote, date) {
 }
 
 /** 价格只能来自该报告日、当前数据域的已核验定稿窗口。 */
-function finalizedHistory(store, symbol, date, now, holidays, calendar) {
+function finalizedHistory(store, symbol, date, now, holidays, calendar, benchmarkBars = []) {
   const history = store.readMarketHistory(symbol);
   const raw = history?.raw ?? [];
   const bar = raw.at(-1);
@@ -179,7 +181,15 @@ function finalizedHistory(store, symbol, date, now, holidays, calendar) {
   const prior = raw.at(-2);
   const prevClose = bar.referencePrevClose > 0 ? bar.referencePrevClose :
     prior && !hasHistoryGap(prior.date, date, calendar) ? prior.close : null;
-  return { bar, prevClose, history, technicalBars: history.adjusted?.at(-1)?.date === date ? history.adjusted : raw };
+  const hasFinalAdjusted = history.adjusted?.at(-1)?.date === date;
+  const adjustedContinuousBars = hasFinalAdjusted
+    ? continuousDailyWindow(history.adjusted, benchmarkBars, holidays).bars
+    : [];
+  return {
+    bar, prevClose, history,
+    technicalBars: hasFinalAdjusted ? history.adjusted : raw,
+    adjustedContinuousBars
+  };
 }
 
 function closeChange(close, prevClose) {
@@ -207,13 +217,14 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
   const marketPayload = marketSnap?.payload || null;
   const marketSig = marketPayload?.signal;
   const benchmark = store.readMarketHistory('sh000001');
-  const calendar = tradingDateEvidence(benchmark?.valid ? benchmark.raw : [], holidays);
+  const benchmarkBars = benchmark?.valid ? benchmark.raw : [];
+  const calendar = tradingDateEvidence(benchmarkBars, holidays);
   const marketVersions = new Map();
   const rememberHistory = (symbol, history) => {
     if (!marketVersions.has(symbol)) marketVersions.set(symbol, reportHistoryVersion(history ?? store.readMarketHistory(symbol)));
   };
   const closingHistory = symbol => {
-    const finalized = finalizedHistory(store, symbol, reviewDate, nowMs, holidays, calendar);
+    const finalized = finalizedHistory(store, symbol, reviewDate, nowMs, holidays, calendar, benchmarkBars);
     if (finalized) rememberHistory(symbol, finalized.history);
     return finalized;
   };
@@ -257,13 +268,25 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
     const technicalBars = finalized?.technicalBars ?? [];
     const adjustedClose = technicalBars.at(-1)?.close;
     const ma20 = computeTechnicalAnchor(technicalBars)?.ma20;
+    const midLong = analyzeMidLongTrend(finalized?.adjustedContinuousBars ?? []);
     return {
       code: meta.code, name: ranked?.name || meta.label, sector: meta.sector,
       close, pctChange: closeChange(close, finalized?.prevClose), lastDate: finalized?.bar.date ?? null,
       ret5d: ranked?.ret5d ?? closeChange(adjustedClose, technicalBars.at(-6)?.close),
       ret20d: closeChange(adjustedClose, technicalBars.at(-21)?.close), vsMa20Pct: closeChange(adjustedClose, ma20),
       rsrs: ranked?.rsrs ?? null,
-      radarScore: ranked?.radarScore ?? null, regimeLabel: ranked?.regimeLabel ?? null
+      radarScore: ranked?.radarScore ?? null, regimeLabel: ranked?.regimeLabel ?? null,
+      ret60d: midLong.ret60d,
+      bias20Pct: midLong.bias20Pct,
+      dailyTrend: midLong.dailyTrend,
+      weeklyTrend: midLong.weeklyTrend,
+      monthlyTrend: midLong.monthlyTrend,
+      pricePercentile: midLong.pricePercentile,
+      percentileWindow: midLong.percentileWindow,
+      dailyBarsCount: midLong.dailyBarsCount,
+      midLongStage: midLong.midLongStage,
+      midLongLabel: midLong.midLongLabel,
+      midLongRank: midLong.midLongRank
     };
   }).sort((a, b) => (b.radarScore ?? -1) - (a.radarScore ?? -1));
   const radarCoverage = { poolSize: etfRadar.length, valuedCount: etfRadar.filter(i => i.close != null).length,
@@ -274,6 +297,7 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
   let hasMissingCost = false;
   const holdings = [];
   const watchlistNonHolding = [];
+  const rawWatchMetrics = new Map();
 
   for (const item of watchlist) {
     const finalized = closingHistory(item.tencentCode);
@@ -283,6 +307,8 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
     const latestPrice = finalized?.bar.close ?? null;
     const prevClose = finalized?.prevClose;
     const { valuationBasisPending, valuationPauseReason, chandelierProtection } = store.holdingRiskStatus(item, nowMs, holidays, finalized?.history);
+    const rawTargetPause = pausedTargets instanceof Map ? pausedTargets.get(item.secid) : pausedTargets?.[item.secid];
+    const targetPauseReason = typeof rawTargetPause === 'string' ? rawTargetPause.trim() : '';
 
     const base = {
       code: item.code,
@@ -299,7 +325,7 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
       signalScore: sig?.score ?? null,
       reasons: sig?.reasons || [],
       risks: sig?.risks || [],
-      pausedReason: valuationPauseReason || (finalized ? '' : '缺少当日已核验定稿日 K'),
+      pausedReason: valuationPauseReason || targetPauseReason || (finalized ? '' : '缺少当日已核验定稿日 K'),
       chandelierProtectionStatus: chandelierProtection?.status ?? null,
       stopStage: chandelierProtection?.stopStage ?? null,
       stopEffectivePrice: chandelierProtection?.stopEffectivePrice ?? null,
@@ -327,12 +353,97 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
         todayPnlYuan
       });
     } else {
-      watchlistNonHolding.push({
+      const adjBars = finalized?.adjustedContinuousBars ?? [];
+      const adjClose = adjBars.at(-1)?.close ?? null;
+      const rawQfqMa20 = adjBars.length >= 20
+        ? adjBars.slice(-20).reduce((sum, b) => sum + b.close, 0) / 20
+        : null;
+      const qfqMa20 = rawQfqMa20 != null ? +rawQfqMa20.toFixed(3) : null;
+      const rawDistToMa20Pct = adjClose > 0 && rawQfqMa20 > 0 ? (adjClose / rawQfqMa20 - 1) * 100 : null;
+      const distToMa20Pct = rawDistToMa20Pct != null ? +rawDistToMa20Pct.toFixed(2) : null;
+      const weekly = analyzeWeeklyTrend(adjBars);
+      const targetBuyPrice = item.targetBuyPrice > 0 ? item.targetBuyPrice : null;
+      const rawDistToTargetBuyPct = latestPrice > 0 && targetBuyPrice > 0 ? (latestPrice / targetBuyPrice - 1) * 100 : null;
+      const distToTargetBuyPct = rawDistToTargetBuyPct != null ? +rawDistToTargetBuyPct.toFixed(2) : null;
+      const entry = {
         ...base,
-        lastSellPrice: item.lastSellPrice ?? null
-      });
+        lastSellPrice: item.lastSellPrice ?? null,
+        targetBuyPrice,
+        distToTargetBuyPct,
+        qfqMa20,
+        distToMa20Pct,
+        weeklyTrend: weekly.weeklyTrend,
+        weeklyBarsCount: weekly.weeklyBarsCount
+      };
+      rawWatchMetrics.set(entry, { rawDistToTargetBuyPct, rawDistToMa20Pct });
+      watchlistNonHolding.push(entry);
     }
   }
+
+  const resonantEtfs = etfRadar
+    .filter(e => e.close != null && ['resonance_reasonable', 'pullback_watch'].includes(e.midLongStage))
+    .slice()
+    .sort(compareMidLongRadarItems)
+    .slice(0, 6)
+    .map(e => ({
+      code: e.code,
+      name: e.name,
+      sector: e.sector,
+      close: e.close,
+      pctChange: e.pctChange,
+      bias20Pct: e.bias20Pct,
+      pricePercentile: e.pricePercentile,
+      percentileWindow: e.percentileWindow,
+      midLongStage: e.midLongStage,
+      midLongLabel: e.midLongLabel
+    }));
+  const etfEvaluatedCount = etfRadar.filter(e => e.close != null && e.midLongStage && e.midLongStage !== 'insufficient_history').length;
+  const tradableKeys = new Set(watchlist.filter(isTradableSymbol).map(w => `${w.kind}:${w.code}`));
+  const enabledNonHolding = watchlistNonHolding.filter(w => w.enabled === true);
+  const eligibleNonHolding = enabledNonHolding.filter(w =>
+    !w.unverifiedClose && !w.pausedReason && w.close > 0 && tradableKeys.has(`${w.kind}:${w.code}`));
+  const watchCandidates = eligibleNonHolding
+    .map(w => {
+      const raw = rawWatchMetrics.get(w) ?? {};
+      const triggers = [];
+      const FLOAT_EPS = 1e-9;
+      if (w.targetBuyPrice > 0 && raw.rawDistToTargetBuyPct != null && raw.rawDistToTargetBuyPct <= 3 + FLOAT_EPS) triggers.push('near_target_buy');
+      if (w.weeklyTrend === 'bull' && raw.rawDistToMa20Pct != null &&
+          raw.rawDistToMa20Pct >= -3 - FLOAT_EPS && raw.rawDistToMa20Pct <= 3 + FLOAT_EPS) {
+        triggers.push('weekly_bull_near_ma20');
+      }
+      if (!triggers.length) return null;
+      return {
+        code: w.code,
+        name: w.name,
+        kind: w.kind,
+        positionStatus: w.positionStatus,
+        close: w.close,
+        targetBuyPrice: w.targetBuyPrice,
+        distToTargetBuyPct: w.distToTargetBuyPct,
+        qfqMa20: w.qfqMa20,
+        distToMa20Pct: w.distToMa20Pct,
+        weeklyTrend: w.weeklyTrend,
+        triggers
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) =>
+      (b.triggers.length - a.triggers.length) ||
+      (Number(b.triggers.includes('near_target_buy')) - Number(a.triggers.includes('near_target_buy'))) ||
+      (Math.abs(a.distToMa20Pct ?? 999) - Math.abs(b.distToMa20Pct ?? 999)) ||
+      a.code.localeCompare(b.code))
+    .slice(0, 8);
+  const opportunityWatch = {
+    coverage: {
+      etfEvaluatedCount,
+      etfPoolSize: etfRadar.length,
+      watchEvaluatedCount: eligibleNonHolding.length,
+      watchEnabledNonHoldingCount: enabledNonHolding.length
+    },
+    resonantEtfs,
+    watchCandidates
+  };
 
   const activeHoldings = holdings.filter(h => h.shares > 0 || h.shares === null);
   const valuedCount = activeHoldings.filter(h => h.marketValue != null).length;
@@ -403,6 +514,7 @@ export function buildDailyReviewSnapshot(store, { reviewDate, nowMs = Date.now()
     },
     etfRadar,
     radarCoverage,
+    opportunityWatch,
     portfolio: {
       holdingCount: activeHoldings.length,
       valuedCount,
@@ -831,6 +943,20 @@ export class DailyReviewService {
           snapshot.radarCoverage.rankedCount < snapshot.radarCoverage.poolSize)) {
         snapshot = await this.withMarketOp(async () => {
           await this.#refreshClosingData(scanSummary);
+          return buildSnapshot();
+        });
+      } else if (!historical && !skipScan && this.collector && snapshot.opportunityWatch?.coverage &&
+          snapshot.opportunityWatch.coverage.etfEvaluatedCount < snapshot.opportunityWatch.coverage.etfPoolSize) {
+        // 升级首日或仅有旧短窗满榜时，至多补扫一次 18 只 ETF 长窗，不重复扫全量持仓。
+        snapshot = await this.withMarketOp(async () => {
+          try {
+            const radar = await scanSectorRotationRadar(this.collector, this.store);
+            scanSummary.radarOk = radar.rankedCount === radar.poolSize;
+            if (!scanSummary.radarOk) scanSummary.warnings.push(`收盘 ETF 榜单覆盖 ${radar.rankedCount}/${radar.poolSize}`);
+          } catch (error) {
+            scanSummary.radarOk = false;
+            scanSummary.warnings.push(`ETF 长窗补充异常：${error.message}`);
+          }
           return buildSnapshot();
         });
       }

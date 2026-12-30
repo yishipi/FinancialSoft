@@ -1,6 +1,6 @@
 import { esc, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import { destroyActiveCharts, mountBacktestKlineChart, mountEquityCompareChart } from '../components/klineChart.js';
-import { hasOosBreakdown, oosBadge, oosDetails, infoTip, matchExistingWatchItem, renderPositionBadge, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
+import { compareMidLongRadarItems, hasOosBreakdown, midLongStageBadgeClass, oosBadge, oosDetails, infoTip, matchExistingWatchItem, renderPositionBadge, renderTrendPill, STRATEGY_SHORT_NAMES, strategyTip } from './shared.js';
 
 let chartBackfillSequence = 0;
 
@@ -1245,6 +1245,52 @@ function renderEquitySvg(curve = [], inSampleEnd = '') {
 
 /** 两个入口使用相同的 ETF 实时榜。 */
 export function renderRadarTable(radar, { midLong = false } = {}) {
+  if (midLong) {
+    const rows = radar?.all?.length ? [...radar.all].sort(compareMidLongRadarItems) : [];
+    return `    <section class="section">
+      <div class="section-header">
+        <div>
+          <h2>主流 18 只行业 ETF 三周期共振与位置尺 ${infoTip('midLongRadar', '行业 ETF 三周期共振与位置尺')}</h2>
+          <p>${radar?.error ? esc(radar.error) : radar ? `已核验 ${radar.rankedCount}/${radar.poolSize ?? 18} 只 ETF · 更新时间 ${fmtTime(radar.capturedAt)} · 盘中末柱含当日行情，周/月末柱含当周/当月最新行情` : '一键扫描 18 只宽基与行业 ETF，查看日/周/月白盒趋势共振与区间高低位置'}</p>
+        </div>
+        <button class="primary" id="btn-scan-radar">立即扫描 18 只主线 ETF</button>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>ETF / 赛道</th><th>现价 / 当日</th><th>20日 / 60日</th><th>日 / 周 / 月趋势</th><th>区间位置 ${infoTip('pricePercentile', '区间高低位置')} / MA20乖离</th><th>阶段判定</th><th>快捷操作</th></tr></thead>
+          <tbody>
+            ${rows.length ? rows.map(etf => {
+              const hasMidLong = Boolean(etf.midLongStage) && !etf.midLongStale;
+              const winLabel = etf.percentileWindow === '2y' ? '近2年' : etf.percentileWindow === '1y' ? '近1年' : '';
+              const posText = hasMidLong && Number.isFinite(etf.pricePercentile)
+                ? `<strong>${etf.pricePercentile.toFixed(1)}%</strong> <span class="hint">(${winLabel} · ${etf.dailyBarsCount ?? '--'}日)</span>`
+                : '<span class="muted">--</span>';
+              const biasText = hasMidLong && Number.isFinite(etf.bias20Pct)
+                ? `MA20 ${etf.bias20Pct >= 0 ? '+' : ''}${etf.bias20Pct.toFixed(2)}%`
+                : 'MA20 --';
+              const stageHtml = hasMidLong
+                ? `<span class="badge ${midLongStageBadgeClass(etf.midLongStage)}">${esc(etf.midLongLabel || etf.midLongStage)}</span>`
+                : '<span class="badge warn">待重新扫描更新</span>';
+              return `
+              <tr>
+                <td><strong>${esc(etf.name)}</strong> <span class="muted">${esc(etf.code)} · ${esc(etf.sector)}</span></td>
+                <td class="num">${fmtPrice(etf.price)}<div class="hint ${pctClass(etf.pctChange)}">${fmtPct(etf.pctChange)}</div></td>
+                <td class="num"><span class="${hasMidLong ? pctClass(etf.ret20d) : ''}">${!hasMidLong || etf.ret20d == null ? '—' : fmtPct(etf.ret20d)}</span><div class="hint ${hasMidLong ? pctClass(etf.ret60d) : ''}">${!hasMidLong || etf.ret60d == null ? '—' : fmtPct(etf.ret60d)}</div></td>
+                <td><div class="trend-triad">${hasMidLong ? `${renderTrendPill('日', etf.dailyTrend)}${renderTrendPill('周', etf.weeklyTrend)}${renderTrendPill('月', etf.monthlyTrend)}` : '<span class="hint">待扫描</span>'}</div></td>
+                <td class="num">${posText}<div class="hint">${esc(biasText)}</div></td>
+                <td>${stageHtml}</td>
+                <td>
+                  <div class="actions">
+                    <button type="button" class="small" data-radar-watch="${esc(etf.code)}" data-radar-name="${esc(etf.name)}">加自选</button>
+                  </div>
+                </td>
+              </tr>`;
+            }).join('') : `<tr><td colspan="7" class="empty">${radar?.capturedAt ? `上次成功扫描于 ${fmtTime(radar.capturedAt)}。当前暂无有效排名，请重新扫描。` : '暂无有效排名，请点击右上角「立即扫描 18 只主线 ETF」。'}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+  }
   return `    <section class="section">
       <div class="section-header">
         <div>
@@ -1270,7 +1316,7 @@ export function renderRadarTable(radar, { midLong = false } = {}) {
                 <td class="num"><strong class="${scoreColor(etf.radarScore)}">${etf.radarScore}</strong></td>
                 <td>
                   <div class="actions">
-                    ${!midLong ? `<button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>` : ''}
+                    <button type="button" class="small" data-radar-bt="${esc(etf.code)}">回测</button>
                     <button type="button" class="small" data-radar-watch="${esc(etf.code)}" data-radar-name="${esc(etf.name)}">加自选</button>
                   </div>
                 </td>

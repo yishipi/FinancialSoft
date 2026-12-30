@@ -400,6 +400,13 @@ dialog footer { justify-content: flex-end; border-top: 1px solid var(--border); 
   .index-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-col, .settings-grid, .push-grid { grid-template-columns: 1fr; }
 }
+/* 阶段 B：行业 ETF 三周期趋势徽标与趋势选股白盒条件芯片（严格零内联样式） */
+.trend-triad { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.trend-pill { padding: 2px 6px; font-size: 11px; }
+.cond-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.cond-chip { padding: 1px 6px; font-size: 11px; font-weight: 500; }
+.screen-val-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-top: 8px; }
+
 /* M2: 离线日 K 线买卖点叠加图（严格零内联样式，静态署名） */
 .kline-box {
   border: 1px solid var(--line, #e2e8f0);

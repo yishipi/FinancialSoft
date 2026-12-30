@@ -1,9 +1,16 @@
 import { esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass } from '../format.js';
 import { renderRadarTable } from './backtest.js';
-import { formatIntelError, renderAiObservations } from './shared.js';
+import { formatIntelError, infoTip, renderAiObservations } from './shared.js';
 
 const tabs = { sectors: '板块与代表股', uptrend: '趋势与主升浪', radar: 'ETF 轮动雷达' };
-const stage = { near_ma20: '接近 MA20 · 低乖离', recent_high: '近期新高', trend_hold: '多头趋势' };
+const stage = { near_ma20: '接近 MA20 · 低乖离', recent_high: '近5日触及60日收盘新高', trend_hold: '多头趋势' };
+const weeklyBadge = {
+  bull: { text: '周线多头', cls: 'buy' },
+  neutral: { text: '周线震荡', cls: 'warn' },
+  bear: { text: '周线走弱', cls: 'sell' },
+  unknown: { text: '周线样本不足', cls: '' }
+};
+const valuationSourceNames = { eastmoney: '东财', tencent: '腾讯' };
 const channelNames = {
   hithink: '同花顺',
   eastmoney: '东方财富',
@@ -51,11 +58,27 @@ function formatChannelStatsRows(channelStats) {
     }).join('')}</tbody></table></div>`;
 }
 
+function renderValuationCell(s) {
+  const peHtml = !Number.isFinite(s.peDynamic) ? '—'
+    : s.peDynamic < 0 ? `<span class="badge warn">亏损</span> ${s.peDynamic.toFixed(2)}`
+    : s.peDynamic === 0 ? '<span class="badge">PE 0</span>'
+    : s.peDynamic.toFixed(2);
+  const pbHtml = !Number.isFinite(s.pb) ? '—'
+    : s.pb <= 0 ? `<span class="badge warn">PB≤0</span> ${s.pb.toFixed(2)}`
+    : s.pb.toFixed(2);
+  const src = valuationSourceNames[s.valuationSource] || '';
+  return `<div>PE ${peHtml}</div><div class="hint">PB ${pbHtml}${src ? ` · ${esc(src)}` : ''}</div>`;
+}
+
 function stocks(items, trend = false, referenceOnly = false, aiData = null, { midLong = false } = {}) {
   return `<div class="table-scroll"><table><thead><tr><th>股票 / 行业</th><th>现价</th><th>涨跌幅</th><th>成交额</th>
-    ${trend ? `<th>趋势分 / 阶段</th><th>RS20 / 乖离率</th><th>${midLong ? '数据状态' : '核验 / 布林 2.0'}</th>` : '<th>60日涨幅</th><th>主力净流入</th>'}<th>操作</th>
+    ${trend
+      ? (midLong
+        ? `<th>PE(动) / PB ${infoTip('singleSourceVal', '现期单源估值参考')}</th><th>周线与白盒命中条件</th><th>RS20 / 乖离率</th><th>数据状态</th>`
+        : '<th>趋势分 / 阶段</th><th>RS20 / 乖离率</th><th>核验 / 布林 2.0</th>')
+      : '<th>60日涨幅</th><th>主力净流入</th>'}<th>操作</th>
     </tr></thead><tbody>${items.map(s => {
-      const hotHit = s.factorBreakdown?.sector === 100 || (Array.isArray(s.hotIndustryCodes) && s.hotIndustryCodes.length > 0);
+      const hotHit = s.inHotIndustry === true || s.factorBreakdown?.sector === 100 || (Array.isArray(s.hotIndustryCodes) && s.hotIndustryCodes.length > 0);
       const srcLabel = Array.isArray(s.candidateSources) && s.candidateSources.length ? formatChannels(s.candidateSources) : '';
       const aiNote = trend && !referenceOnly && aiData?.status === 'ok' &&
         (aiData.observations || []).some(o => o.code === s.code)
@@ -64,17 +87,27 @@ function stocks(items, trend = false, referenceOnly = false, aiData = null, { mi
       const stageBadge = s.stageTag === 'near_ma20'
         ? `<span class="badge ok">${stage.near_ma20}</span>`
         : (stage[s.stageTag] || '待确认');
+      const wk = weeklyBadge[s.weeklyTrend] || null;
+      const conds = Array.isArray(s.matchedConditions) ? s.matchedConditions : [];
       return `<tr>
       <td><strong>${esc(s.name)}</strong>${hotHit ? ' <span class="badge buy">强势行业</span>' : ''}
         <div class="hint">${esc(s.code)} · ${esc(s.industry || '未知')}${srcLabel ? ` · ${esc(srcLabel)}` : ''}</div>${aiNote}</td>
       <td class="num">${fmtPrice(s.price)}</td><td class="num ${pctClass(s.pctChange)}">${fmtPct(s.pctChange)}</td><td class="num">${fmtMoney(s.amount)}</td>
-      ${trend ? `<td><strong>${score(s.uptrendScore)}</strong> · ${stageBadge}
-        <progress class="score-progress" value="${Math.max(0, Math.min(100, Math.round(s.uptrendScore || 0)))}" max="100" aria-hidden="true"></progress>
-        <div class="hint">均线多头 · 趋势拟合 ${score(s.r2 * 100)}% · 量比 ${score(s.volRatio20)}</div></td>
-        <td class="num">${s.rs20Pct == null ? '—' : fmtPct(s.rs20Pct)} / ${percent(s.bias20Pct)}</td>
-        <td>${!referenceOnly && s.verified
-          ? (midLong ? '<span class="badge ok">已确认</span>' : (s.bollV2Signal ? `<span class="badge buy">双源核验 · ${esc(s.bollV2Signal)}</span>` : '双源核验 · 未共振'))
-          : s.status === 'budget_skipped' ? '<span class="badge warn">超时 · 仅供参考</span>' : `<span class="badge">${midLong ? '数据待补充' : '缺独立来源'} · 仅供参考</span>`}</td>`
+      ${trend ? (midLong
+        ? `<td class="num">${renderValuationCell(s)}</td>
+          <td><div>${wk ? `<span class="badge ${wk.cls}">${esc(wk.text)}</span> ` : ''}${stageBadge}</div>
+            ${conds.length ? `<div class="cond-chips">${conds.map(c => `<span class="badge cond-chip">${esc(c)}</span>`).join('')}</div>` : ''}
+            <div class="hint">趋势拟合 ${score(s.r2 * 100)}% · 量比 ${score(s.volRatio20)}${Number.isFinite(s.weeklyBarsCount) ? ` · ${s.weeklyBarsCount}周` : ''}</div></td>
+          <td class="num">${s.rs20Pct == null ? '<span class="muted">基准待核验</span>' : fmtPct(s.rs20Pct)} / ${percent(s.bias20Pct)}</td>
+          <td>${!referenceOnly && s.verified ? '<span class="badge ok">已确认</span>'
+            : s.status === 'budget_skipped' ? '<span class="badge warn">超时 · 仅供参考</span>' : '<span class="badge">数据待补充 · 仅供参考</span>'}</td>`
+        : `<td><strong>${score(s.uptrendScore)}</strong> · ${stageBadge}
+          <progress class="score-progress" value="${Math.max(0, Math.min(100, Math.round(s.uptrendScore || 0)))}" max="100" aria-hidden="true"></progress>
+          <div class="hint">均线多头 · 趋势拟合 ${score(s.r2 * 100)}% · 量比 ${score(s.volRatio20)}</div></td>
+          <td class="num">${s.rs20Pct == null ? '—' : fmtPct(s.rs20Pct)} / ${percent(s.bias20Pct)}</td>
+          <td>${!referenceOnly && s.verified
+            ? (s.bollV2Signal ? `<span class="badge buy">双源核验 · ${esc(s.bollV2Signal)}</span>` : '双源核验 · 未共振')
+            : s.status === 'budget_skipped' ? '<span class="badge warn">超时 · 仅供参考</span>' : '<span class="badge">缺独立来源 · 仅供参考</span>'}</td>`)
         : `<td class="num">${s.ret60d == null ? '—' : fmtPct(s.ret60d)}</td><td class="num">${s.mainNetInflow == null ? '—' : fmtMoney(s.mainNetInflow)}</td>`}
       <td><div class="actions"><button class="small" data-pick-watch="${esc(s.code)}">加自选</button>
         <button class="small" data-preview="${esc(s.code)}">详情</button>
@@ -220,15 +253,20 @@ function trendResult(data, capabilities = {}, aiStatus = null, aiEntry = null) {
   const missingChan = data.missingChannels?.length ? ` · 缺失/跳过通道：${formatChannels(data.missingChannels)}` : '';
   const missingInd = data.missingIndustryLists?.length ? ` · 缺行业成分：${data.missingIndustryLists.join('、')}` : '';
   const diagText = formatQuoteDiagnostics(data.quoteDiagnostics);
-  const empty = s.missingHardFields ? '部分股票缺少市值或换手率，暂无通过核验的股票。'
+  const empty = s.missingValuationFields && !s.shortlisted ? '已启用估值筛选，部分股票缺少单源 PE/PB 数据，暂无通过核验的股票。'
+    : s.valuationRejected && !s.shortlisted ? '当前估值筛选条件过滤后暂无符合条件的股票，可放宽最高 PE/PB 后重试。'
+    : s.missingHardFields ? '部分股票缺少市值或换手率，暂无通过核验的股票。'
     : s.missingCount ? '行情证据不足（缺独立原价来源），暂无通过双源核验的股票。'
     : conflictCount ? '已剔除价格冲突行情，暂无通过核验的股票。' : '本轮没有符合条件的股票。';
   const aiDisabled = Boolean(!data.resultId || !verifiedItems.length || !aiStatus?.configured || !aiStatus?.ready || aiEntry?.loading);
   const aiData = aiEntry?.data?.status === 'ok' && (!aiEntry.data.resultId || aiEntry.data.resultId === data.resultId) ? aiEntry.data : null;
-  return `<p class="hint">${esc(scope)}${esc(actualLabel)}${data.hotSectorDegraded ? ' · 未计入热门行业' : ''}${esc(missingChan)}${esc(missingInd)}</p>
+  const valDiag = (s.valuationRejected > 0 || s.missingValuationFields > 0)
+    ? `<p class="hint">单源估值筛选：淘汰 ${s.valuationRejected ?? 0} · 缺估值跳过 ${s.missingValuationFields ?? 0}</p>` : '';
+  return `<p class="hint">${esc(scope)}${esc(actualLabel)}${data.hotSectorDegraded ? ' · 热门行业目录覆盖不全' : ''}${esc(missingChan)}${esc(missingInd)}</p>
     <div class="hint">双源核验 <strong>${verifiedCount}</strong> · 仅供参考 <strong>${referenceOnlyCount}</strong> · 冲突排除 ${conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</div>
     <details class="mt-4"><summary>采集与核验详情${capabilities?.screenerChannelStats && data.channelStats ? '（含分通道采样与验价诊断）' : ''}</summary>
       <p class="hint mt-4">硬条件可核验 ${s.hardChecked} · 不达标 ${s.hardRejected} · 缺市值或换手率 ${s.missingHardFields}</p>
+      ${valDiag}
       <p class="hint">实收 ${s.received} · 去重有效 ${s.unique} · 精筛 ${s.shortlisted} · 符合 ${s.qualified} · 双源核验 ${verifiedCount} · 仅供参考 ${referenceOnlyCount} · 冲突 ${conflictCount} · 缺证 ${s.missingCount} · 超时 ${s.timeoutCount}</p>
       ${diagText ? `<p class="hint">腾讯逐股验价：${esc(diagText)}</p>` : ''}
       ${capabilities?.screenerChannelStats ? formatChannelStatsRows(data.channelStats) : ''}
@@ -244,21 +282,54 @@ function trendResult(data, capabilities = {}, aiStatus = null, aiEntry = null) {
     ${referenceItems.length ? `<h2 class="mt-8">${capabilities?.midLongMode ? '参考区 · 数据待补充' : '仅供参考 · 未完成双源核验（不计布林共振）'}</h2>` + stocks(referenceItems, true, true, null, { midLong: Boolean(capabilities?.midLongMode) }) : ''}`;
 }
 
+const expiryTimers = new WeakMap();
+
+function clearExpiryTimer(root) {
+  const timer = expiryTimers.get(root);
+  if (timer) {
+    clearTimeout(timer);
+    expiryTimers.delete(root);
+  }
+}
+
 /** 重置展示资格时同时清理过期、计时和选股上下文，空容器不再参与轮询。 */
 function resetValidity(root) {
+  clearExpiryTimer(root);
   delete root.dataset.screenerExpires;
   delete root.dataset.context;
   delete root.dataset.expired;
   delete root.dataset.resultId;
+  delete root.dataset.route;
+  delete root.dataset.instanceId;
+}
+
+/** 幂等应用过期展示状态：仅锁定依赖旧快照的 AI 点评、板块榜与兼容回测入口，保持个股看线与加自选可用。 */
+function applyExpiredUi(root) {
+  const route = root.dataset.route || '';
+  const allowStockFollowup = route === 'uptrend' || route === 'detail';
+  root.dataset.expired = '1';
+  if (allowStockFollowup) {
+    root.querySelectorAll('#btn-ai-screener-comment, [data-pick-bt]').forEach(button => { button.disabled = true; });
+  } else {
+    root.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  }
+  if (!root.querySelector('.screener-expired-banner')) {
+    const text = allowStockFollowup
+      ? '结果已过期，只读展示（榜单指标仅供参考，点标的仍可查看最新日 K / 分时或加自选；AI 点评请重新筛选）。'
+      : '结果已过期，只读展示，请重新筛选或刷新榜单。';
+    root.insertAdjacentHTML('afterbegin', `<p class="badge warn screener-expired-banner">${text}</p>`);
+  }
 }
 
 function expire(root) {
   if (root.dataset.expired) return true;
+  if (!('screenerExpires' in root.dataset)) return false;
   if (!(Number(root.dataset.screenerExpires) <= Date.now())) return false;
-  resetValidity(root);
-  root.dataset.expired = '1';
-  root.querySelectorAll('button').forEach(button => { button.disabled = true; });
-  root.insertAdjacentHTML('afterbegin', '<p class="badge warn">结果已过期，只读展示，请重新筛选或刷新榜单。</p>');
+  clearExpiryTimer(root);
+  delete root.dataset.screenerExpires;
+  delete root.dataset.context;
+  delete root.dataset.resultId;
+  applyExpiredUi(root);
   return true;
 }
 
@@ -268,6 +339,31 @@ function checkExpiry() {
 }
 globalThis.addEventListener?.('pageshow', checkExpiry);
 globalThis.document?.addEventListener('visibilitychange', checkExpiry);
+
+function parseOptionalNum(value) {
+  if (value === null || value === undefined || String(value).trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function draftVal(value, fallback) {
+  return value !== undefined && value !== null && String(value).trim() !== '' ? value : fallback;
+}
+
+function uptrendSummaryText(d) {
+  const parts = [
+    `市值≥${draftVal(d.minMarketCapYi, 50)}亿`,
+    `成交额≥${draftVal(d.minAmountYi, 3)}亿`,
+    `乖离≤${draftVal(d.maxBias20Pct, 15)}%`,
+    `${draftVal(d.limit, 20)}条`
+  ];
+  if (d.excludeLossMaking) parts.push('排除亏损股(PE>0)');
+  const pe = parseOptionalNum(d.maxPe);
+  if (pe != null) parts.push(`0<PE≤${pe}`);
+  const pb = parseOptionalNum(d.maxPb);
+  if (pb != null) parts.push(`0<PB≤${pb}`);
+  return `（${parts.join(' · ')}）`;
+}
 
 /** 数据只在本次视图内展示。交互产生的请求按序号交付，切页和断线后丢弃旧响应。 */
 export function renderScreener({ workspace, state, api, runAction, refresh, navigate, openBacktest, strategyLabel, render, openDetail }, active) {
@@ -301,8 +397,13 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
           <button class="primary">开始筛选</button>
           ${!midLong ? `<label class="check"><input type="checkbox" name="onlyBollV2" ${draft.onlyBollV2 ? 'checked' : ''}>仅看布林 2.0 共振</label>` : ''}
         </div>
-        <details class="mt-8"><summary>筛选条件 <span class="hint" data-uptrend-summary>（市值≥${esc(draft.minMarketCapYi ?? 50)}亿 · 成交额≥${esc(draft.minAmountYi ?? 3)}亿 · 乖离≤${esc(draft.maxBias20Pct ?? 15)}% · ${esc(draft.limit ?? 20)}条）</span></summary><div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
+        <details class="mt-8"><summary>筛选条件 <span class="hint" data-uptrend-summary>${esc(uptrendSummaryText(draft))}</span></summary><div class="screen-fields">${fields.map(([key, title, value, min, max]) =>
           `<label>${title}<input type="number" name="${key}" min="${min}" max="${max}" step="${key === 'limit' ? 1 : 'any'}" value="${esc(draft[key] ?? value)}" required></label>`).join('')}
+          <label>最高 PE（0&lt;PE≤上限，留空不限）<input type="number" name="maxPe" min="5" max="500" step="any" value="${esc(draft.maxPe ?? '')}" placeholder="不限"></label>
+          <label>最高 PB（0&lt;PB≤上限，留空不限）<input type="number" name="maxPb" min="0.5" max="50" step="any" value="${esc(draft.maxPb ?? '')}" placeholder="不限"></label>
+          </div>
+          <div class="screen-val-row">
+            <label class="check"><input type="checkbox" name="excludeLossMaking" ${draft.excludeLossMaking ? 'checked' : ''}>排除亏损股（要求单源 PE &gt; 0）</label>
           </div></details>`}</form>
       <div class="screen-layout ${tab === 'sectors' ? 'screen-split' : ''}">
         <div id="screen-results" aria-live="polite"></div>
@@ -315,23 +416,53 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
     try { localStorage.setItem(strategyKey, select.value); } catch { /* 本次有效 */ }
   };
   for (const btn of workspace.querySelectorAll('[data-screen-tab]')) btn.onclick = () => {
-    if (tab !== btn.dataset.screenTab) { state.screenerTab = btn.dataset.screenTab; render(); }
+    if (tab !== btn.dataset.screenTab) {
+      workspace.querySelectorAll('#screen-results, #screen-detail').forEach(clearExpiryTimer);
+      state.screenerTab = btn.dataset.screenTab;
+      render();
+    }
   };
+  function syncWatchButtons(root) {
+    if (!root) return;
+    const watchCodes = new Set((state.data.watchlist || []).map(item => item.code));
+    for (const button of root.querySelectorAll('[data-pick-watch], [data-radar-watch]')) {
+      if (button.dataset.busy === '1') continue;
+      const code = button.dataset.pickWatch || button.dataset.radarWatch;
+      if (code && watchCodes.has(code)) {
+        button.disabled = true;
+        button.textContent = '已添加';
+      } else {
+        button.disabled = false;
+        button.textContent = '加自选';
+      }
+    }
+  }
   function bindActions(root, data = {}) {
     for (const btn of root.querySelectorAll('[data-preview]')) btn.onclick = () => {
-      if (!active() || expire(root)) return;
+      if (!active()) return;
+      const isExpired = expire(root);
       const stock = [...(data.items || []), ...(data.verifiedItems || []), ...(data.referenceItems || [])].find(s => s.code === btn.dataset.preview);
-      if (stock) openDetail(state.data.watchlist.find(item => item.code === stock.code) || stock, data);
+      if (!stock) return;
+      const existing = state.data.watchlist.find(item => item.code === stock.code);
+      if (existing) openDetail(existing, data, isExpired);
+      else openDetail(stock, isExpired ? { ...data, snapshotExpired: true } : data, isExpired);
     };
-    for (const button of root.querySelectorAll('[data-pick-watch], [data-radar-watch]')) button.onclick = () => {
-      if (!active() || expire(root)) return;
+    for (const button of root.querySelectorAll('[data-pick-watch], [data-radar-watch]')) {
       const code = button.dataset.pickWatch || button.dataset.radarWatch;
-      return runAction('saveWatchItem', { code, preferredStrategy: select.value, createOnly: true },
-        '已加入自选股', { button, busyText: '添加中…', refreshAfter: false }).then(ok => {
-          if (ok && active()) void refresh(true, true);
-          if (ok && button.isConnected) { button.disabled = true; button.textContent = '已添加'; }
-        });
-    };
+      button.onclick = () => {
+        if (!active() || button.disabled || button.dataset.busy === '1') return;
+        expire(root);
+        button.dataset.busy = '1';
+        return runAction('saveWatchItem', { code, preferredStrategy: select.value, createOnly: true },
+          '已加入自选股', { button, busyText: '添加中…', refreshAfter: false }).then(ok => {
+            if (ok && active()) void refresh(true, true);
+            if (ok && button.isConnected) { button.disabled = true; button.textContent = '已添加'; }
+          }).finally(() => {
+            if (button.isConnected) delete button.dataset.busy;
+          });
+      };
+    }
+    syncWatchButtons(root);
     for (const button of root.querySelectorAll('[data-pick-bt], [data-radar-bt]')) button.onclick = () =>
       active() && !expire(root) && openBacktest({ code: button.dataset.pickBt || button.dataset.radarBt });
   }
@@ -349,10 +480,15 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
   let sequence = 0;
   let debounce;
   state.checkScreenerContext = health => {
-    if (!active()) return;
+    if (!active()) {
+      clearExpiryTimer(results);
+      clearExpiryTimer(detail);
+      return;
+    }
     for (const root of [results, detail]) {
       if (root.dataset.context && root.dataset.context !== health?.screenerContextVersion) root.dataset.screenerExpires = '0';
       if (expire(root) && root === results) aiCommentAbort?.abort();
+      syncWatchButtons(root);
     }
   };
   function updateSort(pctOnly) {
@@ -422,11 +558,24 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
       if (!current()) return;
       const { data } = entry;
       const expires = Date.parse(data.validUntil);
+      const instanceId = String(serial);
+      root.dataset.route = route;
+      root.dataset.instanceId = instanceId;
       root.dataset.context = data.screenerContextVersion || '';
       root.dataset.screenerExpires = String(Number.isFinite(expires) ? expires : 0);
       if (route === 'uptrend') root.dataset.resultId = data.resultId || '';
       if (root === results && tab === 'sectors') updateSort(data.rankingMode === 'pct_only');
-      const criteria = route === 'uptrend' ? `市值 ≥ ${params.minMarketCapYi} 亿 · 成交额 ≥ ${params.minAmountYi} 亿 · 乖离 ≤ ${params.maxBias20Pct}% · ${params.limit} 条${params.onlyBollV2 ? ' · 仅共振' : ''}`
+      const criteria = route === 'uptrend'
+        ? [
+          `市值 ≥ ${params.minMarketCapYi} 亿`,
+          `成交额 ≥ ${params.minAmountYi} 亿`,
+          `乖离 ≤ ${params.maxBias20Pct}%`,
+          `${params.limit} 条`,
+          params.onlyBollV2 ? '仅共振' : '',
+          params.excludeLossMaking ? '排除亏损股(PE>0)' : '',
+          params.maxPe != null ? `0<PE≤${params.maxPe}` : '',
+          params.maxPb != null ? `0<PB≤${params.maxPb}` : ''
+        ].filter(Boolean).join(' · ')
         : route === 'sectors' ? [...form.querySelectorAll('select')].map(s => s.selectedOptions[0]?.textContent).join(' · ') : params.code;
       const paint = () => {
         root.innerHTML = `<p class="hint">当前结果所用条件 · ${esc(criteria)} · ${fmtTime(data.capturedAt)}</p>` + template(data, { reusable });
@@ -438,6 +587,7 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
         }
         bindActions(root, data);
         if (route === 'uptrend') bindUptrendAi(root, data, paint);
+        if (root.dataset.expired === '1') applyExpiredUi(root);
       };
       paint();
       if (state.data.capabilities?.screenerContextVersion && data.screenerContextVersion !== state.data.screenerContextVersion) root.dataset.screenerExpires = '0';
@@ -445,9 +595,12 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
         if (root === results) aiCommentAbort?.abort();
         return;
       }
-      setTimeout(() => {
-        if (root.isConnected && expire(root) && root === results) aiCommentAbort?.abort();
+      clearExpiryTimer(root);
+      const timerId = setTimeout(() => {
+        expiryTimers.delete(root);
+        if (root.isConnected && root.dataset.instanceId === instanceId && expire(root) && root === results) aiCommentAbort?.abort();
       }, Math.max(0, expires - Date.now()));
+      expiryTimers.set(root, timerId);
       for (const btn of root.querySelectorAll('[data-board]')) btn.onclick = () => {
         if (expire(root)) return;
         root.querySelectorAll('tr.row-selected').forEach(tr => tr.classList.remove('row-selected'));
@@ -529,12 +682,16 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
     };
   }
   form.oninput = () => {
-    Object.assign(draft, Object.fromEntries(new FormData(form)));
+    const fd = Object.fromEntries(new FormData(form));
+    Object.assign(draft, fd);
     if (tab === 'uptrend') {
       draft.onlyBollV2 = Boolean(form.elements.onlyBollV2?.checked);
+      draft.excludeLossMaking = Boolean(form.elements.excludeLossMaking?.checked);
+      draft.maxPe = form.elements.maxPe?.value ?? '';
+      draft.maxPb = form.elements.maxPb?.value ?? '';
       const summaryEl = form.querySelector('[data-uptrend-summary]');
       if (summaryEl) {
-        summaryEl.textContent = `（市值≥${draft.minMarketCapYi || 50}亿 · 成交额≥${draft.minAmountYi || 3}亿 · 乖离≤${draft.maxBias20Pct || 15}% · ${draft.limit || 20}条）`;
+        summaryEl.textContent = uptrendSummaryText(draft);
       }
     }
   };
@@ -555,8 +712,13 @@ export function renderScreener({ workspace, state, api, runAction, refresh, navi
       }, force);
     }
     const numbers = Object.fromEntries(fields.map(([key]) => [key, Number(draft[key])]));
+    const optionalVal = {
+      excludeLossMaking: Boolean(draft.excludeLossMaking),
+      maxPe: parseOptionalNum(draft.maxPe),
+      maxPb: parseOptionalNum(draft.maxPb)
+    };
     aiCommentAbort?.abort();
-    return load(results, 'uptrend', { ...numbers, onlyBollV2: draft.onlyBollV2 },
+    return load(results, 'uptrend', { ...numbers, onlyBollV2: Boolean(draft.onlyBollV2), ...optionalVal },
       data => trendResult(data, state.data.capabilities, state.data.aiInsights, data.resultId ? aiComments.get(data.resultId) : null), force);
   }
   form.onsubmit = event => { event.preventDefault(); void submit(true); };

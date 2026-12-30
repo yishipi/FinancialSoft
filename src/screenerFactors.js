@@ -1,3 +1,4 @@
+import { analyzeWeeklyTrend } from './midLongTrend.js';
 import { calcBollTopBottomV2 } from './strategyFactors.js';
 import { elapsedTradingMinutes, getShanghaiTime } from './tradingClock.js';
 
@@ -62,9 +63,9 @@ export function identifySectorLeaders(stocks) {
   return { pioneerLeader, coreLeader: first ?? null };
 }
 
-/** 已知条件足以淘汰时，缺失的其他字段不影响结论。 */
-export function shortlist(stocks, { minMarketCapYi, minAmountYi }, stats = {}) {
-  const pool = [];
+/** 已知条件足以淘汰时，缺失的其他字段不影响结论。可选估值条件独立计数，未启用时不拦截缺估值股票。 */
+export function shortlist(stocks, { minMarketCapYi, minAmountYi, excludeLossMaking = false, maxPe = null, maxPb = null }, stats = {}) {
+  const hardPassed = [];
   let missing = 0, rejected = 0;
   for (const s of stocks) {
     const hasCap = Number.isFinite(s.marketCap) && s.marketCap > 0;
@@ -72,9 +73,32 @@ export function shortlist(stocks, { minMarketCapYi, minAmountYi }, stats = {}) {
     if (!s.tradable || !(s.price > 0 && s.price < s.limitUp * 0.995 && s.pctChange > -3 && s.amount >= minAmountYi * 1e8) ||
         (hasCap && s.marketCap < minMarketCapYi * 1e8) || (hasTurnover && (s.turnoverRate < 1 || s.turnoverRate > 25))) rejected++;
     else if (!hasCap || !hasTurnover) missing++;
-    else pool.push(s);
+    else hardPassed.push(s);
   }
-  Object.assign(stats, { hardChecked: rejected + pool.length, hardRejected: rejected, missingHardFields: missing });
+  const needPe = Boolean(excludeLossMaking) || maxPe != null;
+  const needPb = maxPb != null;
+  let valuationRejected = 0, missingValuationFields = 0;
+  const pool = [];
+  if (needPe || needPb) {
+    for (const s of hardPassed) {
+      const hasPe = Number.isFinite(s.peDynamic);
+      const hasPb = Number.isFinite(s.pb);
+      const peFail = needPe && hasPe && (s.peDynamic <= 0 || (maxPe != null && s.peDynamic > maxPe));
+      const pbFail = needPb && hasPb && (s.pb <= 0 || s.pb > maxPb);
+      if (peFail || pbFail) valuationRejected++;
+      else if ((needPe && !hasPe) || (needPb && !hasPb)) missingValuationFields++;
+      else pool.push(s);
+    }
+  } else {
+    pool.push(...hardPassed);
+  }
+  Object.assign(stats, {
+    hardChecked: rejected + hardPassed.length,
+    hardRejected: rejected,
+    missingHardFields: missing,
+    valuationRejected,
+    missingValuationFields
+  });
   const returns = pool.map(s => s.ret60d), amounts = pool.map(s => s.amount);
   return pool.map(s => ({ ...s, coarseScore: weighted([60, pctRank(returns, s.ret60d)], [40, pctRank(amounts, s.amount)]) }))
     .sort(rankBy('coarseScore')).slice(0, 45);
@@ -91,7 +115,7 @@ function relativeStrength(bars, benchmarkBars, requiredDate) {
   return 100 * (stock.at(-1).close / stock[0].close - base.at(-1).close / base[0].close);
 }
 
-export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkBars = [], maxBias20Pct }) {
+export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkBars = [], maxBias20Pct, hotSectorDegraded = false }) {
   if (bars.length < 65) return null;
   const sub = bars.slice(-120);
   const last = sub.at(-1);
@@ -119,6 +143,14 @@ export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkB
   if (volRatio20 >= 2.5 && clv != null && clv <= 0.3 && stock.pctChange < 0) return null;
   const recentHigh = closes.slice(-5).some((c, i) => c > Math.max(...closes.slice(i - 65, i - 5)));
   const stageTag = bias20Pct <= 4.5 ? 'near_ma20' : recentHigh && bias20Pct <= 9 ? 'recent_high' : 'trend_hold';
+  const weekly = analyzeWeeklyTrend(sub);
+  const inHotIndustry = stock.hotIndustryCodes?.length > 0 ? true : hotSectorDegraded ? null : false;
+  const matchedConditions = ['日均线多头', '趋势拟合≥45%'];
+  if (weekly.weeklyTrend === 'bull') matchedConditions.push('周线多头');
+  if (stageTag === 'near_ma20') matchedConditions.push('接近MA20');
+  else if (stageTag === 'recent_high') matchedConditions.push('近5日触及60日收盘新高');
+  if (rs20Pct != null && rs20Pct > 0) matchedConditions.push('跑赢大盘');
+  if (inHotIndustry === true) matchedConditions.push('强势行业');
   const factorBreakdown = {
     trend: linear(slope20 * 242 * r2, 0.2, 2.5), relative: linear(rs20Pct, 0, 25),
     bias: Math.max(0, 100 - Math.abs(bias20Pct - 5) / Math.max(5, maxBias20Pct - 5) * 60),
@@ -128,6 +160,10 @@ export function evaluateUptrendCandidate(stock, bars, { requiredDate, benchmarkB
   const f = factorBreakdown;
   const uptrendScore = weighted([35, f.trend], [25, f.relative], [20, f.bias], [15, f.volumePrice], [5, f.sector]);
   const boll = calcBollTopBottomV2(sub);
-  return { ...stock, intraday, stageTag, bias20Pct, slope20, r2, rs20Pct, volRatio20, clv, factorBreakdown,
-    uptrendScore, rawBollV2: boll.buy1 ? 'BUY1' : boll.buy2 ? 'BUY2' : null };
+  return {
+    ...stock, intraday, stageTag, bias20Pct, slope20, r2, rs20Pct, volRatio20, clv, factorBreakdown,
+    uptrendScore, rawBollV2: boll.buy1 ? 'BUY1' : boll.buy2 ? 'BUY2' : null,
+    weeklyTrend: weekly.weeklyTrend, weeklyLabel: weekly.weeklyLabel, weeklyBarsCount: weekly.weeklyBarsCount,
+    inHotIndustry, matchedConditions
+  };
 }

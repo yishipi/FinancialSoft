@@ -1,7 +1,7 @@
 import { channelLabel, esc, fmtMoney, fmtPct, fmtPrice, fmtTime, pctClass, scoreColor } from '../format.js';
 import {
-  bindStrategyMigrationActions, buildDashboardTodos, decisionReason, formatIntelError, formatNewsMissingReason,
-  infoTip, OFFLINE_QUOTE_REASON, renderAiObservations, renderBreadthBarSvg, renderDimBars, renderHoldingDefense,
+  bindStrategyMigrationActions, buildDashboardTodos, compareMidLongRadarItems, decisionReason, formatIntelError, formatNewsMissingReason,
+  infoTip, midLongStageBadgeClass, OFFLINE_QUOTE_REASON, renderAiObservations, renderBreadthBarSvg, renderDimBars, renderHoldingDefense,
   renderIntradayObservation, renderPositionBadge, renderPulseTrendSvg, renderSafeMarkdown, renderSectorTrendsTable,
   renderStrategyMigrationNotice, runPauseQuickAction, showReviewFirst, summarizePortfolio
 } from './shared.js';
@@ -247,7 +247,7 @@ export function renderDashboard({
               : '交易日 15:05 后可手动生成复盘'}${drSummary.reviewsDir ? ` · 本地目录：<code>${esc(drSummary.reviewsDir)}</code>` : ''}</p>
           ${caps.reviewResearchSummary ? `<p class="hint mt-4">${caps.intradayReplay
             ? '已冻结近 5 日行业强弱榜与近 60 个交易日历史模拟做 T 缓存摘要（非实际成交胜率，历史归档冻结不追补）。'
-            : '已汇总当日行情、持仓风控、近 5 日行业趋势与公开公告证据（历史归档冻结不追补）。'}</p>` : ''}
+            : '已汇总当日行情、持仓风控、行业 ETF 三周期位置、自选观察位与公开公告证据（历史归档冻结不追补）。'}</p>` : ''}
         </div>
         <div class="actions">
           ${drSummary.dates?.length ? `
@@ -494,15 +494,36 @@ export function renderDashboard({
 
     <section class="section">
       <div class="section-header">
-        <div><strong>ETF 主线前三</strong> · ${radar?.error ? esc(radar.error) : radar?.leaders?.length
-          ? radar.leaders.slice(0, 3).map(t => `${esc(t.name)} ${fmtPct(t.pctChange)}`).join(' / ')
-          : '暂无有效排名'}</div>
+        <div>${(() => {
+          if (!midLong) {
+            return `<strong>ETF 主线前三</strong> · ${radar?.error ? esc(radar.error) : radar?.leaders?.length
+              ? radar.leaders.slice(0, 3).map(t => `${esc(t.name)} ${fmtPct(t.pctChange)}`).join(' / ')
+              : '暂无有效排名'}`;
+          }
+          if (state.offline) return '<strong>行业 ETF 三周期观察</strong> · 本机服务离线，实时行情已暂停';
+          if (radar?.error) return `<strong>行业 ETF 三周期观察</strong> · ${esc(radar.error)}`;
+          if (!radar?.all?.length) {
+            return radar?.capturedAt
+              ? `<strong>行业 ETF 三周期观察</strong> · 上次扫描（${fmtTime(radar.capturedAt)}）结果已过期，请重新扫描更新`
+              : '<strong>行业 ETF 三周期观察</strong> · 尚未扫描，点击右侧按钮更新 18 只 ETF 日/周/月位置';
+          }
+          const freshRows = radar.all.filter(item => item.midLongStage && !item.midLongStale);
+          if (!freshRows.length) return '<strong>行业 ETF 三周期观察</strong> · 旧快照待重新扫描更新三周期位置';
+          const evaluatedRows = freshRows.filter(item => item.midLongStage !== 'insufficient_history');
+          if (!evaluatedRows.length) return `<strong>行业 ETF 三周期观察</strong> · 已核验 ${freshRows.length}/${radar.poolSize ?? 18} 只，历史覆盖不足暂无法评估三周期位置`;
+          const watchList = Array.isArray(radar.resonanceWatch)
+            ? radar.resonanceWatch
+            : evaluatedRows.filter(item => ['resonance_reasonable', 'pullback_watch'].includes(item.midLongStage)).slice().sort(compareMidLongRadarItems);
+          if (!watchList.length) return `<strong>行业 ETF 三周期观察</strong> · 已评估 ${evaluatedRows.length}/${radar.poolSize ?? 18} 只，当前暂无三周期共振或周月多头回踩标的，耐心等待`;
+          return `<strong>行业 ETF 三周期观察</strong> · ${watchList.slice(0, 4).map(t =>
+            `${esc(t.name)} <span class="badge ${midLongStageBadgeClass(t.midLongStage)}">${esc(t.midLongLabel || t.midLongStage)}</span>${Number.isFinite(t.pricePercentile) ? ` <span class="hint">位置 ${t.pricePercentile.toFixed(0)}%</span>` : ''}`).join(' · ')}`;
+        })()}</div>
         <div class="actions">
-          <button class="small primary" id="btn-dash-radar">扫描主线轮动</button>
+          <button class="small primary" id="btn-dash-radar">${midLong ? '扫描三周期位置' : '扫描主线轮动'}</button>
           <button class="small" id="btn-go-radar">查看 18 只完整榜</button>
         </div>
       </div>
-      ${!radar?.error && radar?.turnaround?.length ? `<details class="section-body" data-detail-id="turnaround">
+      ${!midLong && !radar?.error && radar?.turnaround?.length ? `<details class="section-body" data-detail-id="turnaround">
         <summary>由弱转强异动</summary>${radar.turnaround.map(t => `${esc(t.name)}(${esc(t.code)}, 今日${fmtPct(t.pctChange)}, RSRS ${esc(t.rsrs)})`).join(' · ')}
       </details>` : ''}
     </section>
@@ -631,18 +652,34 @@ export function renderDashboard({
       const prev = (state.aiBriefState?.window === targetWindow ? state.aiBriefState.data : state.intelData?.latestBrief);
       const force = prev?.status === 'ok';
       const seq = ++activeBriefSeq;
+      const getSeqAtStart = state.intelGetSeq || 0;
+      state.aiBriefEpoch = (state.aiBriefEpoch || 0) + 1;
       activeBriefController?.abort();
       const controller = activeBriefController = new AbortController();
-      state.aiBriefState = { window: targetWindow, domain: state.intelData?.domain || '', data: prev || null, error: '', loading: true };
+      state.aiBriefState = { window: targetWindow, domain: state.intelData?.domain || '', revision: state.intelData?.briefRevision || '', data: prev || null, error: '', loading: true };
       patchDashboardIntel();
       try {
         const res = await api.runAiMarketBrief({ window: targetWindow, force }, { signal: controller.signal });
         if (seq !== activeBriefSeq || controller.signal.aborted || state.view !== 'dashboard' || state.intelWindow !== targetWindow) return;
-        state.aiBriefState = { window: targetWindow, domain: res.domain || state.intelData?.domain || '', data: res, error: '', loading: false };
+        const latestRev = state.intelBriefRevision || state.intelData?.briefRevision || '';
+        const getAdvanced = (state.intelGetSeq || 0) !== getSeqAtStart;
+        if (getAdvanced && latestRev && res.briefRevision && res.briefRevision !== latestRev) {
+          // 期间已有更新的 GET 确认资料已变，丢弃迟到旧 POST，防止恢复已失效研判。
+          state.aiBriefState = state.intelData?.latestBrief
+            ? { window: targetWindow, domain: state.intelData.domain || '', revision: latestRev, data: state.intelData.latestBrief, error: '', loading: false }
+            : null;
+          patchDashboardIntel();
+          void syncDashboardIntel?.({ force: true });
+          return;
+        }
+        state.aiBriefEpoch = (state.aiBriefEpoch || 0) + 1;
+        state.intelBriefRevision = res.briefRevision || latestRev;
+        state.aiBriefState = { window: targetWindow, domain: res.domain || state.intelData?.domain || '', revision: res.briefRevision || latestRev, data: res, error: '', loading: false };
         if (state.intelData && state.intelData.window === targetWindow && res.status === 'ok') {
-          state.intelData = { ...state.intelData, latestBrief: res };
+          state.intelData = { ...state.intelData, latestBrief: res, briefRevision: res.briefRevision || state.intelData.briefRevision };
         }
         patchDashboardIntel();
+        if (getAdvanced) void syncDashboardIntel?.({ force: true });
       } catch (error) {
         if (seq !== activeBriefSeq || controller.signal.aborted || error.status === 401) return;
         const msg = formatIntelError(error);

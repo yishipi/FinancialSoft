@@ -1,4 +1,5 @@
 import { isBarDate } from './input.js';
+import { MID_LONG_STAGE_META, PERCENTILE_WINDOWS, TREND_STATES } from './midLongTrend.js';
 
 /**
  * 新闻上下文是可选的外部数据。默认提供器不发起网络请求。
@@ -17,17 +18,25 @@ const FIELDS = {
   index: ['code', 'name', 'close', 'prevClose', 'open', 'high', 'low', 'pctChange', 'amountYi', 'volumeRatio', 'amplitude', 'quoteDate'],
   breadth: ['upCount', 'downCount', 'flatCount', 'totalCount', 'upRatio'],
   sector: ['code', 'name', 'pctChange', 'mainNetInflow', 'upCount', 'downCount', 'leaderName'],
-  etf: ['code', 'name', 'sector', 'close', 'pctChange', 'ret5d', 'ret20d', 'vsMa20Pct', 'rsrs', 'radarScore', 'regimeLabel'],
+  etf: ['code', 'name', 'sector', 'close', 'pctChange', 'ret5d', 'ret20d', 'ret60d', 'vsMa20Pct', 'bias20Pct', 'pricePercentile', 'rsrs', 'radarScore', 'regimeLabel'],
   radarCoverage: ['poolSize', 'valuedCount', 'rankedCount'],
   portfolio: ['holdingCount', 'valuedCount', 'totalPnlPct', 'hasMissingCost'],
   portfolioAmounts: ['valuedMarketValue', 'totalMarketValue', 'totalCost', 'totalPnlYuan', 'todayPnlYuan'],
   holding: ['code', 'name', 'kind', 'strategy', 'weightPct', 'costPrice', 'close', 'pctChange', 'pnlPct',
     'chandelierProtectionStatus', 'valuationBasisPending'],
   holdingAmounts: ['shares', 'marketValue', 'pnlYuan', 'todayPnlYuan'],
-  watch: ['code', 'name', 'kind', 'enabled', 'strategy', 'positionStatus', 'close', 'pctChange', 'quoteDate', 'unverifiedClose', 'signalAction'],
+  watch: ['code', 'name', 'kind', 'enabled', 'strategy', 'positionStatus', 'close', 'pctChange', 'quoteDate', 'unverifiedClose', 'signalAction', 'distToMa20Pct'],
   technical: ['lastBarDate', 'ma5', 'ma10', 'ma20', 'ma60', 'low20', 'high20', 'low60', 'high60', 'atr14'],
   signal: ['capturedAt', 'targetName', 'price', 'pctChange', 'score', 'actionLabel']
 };
+
+const TREND_ENUM = new Set(TREND_STATES);
+const WINDOW_ENUM = new Set(PERCENTILE_WINDOWS);
+const STAGE_ENUM = new Set(Object.keys(MID_LONG_STAGE_META));
+const TRIGGER_ENUM = new Set(['near_target_buy', 'weekly_bull_near_ma20']);
+const KIND_ENUM = new Set(['stock', 'etf']);
+const POSITION_ENUM = new Set(['flat', 'sold_watch', 'holding']);
+const SIX_DIGIT_CODE = /^\d{6}$/;
 
 const TEXT_FIELDS = new Set(['code', 'name', 'quoteDate', 'hmmState', 'actionLabel', 'leaderName', 'sector', 'regimeLabel', 'kind',
   'strategy', 'stopStage', 'chandelierProtectionStatus', 'positionStatus', 'signalAction', 'lastBarDate', 'capturedAt', 'targetName', 'reviewDate']);
@@ -111,13 +120,69 @@ function researchFields(snapshot) {
   return { sectorTrends,intradayT0ReplaySummary };
 }
 
+/** 按封闭枚举投影可选中长周期字段；旧快照缺字段时省略，确保旧档出站字节等价。 */
+function projectEtfMidLong(row) {
+  const extra = {};
+  for (const key of ['dailyTrend', 'weeklyTrend', 'monthlyTrend']) {
+    if (TREND_ENUM.has(row?.[key])) extra[key] = row[key];
+  }
+  if (WINDOW_ENUM.has(row?.percentileWindow)) extra.percentileWindow = row.percentileWindow;
+  if (STAGE_ENUM.has(row?.midLongStage)) {
+    extra.midLongStage = row.midLongStage;
+    extra.midLongLabel = MID_LONG_STAGE_META[row.midLongStage].label;
+  }
+  return extra;
+}
+
+/** 投影观察清单：严禁外发用户个人 targetBuyPrice、distToTargetBuyPct 与自选备注 note。 */
+function projectOpportunityWatch(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const coverage = pick(raw.coverage, ['etfEvaluatedCount', 'etfPoolSize', 'watchEvaluatedCount', 'watchEnabledNonHoldingCount']);
+  const resonantEtfs = rows(raw.resonantEtfs, row => {
+    const code = typeof row.code === 'string' && SIX_DIGIT_CODE.test(row.code) ? row.code : '';
+    const name = cleanNewsText(row.name, 48);
+    const sector = cleanNewsText(row.sector, 48);
+    const stage = STAGE_ENUM.has(row.midLongStage) ? row.midLongStage : '';
+    if (!code || !name || !stage) return null;
+    return {
+      code,
+      name,
+      ...(sector ? { sector } : {}),
+      ...pick(row, ['close', 'pctChange', 'bias20Pct', 'pricePercentile']),
+      ...(WINDOW_ENUM.has(row.percentileWindow) ? { percentileWindow: row.percentileWindow } : {}),
+      midLongStage: stage,
+      midLongLabel: MID_LONG_STAGE_META[stage].label
+    };
+  }).filter(Boolean).slice(0, 6);
+  const watchCandidates = rows(raw.watchCandidates, row => {
+    const code = typeof row.code === 'string' && SIX_DIGIT_CODE.test(row.code) ? row.code : '';
+    const name = cleanNewsText(row.name, 48);
+    const triggers = Array.isArray(row.triggers)
+      ? [...new Set(row.triggers.filter(t => TRIGGER_ENUM.has(t)))]
+      : [];
+    if (!code || !name || !triggers.length) return null;
+    return {
+      code,
+      name,
+      ...(KIND_ENUM.has(row.kind) ? { kind: row.kind } : {}),
+      ...(POSITION_ENUM.has(row.positionStatus) ? { positionStatus: row.positionStatus } : {}),
+      ...pick(row, ['close', 'qfqMa20', 'distToMa20Pct']),
+      ...(TREND_ENUM.has(row.weeklyTrend) ? { weeklyTrend: row.weeklyTrend } : {}),
+      triggers
+    };
+  }).filter(Boolean).slice(0, 8);
+  return { coverage, resonantEtfs, watchCandidates };
+}
+
 /** 从本地完整快照重建 AI 请求内容。旧快照中没有行情版本校验的信号仅供本地查阅。 */
 export function buildOutboundReviewPayload(snapshot, { includeExactAmounts = false } = {}) {
   const market = snapshot.market;
   const portfolio = snapshot.portfolio;
+  const opportunityWatch = projectOpportunityWatch(snapshot.opportunityWatch);
   return {
     ...pick(snapshot, ['reviewDate', 'hasUnverifiedClose']),
     ...researchFields(snapshot),
+    ...(opportunityWatch ? { opportunityWatch } : {}),
     market: {
       ...pick(market, FIELDS.market),
       summary: market?.finalized === true
@@ -134,7 +199,15 @@ export function buildOutboundReviewPayload(snapshot, { includeExactAmounts = fal
       topSectors: rows(market?.topSectors, row => pick(row, FIELDS.sector)),
       bottomSectors: rows(market?.bottomSectors, row => pick(row, FIELDS.sector))
     },
-    etfRadar: rows(snapshot.etfRadar, row => pick(row, FIELDS.etf)),
+    etfRadar: rows(snapshot.etfRadar, row => {
+      const base = pick(row, FIELDS.etf);
+      const midLong = projectEtfMidLong(row);
+      if (opportunityWatch || Object.keys(midLong).length) {
+        if (typeof base.name === 'string') base.name = cleanNewsText(base.name, 48);
+        if (typeof base.sector === 'string') base.sector = cleanNewsText(base.sector, 48);
+      }
+      return { ...base, ...midLong };
+    }),
     radarCoverage: pick(snapshot.radarCoverage, FIELDS.radarCoverage),
     portfolio: {
       ...pick(portfolio, FIELDS.portfolio),
@@ -148,6 +221,7 @@ export function buildOutboundReviewPayload(snapshot, { includeExactAmounts = fal
       })),
       watchlistNonHolding: rows(portfolio?.watchlistNonHolding, row => ({
         ...pick(row, FIELDS.watch),
+        ...(TREND_ENUM.has(row?.weeklyTrend) ? { weeklyTrend: row.weeklyTrend } : {}),
         technical: row.technical ? pick(row.technical, FIELDS.technical) : null
       }))
     },

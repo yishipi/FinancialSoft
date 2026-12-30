@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ScreenerBoards } from './market/screenerBoards.js';
 import { AppError, busyError, decimal, integer } from './input.js';
-import { getShanghaiTime, latestCompletedTradingDate, parseHolidays } from './tradingClock.js';
+import { getShanghaiTime, latestCompletedTradingDate, parseHolidays, tradingDateEvidence, tradingDateState } from './tradingClock.js';
 import { historyCalendarKey, marketHistoryVersion } from './market/history.js';
 import { activeHithinkConfig, prefetchHithinkDailyBatch, toThscode } from './market/hithink.js';
 import { currentBoard, eligibleQuote, inspectFinalizedCandidate, scoringWindow, screenerSources, tencentBoardCode } from './market/screenerSources.js';
@@ -10,12 +10,24 @@ import { evaluateUptrendCandidate, identifySectorLeaders, rankBy, shortlist } fr
 function paramsFor(route, input) {
   const { force = route === 'uptrend' ? false : '' } = input;
   if (route === 'uptrend') {
-    const { minMarketCapYi = 50, minAmountYi = 3, maxBias20Pct = 15, limit = 20, onlyBollV2 = false } = input;
-    if (typeof force !== 'boolean' || typeof onlyBollV2 !== 'boolean') throw new AppError('筛选开关必须是布尔值');
-    return { force, onlyBollV2, limit: integer(limit, '条数', 5, 40),
+    const {
+      minMarketCapYi = 50, minAmountYi = 3, maxBias20Pct = 15, limit = 20, onlyBollV2 = false,
+      excludeLossMaking = false, maxPe = null, maxPb = null
+    } = input;
+    if (typeof force !== 'boolean' || typeof onlyBollV2 !== 'boolean' || typeof excludeLossMaking !== 'boolean') {
+      throw new AppError('筛选开关必须是布尔值');
+    }
+    const optionalLimit = (value, label, range) =>
+      value === null || value === undefined || value === '' ? null : decimal(value, label, range);
+    return {
+      force, onlyBollV2, excludeLossMaking,
+      maxPe: optionalLimit(maxPe, '最高 PE', { min: 5, max: 500 }),
+      maxPb: optionalLimit(maxPb, '最高 PB', { min: 0.5, max: 50 }),
+      limit: integer(limit, '条数', 5, 40),
       minMarketCapYi: decimal(minMarketCapYi, '市值', { min: 0, max: 5000 }),
       minAmountYi: decimal(minAmountYi, '成交额', { min: 0.5, max: 500 }),
-      maxBias20Pct: decimal(maxBias20Pct, '最大乖离率', { min: 3, max: 35 }) };
+      maxBias20Pct: decimal(maxBias20Pct, '最大乖离率', { min: 3, max: 35 })
+    };
   }
   if (!['', '0', '1'].includes(force)) throw new AppError('刷新参数无效');
   if (route === 'sectors') {
@@ -50,6 +62,12 @@ function phase(m) {
   return boundaries.find(start => start > m);
 }
 
+/** 休市日无盘中阶段切换，统一有效至当日午夜，确保 stamp、validUntil 与 verifiedResult 同源一致。 */
+function screenerPhase(clock, holidays) {
+  const isClosedDay = tradingDateState(clock.dateStr, tradingDateEvidence([], holidays)) === 'closed';
+  return { isClosedDay, nextMinuteOfDay: isClosedDay ? 1440 : phase(clock.minutesOfDay) };
+}
+
 /** 每个服务实例只有一个在途任务。仅持有只读回调，调用方断开不会取消共享任务。 */
 export class ScreenerService {
   #cache = new Map();
@@ -75,8 +93,10 @@ export class ScreenerService {
     const cfg = activeHithinkConfig(settings);
     const client = this.hithinkClient;
     const epoch = cfg && client ? client.bindConfig(cfg) : client?.epoch;
-    const stamp = JSON.stringify([domain, version, requiredDate, clock.dateStr, phase(clock.minutesOfDay), calendar, epoch, Boolean(cfg)]);
-    return { now, settings, cfg, calendar, holidays, requiredDate, stamp, epoch, day: clock.dateStr, benchmarkBars: version ? snapshot.raw : [],
+    const { isClosedDay, nextMinuteOfDay } = screenerPhase(clock, holidays);
+    const stamp = JSON.stringify([domain, version, requiredDate, clock.dateStr, nextMinuteOfDay, calendar, epoch, Boolean(cfg)]);
+    return { now, settings, cfg, calendar, holidays, requiredDate, stamp, epoch, day: clock.dateStr,
+      isClosedDay, nextMinuteOfDay, benchmarkBars: version ? snapshot.raw : [],
       useHithink: Boolean(cfg && client && client.throttledUntil <= now && !this.isLiveScanBusy()) };
   }
 
@@ -142,11 +162,31 @@ export class ScreenerService {
       result.capturedAt = new Date(ctx.now).toISOString();
       result.partialBudgetExceeded = signal.aborted;
       const clock = getShanghaiTime(ctx.now);
-      const nextPhase = Date.parse(ctx.day + 'T00:00:00+08:00') + phase(clock.minutesOfDay) * 60000;
-      let until = Math.min(nextPhase, ctx.now + (route === 'uptrend' ? 60000 : 30000));
-      // TTL 不超过一分钟，区间内最多跨一次交易分钟变化。午休仍使用统一时钟。
-      const nextMinute = (Math.floor(ctx.now / 60000) + 1) * 60000;
-      if (nextMinute < until && !currentQuotes(quotes, { ...ctx, now: nextMinute })) until = nextMinute;
+      const nextPhase = Date.parse(ctx.day + 'T00:00:00+08:00') + ctx.nextMinuteOfDay * 60000;
+      let until;
+      if (route !== 'uptrend') {
+        until = Math.min(nextPhase, ctx.now + 30000);
+      } else if (ctx.isClosedDay || clock.minutesOfDay < 555 || clock.minutesOfDay >= 905) {
+        // 休市日、盘前、盘后收盘价已固定，有效至下一交易阶段边界（盘前 09:15，盘后/休市当日 24:00）。
+        until = nextPhase;
+      } else if (clock.minutesOfDay >= 690 && clock.minutesOfDay < 780) {
+        // 午休时段（11:30–13:00）报价冻结，有效至下午开盘 13:00。
+        until = Math.min(nextPhase, Date.parse(ctx.day + 'T13:00:00+08:00'));
+      } else {
+        // 交易时段放宽至 5 分钟（与报价新鲜度上限对齐，并受下一阶段边界约束）。
+        until = Math.min(nextPhase, ctx.now + 300000);
+      }
+      // 仅在交易年龄会递增的活跃时段按分钟步进截断；午休（11:30–13:00）交易分钟冻结，免去无效同步循环。
+      const isMiddayBreak = clock.minutesOfDay >= 690 && clock.minutesOfDay < 780;
+      if (!ctx.isClosedDay && !isMiddayBreak && clock.minutesOfDay >= 555 && clock.minutesOfDay < 900) {
+        const firstMinute = (Math.floor(ctx.now / 60000) + 1) * 60000;
+        for (let m = firstMinute; m < until; m += 60000) {
+          if (!currentQuotes(quotes, { ...ctx, now: m })) {
+            until = m;
+            break;
+          }
+        }
+      }
       if (until <= current.now) throw busyError('行情已过期，请重新筛选', 'screener_changed');
       result.validUntil = new Date(until).toISOString();
       if (!signal.aborted && !result.candidateBudgetExceeded && !result.pausedForScan && !(result.constituents && !result.items.length)) {
@@ -184,6 +224,7 @@ export class ScreenerService {
     }
     const pool = shortlist(stocks, params, stats);
     stats.shortlisted = pool.length;
+    const hotSectorDegraded = !industry?.membership.size || !!industry.degraded;
     const ranked = [];
     let completed = 0, receivedWindows = 0;
     await this.#batches(pool, 'qfq', 120, ctx, signal, async (stock, cached) => {
@@ -199,7 +240,7 @@ export class ScreenerService {
       if (window.status === 'conflict') stats.conflictCount++;
       else if (!window.bars) stats.missingCount++;
       else {
-        const score = evaluateUptrendCandidate(stock, window.bars, { ...ctx, ...params });
+        const score = evaluateUptrendCandidate(stock, window.bars, { ...ctx, ...params, hotSectorDegraded });
         if (score && (!params.onlyBollV2 || score.rawBollV2)) ranked.push({ ...score, qfqBars });
       }
     });

@@ -381,7 +381,10 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
       busy:() => scanner.isBusy() || activeMarketOps > 0 || dailyReview.running || !!runtime.modeChange || !!runtime.closing
     });
     scanner.marketIntel = runtime.intel;
-    runtime.insights = new AiInsights(runtime.intel,screener,dailyReview.aiFetch);
+    runtime.insights = new AiInsights(runtime.intel,screener,dailyReview.aiFetch,{
+      getRadar: (nowMs, holidays) => currentRadarSnapshot(store.latestRadarSnapshot(), store, nowMs, holidays),
+      readHistory: code => store.readMarketHistory(code)
+    });
   } catch { console.warn('市场研判库不可用，主扫描继续运行'); }
 
   const api = createApiRoutes({
@@ -451,7 +454,11 @@ async function initializeLocalServer(directory, { port, autoSchedule, autoDailyR
         try {
           const result = request.method === 'GET' ? runtime.intel.read(intelWindow(Number(windows[0] ?? 5)))
             : await runtime.intel.refresh(await readJsonObject(request));
-          if (request.method === 'GET') result.latestBrief = runtime.insights?.latest(result) ?? null;
+          if (request.method === 'GET') {
+            const snap = runtime.insights?.marketSnapshot(result);
+            result.latestBrief = snap?.latestBrief ?? null;
+            result.briefRevision = snap?.briefRevision ?? null;
+          }
           return sendJson(response,200,result);
         } catch (error) {
           if (error instanceof AppError) throw error;
